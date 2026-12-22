@@ -42,6 +42,19 @@ type Options struct {
 	// mutations and stream start/end cleanup for the same stream key are
 	// serialised against each other. When nil the router uses its own.
 	StreamKeyLocker *StreamKeyLocker
+	// LiveOneTimeTracker, when set, is notified about one-time relay secrets
+	// that become active on an already-live stream key mid-broadcast so the
+	// ingest lifecycle still consumes them when that broadcast ends. When nil,
+	// mid-broadcast bindings are not tracked for cleanup.
+	LiveOneTimeTracker LiveOneTimeTracker
+}
+
+// LiveOneTimeTracker records a one-time relay secret that became active on an
+// already-live stream key after its broadcast started (target created or bound
+// mid-broadcast). Callers hold the stream key lock, which serialises the call
+// with the ingest lifecycle for that key.
+type LiveOneTimeTracker interface {
+	TrackLiveOneTimeSecret(streamKeyID, relayID int64, secret string)
 }
 
 const streamKeyLockStripes = 64
@@ -112,6 +125,7 @@ type Router struct {
 	passkeyAuthMu sync.Mutex
 	bcryptSem     chan struct{}
 	keyLocks      *StreamKeyLocker
+	oneTimeTrack  LiveOneTimeTracker
 	// relayMu serialises every relay target / binding mutation so that shared
 	// target edits and binding changes never interleave with each other's
 	// SyncTargets calls. Key stripes (keyLocks) are taken after relayMu when
@@ -129,22 +143,23 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		keyLocker = NewStreamKeyLocker()
 	}
 	rt := &Router{
-		opts:       opts,
-		db:         database,
-		hub:        hub,
-		relays:     relays,
-		tokens:     tokens,
-		mw:         auth.NewMiddleware(tokens, database),
-		stats:      NewStatsEngine(hub, relays),
-		access:     newAccessLog(accessLogMaxEntries, latencyWindow, latencyMaxSamples),
-		ws:         newWSHub(),
-		api:        http.NewServeMux(),
-		static:     newStaticHandler(),
-		logins:     newLoginLimiter(),
-		pkBegins:   newFixedWindowLimiter(60, time.Minute),
-		ceremonies: newCeremonyStore(),
-		bcryptSem:  make(chan struct{}, bcryptConcurrency),
-		keyLocks:   keyLocker,
+		opts:         opts,
+		db:           database,
+		hub:          hub,
+		relays:       relays,
+		tokens:       tokens,
+		mw:           auth.NewMiddleware(tokens, database),
+		stats:        NewStatsEngine(hub, relays),
+		access:       newAccessLog(accessLogMaxEntries, latencyWindow, latencyMaxSamples),
+		ws:           newWSHub(),
+		api:          http.NewServeMux(),
+		static:       newStaticHandler(),
+		logins:       newLoginLimiter(),
+		pkBegins:     newFixedWindowLimiter(60, time.Minute),
+		ceremonies:   newCeremonyStore(),
+		bcryptSem:    make(chan struct{}, bcryptConcurrency),
+		keyLocks:     keyLocker,
+		oneTimeTrack: opts.LiveOneTimeTracker,
 	}
 	rt.routes()
 	ctx, cancel := context.WithCancel(context.Background())

@@ -291,3 +291,73 @@ func TestRelayLifecycleSharedTargetConsumedByBoundKey(t *testing.T) {
 		t.Fatalf("shared target bindings after cleanup = %v err=%v", ids, err)
 	}
 }
+
+func TestRelayLifecycleTrackMidBroadcastBindingConsumesSecret(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	// The target is not bound when the broadcast starts.
+	if err := database.UnbindRelayFromStreamKey(ctx, keyID, target.ID); err != nil {
+		t.Fatalf("UnbindRelayFromStreamKey: %v", err)
+	}
+	s := registerTestStream(hub, keyID)
+	lc.onPublishStart(s)
+
+	// It is bound mid-broadcast (API notifies the tracker) and unbound again
+	// before the broadcast ends.
+	if err := database.BindRelayToStreamKey(ctx, keyID, target.ID); err != nil {
+		t.Fatalf("BindRelayToStreamKey: %v", err)
+	}
+	lc.TrackLiveOneTimeSecret(keyID, target.ID, target.StreamSecret)
+	if err := database.UnbindRelayFromStreamKey(ctx, keyID, target.ID); err != nil {
+		t.Fatalf("UnbindRelayFromStreamKey: %v", err)
+	}
+
+	hub.Unregister(s)
+	lc.onPublishEnd(s)
+
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("mid-broadcast one-time secret after end = %q, want empty", got.StreamSecret)
+	}
+}
+
+func TestRelayLifecycleTrackMidBroadcastRotationKeepsNewSecret(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	s := registerTestStream(hub, keyID)
+	lc.onPublishStart(s)
+
+	// The secret is rotated during the broadcast; the tracker must keep the
+	// original snapshot so ClearOneTimeSecrets preserves the new secret.
+	target.StreamSecret = "secret-2"
+	if _, err := database.UpdateRelayTarget(ctx, target); err != nil {
+		t.Fatalf("UpdateRelayTarget: %v", err)
+	}
+	lc.TrackLiveOneTimeSecret(keyID, target.ID, "secret-1")
+	lc.TrackLiveOneTimeSecret(keyID, target.ID, "secret-2")
+
+	hub.Unregister(s)
+	lc.onPublishEnd(s)
+
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "secret-2" {
+		t.Fatalf("rotated one-time secret after end = %q, want secret-2", got.StreamSecret)
+	}
+}
+
+func TestRelayLifecycleTrackIgnoresNonLiveStream(t *testing.T) {
+	lc, _, _, keyID, target := newLifecycleTest(t)
+	// No live stream registered for the key: must be a no-op.
+	lc.TrackLiveOneTimeSecret(keyID, target.ID, target.StreamSecret)
+	if _, ok := lc.startSecrets.Load(nil); ok {
+		t.Fatal("unexpected snapshot for non-live stream")
+	}
+}

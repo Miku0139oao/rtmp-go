@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +49,11 @@ func mustCreateUser(t *testing.T, d *db.DB, username, hash, role string) *db.Use
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvWith(t, nil)
+}
+
+func newTestEnvWith(t *testing.T, mutate func(*Options)) *testEnv {
+	t.Helper()
 	database, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
@@ -61,14 +67,18 @@ func newTestEnv(t *testing.T) *testEnv {
 		AllowPrivateNetworks: true, // tests relay to a mock server on 127.0.0.1
 	})
 	tokens := auth.NewTokenManager("api-test-secret", time.Hour)
-	router := NewRouter(Options{
+	opts := Options{
 		PublicDomain:              "stream.test",
 		RTMPEnabled:               true,
 		RTMPPort:                  1935,
 		RTMPSEnabled:              true,
 		RTMPSPort:                 1936,
 		RelayAllowPrivateNetworks: true,
-	}, database, hub, relays, tokens)
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	router := NewRouter(opts, database, hub, relays, tokens)
 	srv := httptest.NewServer(router)
 	jar, _ := cookiejar.New(nil)
 	e := &testEnv{
@@ -1945,5 +1955,99 @@ func TestStandaloneRelayCreateAndBatchBindings(t *testing.T) {
 	// Bob cannot touch Alice's target by id when it is not visible at all.
 	if status, _, _ := e.do("PUT", "/api/v1/relays/"+itoa(unboundID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{}}); status != http.StatusNotFound {
 		t.Fatalf("batch on admin target as bob: status %d, want 404", status)
+	}
+}
+
+type recordingOneTimeTracker struct {
+	mu    sync.Mutex
+	calls []oneTimeCall
+}
+
+type oneTimeCall struct {
+	keyID   int64
+	relayID int64
+	secret  string
+}
+
+func (r *recordingOneTimeTracker) TrackLiveOneTimeSecret(keyID, relayID int64, secret string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, oneTimeCall{keyID: keyID, relayID: relayID, secret: secret})
+}
+
+func (r *recordingOneTimeTracker) snapshot() []oneTimeCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]oneTimeCall(nil), r.calls...)
+}
+
+func TestLiveOneTimeTrackerNotifiedForMidBroadcastBindings(t *testing.T) {
+	tracker := &recordingOneTimeTracker{}
+	e := newTestEnvWith(t, func(o *Options) { o.LiveOneTimeTracker = tracker })
+	k1 := createKey(t, e, e.adminTok, map[string]any{"app_name": "live", "stream_key": "track_key_1", "title": "Track K1"})
+	k2 := createKey(t, e, e.adminTok, map[string]any{"app_name": "live", "stream_key": "track_key_2", "title": "Track K2"})
+	k1ID := int64(num(t, k1, "id"))
+	k2ID := int64(num(t, k2, "id"))
+
+	// Standalone one-time target created with a secret bound to k1.
+	status, m, _ := e.do("POST", "/api/v1/relays", e.adminTok, map[string]any{
+		"platform": "facebook", "name": "FB Track",
+		"rtmp_url": "rtmps://live-api-s.facebook.com:443/rtmp/", "stream_secret": "ot-track-secret",
+		"is_one_time": true, "stream_key_ids": []int64{k1ID},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create one-time target: status %d body %v", status, m)
+	}
+	relayID := int64(num(t, m["relay"].(map[string]any), "id"))
+	calls := tracker.snapshot()
+	if len(calls) != 1 || calls[0].keyID != k1ID || calls[0].relayID != relayID || calls[0].secret != "ot-track-secret" {
+		t.Fatalf("tracker calls after create = %+v, want one call for k1", calls)
+	}
+
+	// Batch-binding the target to k2 tracks the added key; re-applying the
+	// same set adds nothing and is not recorded again.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.adminTok, map[string]any{"stream_key_ids": []int64{k1ID, k2ID}})
+	if status != http.StatusOK {
+		t.Fatalf("batch bind k2: status %d body %v", status, m)
+	}
+	calls = tracker.snapshot()
+	if len(calls) != 2 || calls[1].keyID != k2ID || calls[1].relayID != relayID || calls[1].secret != "ot-track-secret" {
+		t.Fatalf("tracker calls after batch bind = %+v, want k2 added", calls)
+	}
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.adminTok, map[string]any{"stream_key_ids": []int64{k1ID, k2ID}})
+	if status != http.StatusOK {
+		t.Fatalf("batch re-apply: status %d body %v", status, m)
+	}
+	if calls = tracker.snapshot(); len(calls) != 2 {
+		t.Fatalf("tracker calls after no-op batch = %+v, want still 2", calls)
+	}
+
+	// Rotating the secret mid-broadcast notifies live bound keys, but the
+	// lifecycle keeps the first snapshot entry so the next broadcast needs it.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.adminTok, map[string]any{"stream_secret": "ot-track-rotated"})
+	if status != http.StatusOK {
+		t.Fatalf("rotate secret: status %d body %v", status, m)
+	}
+	calls = tracker.snapshot()
+	if len(calls) != 4 {
+		t.Fatalf("tracker calls after secret rotation = %+v, want 2 more for k1/k2", calls)
+	}
+	for _, c := range calls[2:] {
+		if c.relayID != relayID || c.secret != "ot-track-rotated" || (c.keyID != k1ID && c.keyID != k2ID) {
+			t.Fatalf("unexpected rotation tracker call %+v", c)
+		}
+	}
+
+	// Non-one-time targets never notify the tracker.
+	status, m, _ = e.do("POST", "/api/v1/relays", e.adminTok, map[string]any{
+		"platform": "youtube", "name": "YT Track",
+		"rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "stream_secret": "yt-track-secret",
+		"stream_key_ids": []int64{k1ID},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create regular target: status %d body %v", status, m)
+	}
+	if calls = tracker.snapshot(); len(calls) != 4 {
+		t.Fatalf("tracker calls after regular target = %+v, want still 4", calls)
 	}
 }

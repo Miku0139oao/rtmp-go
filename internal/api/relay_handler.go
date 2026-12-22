@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -112,6 +113,18 @@ func idSet(ids []int64) map[int64]struct{} {
 		out[id] = struct{}{}
 	}
 	return out
+}
+
+// trackLiveOneTimeSecret tells the ingest lifecycle about a one-time secret
+// that became active on a live stream key mid-broadcast (target created or
+// bound after the broadcast started), so the secret is still consumed when the
+// broadcast ends even if the binding is removed before then. Callers hold the
+// stream key's stripe, which serialises with the lifecycle for that key.
+func (rt *Router) trackLiveOneTimeSecret(keyID int64, t *db.RelayTarget) {
+	if rt.oneTimeTrack == nil || t == nil || !t.IsOneTime || t.StreamSecret == "" {
+		return
+	}
+	rt.oneTimeTrack.TrackLiveOneTimeSecret(keyID, t.ID, t.StreamSecret)
 }
 
 // handleListAllRelays serves GET /api/v1/relays: every target the caller may
@@ -227,7 +240,10 @@ func (rt *Router) handleCreateRelayStandalone(w http.ResponseWriter, r *http.Req
 		return
 	}
 	rt.syncRelaysForKeys(keyIDs)
-	view := rt.relayViewForTarget(r.Context(), created)
+	for _, keyID := range keyIDs {
+		rt.trackLiveOneTimeSecret(keyID, created)
+	}
+	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), created)
 	writeJSON(w, http.StatusCreated, map[string]any{"relay": view})
 }
 
@@ -415,7 +431,19 @@ func (rt *Router) handleSetRelayStreamKeys(w http.ResponseWriter, r *http.Reques
 	changed = append(changed, removals...)
 	sort.Slice(changed, func(i, j int) bool { return changed[i] < changed[j] })
 	rt.syncRelaysForKeys(changed)
-	view := rt.relayViewForTarget(r.Context(), t)
+	// Re-read the row after syncing: another live key's end-of-broadcast
+	// cleanup can clear a shared one-time secret without taking relayMu, so
+	// the snapshot read under the stripes may already be stale.
+	readCtx := context.WithoutCancel(r.Context())
+	if fresh, ferr := rt.db.GetRelayTarget(readCtx, id); ferr == nil {
+		t = fresh
+	} else {
+		log.Printf("api: relay %d reload after binding update: %v", id, ferr)
+	}
+	for _, keyID := range additions {
+		rt.trackLiveOneTimeSecret(keyID, t)
+	}
+	view := rt.relayViewForTarget(readCtx, t)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 
@@ -529,7 +557,8 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.syncRelays(keyID)
-	view := rt.relayViewForKey(r.Context(), keyID, created)
+	rt.trackLiveOneTimeSecret(keyID, created)
+	view := rt.relayViewForKey(context.WithoutCancel(r.Context()), keyID, created)
 	writeJSON(w, http.StatusCreated, map[string]any{"relay": view})
 }
 
@@ -569,7 +598,14 @@ func (rt *Router) handleBindRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.syncRelays(keyID)
-	view := rt.relayViewForKey(r.Context(), keyID, t)
+	// A shared one-time secret may have been cleared by another key's
+	// end-of-broadcast cleanup while we waited for this key's stripe.
+	readCtx := context.WithoutCancel(r.Context())
+	if fresh, ferr := rt.db.GetRelayTarget(readCtx, relayID); ferr == nil {
+		t = fresh
+	}
+	rt.trackLiveOneTimeSecret(keyID, t)
+	view := rt.relayViewForKey(readCtx, keyID, t)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 
@@ -653,6 +689,28 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := rt.lockStreamKeys(boundIDs)
 	defer unlock()
+	// Re-read the target after acquiring the stripes: a bound key's
+	// end-of-broadcast cleanup may have cleared a one-time secret while we
+	// waited (it does not take relayMu), and deleting a stream key cascades
+	// bindings without relayMu. Validation and sync must see the fresh state.
+	t, err = rt.db.GetRelayTarget(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !auth.IsAdmin(caller) && t.UserID != caller.ID {
+		writeErr(w, http.StatusNotFound, "relay not found")
+		return
+	}
+	boundIDs, err = rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
 	if req.Platform != nil {
 		t.Platform = strings.ToLower(strings.TrimSpace(*req.Platform))
 	}
@@ -692,7 +750,10 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.syncRelaysForKeys(boundIDs)
-	view := rt.relayViewForTarget(r.Context(), updated)
+	for _, keyID := range boundIDs {
+		rt.trackLiveOneTimeSecret(keyID, updated)
+	}
+	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 

@@ -49,6 +49,36 @@ func (lc *relayLifecycle) log(format string, args ...any) {
 	}
 }
 
+// TrackLiveOneTimeSecret records a one-time secret that became active on an
+// already-live stream key mid-broadcast (target created or bound after the
+// broadcast started). The caller (API layer) holds the stream key lock, which
+// serialises this with onPublishStart/onPublishEnd for the same key. An
+// existing snapshot entry is kept so a secret rotated during the broadcast is
+// still preserved for the next one (see db.ClearOneTimeSecrets).
+func (lc *relayLifecycle) TrackLiveOneTimeSecret(streamKeyID, relayID int64, secret string) {
+	if secret == "" {
+		return
+	}
+	s := lc.hub.FindByStreamKeyID(streamKeyID)
+	if s == nil {
+		return
+	}
+	v, ok := lc.startSecrets.Load(s)
+	if !ok {
+		// The broadcast has not taken its snapshot yet; onPublishStart queries
+		// the bindings after this call and will capture the secret itself.
+		return
+	}
+	secrets, ok := v.(map[int64]string)
+	if !ok {
+		return
+	}
+	if _, exists := secrets[relayID]; exists {
+		return
+	}
+	secrets[relayID] = secret
+}
+
 // onPublishStart attaches the relay session for s and snapshots the one-time
 // secrets in use so they can be consumed when this broadcast ends. The stream
 // key lock is shared with the API router, so relay edits for the same key

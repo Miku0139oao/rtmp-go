@@ -73,10 +73,18 @@ func (d *DB) CreateRelayTargetBound(ctx context.Context, t *RelayTarget, streamK
 		streamKeyID, id, created); err != nil {
 		return nil, err
 	}
+	// Read the row back inside the transaction so a cancelled or failing
+	// read-back cannot leave a committed target that the caller reports as a
+	// failure (and therefore never syncs to live stream keys).
+	createdTarget, err := scanRelay(tx.QueryRowContext(ctx,
+		`SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, id))
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return d.GetRelayTarget(ctx, id)
+	return createdTarget, nil
 }
 
 // CreateRelayTargetWithBindings atomically inserts t (owned by t.UserID) and
@@ -102,10 +110,18 @@ func (d *DB) CreateRelayTargetWithBindings(ctx context.Context, t *RelayTarget, 
 			return nil, err
 		}
 	}
+	// Read back inside the transaction: once committed, the caller must not
+	// see an error from a post-commit read using the request context, which
+	// would skip syncing the new bindings to live stream keys.
+	createdTarget, err := scanRelay(tx.QueryRowContext(ctx,
+		`SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, id))
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return d.GetRelayTarget(ctx, id)
+	return createdTarget, nil
 }
 
 // ReplaceRelayBindings applies binding removals and additions for relayID in a

@@ -249,6 +249,7 @@ func main() {
 		RTMPSActive:               rtmpsActive.Load,
 		RelayAllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
 		StreamKeyLocker:           keyLocker,
+		LiveOneTimeTracker:        lifecycle,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
