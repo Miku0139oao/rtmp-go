@@ -173,6 +173,7 @@ func (h *Hub) Unregister(s *Stream) {
 			close(sub.C)
 		}
 		s.viewers = 0
+		clear(s.gop)
 		s.gop = nil
 		s.gopBytes = 0
 	}
@@ -205,20 +206,24 @@ func (h *Hub) Publish(s *Stream, pkt Packet) {
 
 	switch pkt.TypeID {
 	case msgDataAMF0:
-		s.meta = pkt
-		s.hasMeta = true
-		mi := parseMetadata(pkt.Payload)
-		if mi.Width > 0 {
-			s.width = mi.Width
-		}
-		if mi.Height > 0 {
-			s.height = mi.Height
-		}
-		if s.videoCodec == "" && mi.VideoCodec != "" {
-			s.videoCodec = mi.VideoCodec
-		}
-		if s.audioCodec == "" && mi.AudioCodec != "" {
-			s.audioCodec = mi.AudioCodec
+		// Only onMetaData becomes the cached metadata; side-channel data such
+		// as |RtmpSampleAccess or onTextData must not overwrite it.
+		if isOnMetaDataPayload(pkt.Payload) {
+			s.meta = pkt
+			s.hasMeta = true
+			mi := parseMetadata(pkt.Payload)
+			if mi.Width > 0 {
+				s.width = mi.Width
+			}
+			if mi.Height > 0 {
+				s.height = mi.Height
+			}
+			if s.videoCodec == "" && mi.VideoCodec != "" {
+				s.videoCodec = mi.VideoCodec
+			}
+			if s.audioCodec == "" && mi.AudioCodec != "" {
+				s.audioCodec = mi.AudioCodec
+			}
 		}
 	case msgVideo:
 		s.hasVideo = true
@@ -229,6 +234,8 @@ func (h *Hub) Publish(s *Stream, pkt Packet) {
 				s.videoCodec = codec
 			}
 		} else if pkt.IsKeyFrame {
+			// Drop references to the previous GOP's payloads before starting over.
+			clear(s.gop)
 			s.gop = s.gop[:0]
 			s.gopBytes = 0
 			s.appendGopLocked(pkt)
@@ -265,6 +272,12 @@ func (s *Stream) appendGopLocked(pkt Packet) {
 		return
 	}
 	if len(s.gop) >= gopMaxPackets || s.gopBytes+len(pkt.Payload) > gopMaxBytes {
+		// The GOP outgrew the cache. Invalidate it completely instead of
+		// handing new subscribers a truncated prefix that jumps to live
+		// mid-GOP; they will start cleanly at the next keyframe.
+		clear(s.gop)
+		s.gop = s.gop[:0]
+		s.gopBytes = 0
 		return
 	}
 	s.gop = append(s.gop, pkt)
@@ -470,22 +483,26 @@ func (h *Hub) FindByUserID(userID int64) []*Stream {
 	return out
 }
 
-// KickUser closes every active stream owned by userID and returns the count.
+// KickUser closes every active stream owned by userID, removes them from the
+// hub immediately, and returns the count.
 func (h *Hub) KickUser(userID int64) int {
 	streams := h.FindByUserID(userID)
 	for _, s := range streams {
 		s.Kick()
+		h.Unregister(s)
 	}
 	return len(streams)
 }
 
-// KickStreamKey closes the active stream for a stream key row ID, if any.
+// KickStreamKey closes the active stream for a stream key row ID, if any, and
+// removes it from the hub immediately so is_live reflects the change at once.
 func (h *Hub) KickStreamKey(streamKeyID int64) int {
 	s := h.FindByStreamKeyID(streamKeyID)
 	if s == nil {
 		return 0
 	}
 	s.Kick()
+	h.Unregister(s)
 	return 1
 }
 

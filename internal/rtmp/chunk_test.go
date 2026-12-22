@@ -156,6 +156,50 @@ func TestChunkReaderRejectsBadProtocol(t *testing.T) {
 	}
 }
 
+func TestChunkReaderLimits(t *testing.T) {
+	// A declared length above maxInboundMessageSize is rejected from the header
+	// alone, before any payload bytes are read or allocated.
+	var b bytes.Buffer
+	b.WriteByte(0x04)
+	length := maxInboundMessageSize + 1
+	b.Write([]byte{0, 0, 0, byte(length >> 16), byte(length >> 8), byte(length), 9, 1, 0, 0, 0})
+	if _, err := NewChunkReader(&b).ReadMessage(); err == nil {
+		t.Fatal("expected error for message length above maxInboundMessageSize")
+	}
+
+	// Distinct chunk stream IDs are bounded; the table cannot grow without limit.
+	var many bytes.Buffer
+	for csid := uint32(3); csid < 3+maxChunkStreams+1; csid++ {
+		many.Write(appendBasicHeader(nil, 0, csid))
+		many.Write([]byte{0, 0, 10, 0, 0, 1, 8, 1, 0, 0, 0})
+		many.WriteByte('x')
+	}
+	cr := NewChunkReader(&many)
+	for i := 0; i < maxChunkStreams; i++ {
+		if _, err := cr.ReadMessage(); err != nil {
+			t.Fatalf("chunk stream %d: %v", i, err)
+		}
+	}
+	if _, err := cr.ReadMessage(); err == nil {
+		t.Fatal("expected error for more than maxChunkStreams distinct chunk streams")
+	}
+
+	// A large declared length followed by a short payload must not preallocate
+	// the full length; the reassembly buffer grows only with bytes received.
+	var big bytes.Buffer
+	big.WriteByte(0x04)
+	declared := uint32(4 << 20)
+	big.Write([]byte{0, 0, 0, byte(declared >> 16), byte(declared >> 8), byte(declared), 9, 1, 0, 0, 0})
+	big.Write(bytes.Repeat([]byte{0xAA}, 128))
+	cr3 := NewChunkReader(&big)
+	if _, err := cr3.ReadMessage(); err == nil {
+		t.Fatal("expected error for truncated large message")
+	}
+	if st := cr3.streams[4]; st == nil || cap(st.buf) > 4096 {
+		t.Fatalf("declared length preallocated too much: st=%+v", st)
+	}
+}
+
 func TestChunkWriterBasicHeaderEncoding(t *testing.T) {
 	cases := []struct {
 		csid uint32

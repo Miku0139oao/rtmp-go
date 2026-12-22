@@ -21,12 +21,17 @@ type serverConn struct {
 	streamID   uint32
 	stream     *Stream
 	publishing bool
+	writeErr   error
 }
 
 func (c *serverConn) serve() {
 	defer c.stopPublish()
+	connectDeadline := time.Now().Add(connectTimeout)
 	for {
-		if c.srv.ReadTimeout > 0 {
+		if !c.connected {
+			// The client must send connect within a fixed window after the handshake.
+			_ = c.conn.SetReadDeadline(connectDeadline)
+		} else if c.srv.ReadTimeout > 0 {
 			_ = c.conn.SetReadDeadline(time.Now().Add(c.srv.ReadTimeout))
 		}
 		msg, err := c.cr.ReadMessage()
@@ -35,7 +40,7 @@ func (c *serverConn) serve() {
 		}
 		switch msg.TypeID {
 		case msgCommandAMF0, msgCommandAMF3:
-			if !c.handleCommand(msg) {
+			if !c.handleCommand(msg) || c.writeErr != nil {
 				return
 			}
 		case msgDataAMF0:
@@ -96,12 +101,43 @@ func asTID(v any) float64 {
 	return 0
 }
 
+// writeMessage writes one RTMP message with a fresh write deadline. The first
+// write error is remembered so the serve loop closes the connection instead of
+// blocking again on a peer that stopped reading.
+func (c *serverConn) writeMessage(csid uint32, typeID uint8, msgStreamID, timestamp uint32, payload []byte) error {
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	if c.srv.WriteTimeout > 0 {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(c.srv.WriteTimeout))
+	}
+	if err := c.cw.WriteMessage(csid, typeID, msgStreamID, timestamp, payload); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
+}
+
+func (c *serverConn) writeSetChunkSize(size uint32) error {
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	if c.srv.WriteTimeout > 0 {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(c.srv.WriteTimeout))
+	}
+	if err := c.cw.WriteSetChunkSize(size); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
+}
+
 func (c *serverConn) sendCommand(msgStreamID uint32, values ...any) error {
 	payload, err := EncodeAMF0(values...)
 	if err != nil {
 		return err
 	}
-	return c.cw.WriteMessage(csidCommand, msgCommandAMF0, msgStreamID, 0, payload)
+	return c.writeMessage(csidCommand, msgCommandAMF0, msgStreamID, 0, payload)
 }
 
 func (c *serverConn) sendOnStatus(level, code, description string) {
@@ -194,9 +230,9 @@ func (c *serverConn) handleConnect(tid float64, cmdObj any) bool {
 
 	// Protocol control messages, then the connect result. The order mirrors
 	// what Flash Media Server / nginx-rtmp send and what OBS expects.
-	_ = c.cw.WriteMessage(csidControl, msgWindowAckSize, 0, 0, windowAckSizePayload(serverAckWindow))
-	_ = c.cw.WriteMessage(csidControl, msgSetPeerBandwidth, 0, 0, setPeerBandwidthPayload(serverAckWindow, 2))
-	if err := c.cw.WriteSetChunkSize(serverChunkSize); err != nil {
+	_ = c.writeMessage(csidControl, msgWindowAckSize, 0, 0, windowAckSizePayload(serverAckWindow))
+	_ = c.writeMessage(csidControl, msgSetPeerBandwidth, 0, 0, setPeerBandwidthPayload(serverAckWindow, 2))
+	if err := c.writeSetChunkSize(serverChunkSize); err != nil {
 		return false
 	}
 
@@ -264,7 +300,7 @@ func (c *serverConn) handlePublish(rawName string) bool {
 
 	// Ensure chunk stream 2 has a header before commands go out on csid 3
 	// (already sent during connect). Re-send Set Chunk Size only once per stream.
-	_ = c.cw.WriteMessage(csidControl, msgUserControl, 0, 0, userControlPayload(ucStreamBegin, c.streamID))
+	_ = c.writeMessage(csidControl, msgUserControl, 0, 0, userControlPayload(ucStreamBegin, c.streamID))
 
 	info := PublishInfo{
 		StreamKeyID: creds.StreamKeyID,
@@ -283,6 +319,23 @@ func (c *serverConn) handlePublish(rawName string) bool {
 	c.stream = cur
 	c.app = app
 	c.publishing = true
+
+	// Re-validate now that the stream is registered. An admin may have
+	// disabled or deleted the key (or deactivated the user) between the first
+	// authorization check and Hub.Register; that revoke's Kick may have run
+	// before the stream existed in the hub.
+	rvCtx, rvCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	recheck, rvErr := c.srv.Authorize(rvCtx, app, streamName)
+	rvCancel()
+	if rvErr != nil || recheck == nil || !recheck.Allowed {
+		c.stopPublish()
+		desc := "Publish authorization revoked"
+		if recheck != nil && recheck.Reason != "" {
+			desc = recheck.Reason
+		}
+		return c.rejectPublish(desc)
+	}
+
 	c.sendOnStatus("status", "NetStream.Publish.Start", "Start publishing")
 	if c.srv.OnPublishStart != nil {
 		c.srv.OnPublishStart(cur)

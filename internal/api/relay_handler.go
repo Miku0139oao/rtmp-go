@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -20,7 +21,7 @@ var allowedPlatforms = map[string]bool{
 	"custom":   true,
 }
 
-func validateRelayTarget(platform, name, rtmpURL, secret string) string {
+func (rt *Router) validateRelayTarget(platform, name, rtmpURL, secret string) string {
 	if !allowedPlatforms[platform] {
 		return "platform must be one of douyin, bilibili, youtube, twitch, custom"
 	}
@@ -32,6 +33,15 @@ func validateRelayTarget(platform, name, rtmpURL, secret string) string {
 	}
 	if err := rtmp.ValidateRTMPURL(rtmpURL); err != nil {
 		return err.Error()
+	}
+	if !rt.opts.RelayAllowPrivateNetworks {
+		// Reject literal loopback/private hosts up front. Hostnames are checked
+		// again at dial time (after DNS resolution) by the outbound client.
+		if u, err := url.Parse(strings.TrimSpace(rtmpURL)); err == nil {
+			if err := rtmp.ValidateRelayHost(u.Hostname()); err != nil {
+				return err.Error()
+			}
+		}
 	}
 	if secret == "" {
 		return "stream_secret is required"
@@ -113,6 +123,11 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid stream key id")
 		return
 	}
+	// The keyed lock serialises every relay mutation for this stream key
+	// together with the SyncTargets call that follows it, so the last write
+	// always wins and live workers never receive a stale target list.
+	unlock := rt.lockStreamKey(keyID)
+	defer unlock()
 	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
 		writeErr(w, status, msg)
 		return
@@ -124,7 +139,7 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 		StreamSecret string `json:"stream_secret"`
 		IsEnabled    *bool  `json:"is_enabled"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -132,7 +147,7 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	urlStr := strings.TrimSpace(req.RTMPURL)
 	secret := strings.TrimSpace(req.StreamSecret)
-	if msg := validateRelayTarget(platform, name, urlStr, secret); msg != "" {
+	if msg := rt.validateRelayTarget(platform, name, urlStr, secret); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
@@ -169,6 +184,19 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
+	unlock := rt.lockStreamKey(t.StreamKeyID)
+	defer unlock()
+	// Re-read under the lock so the patch applies to the freshest row.
+	if fresh, err := rt.db.GetRelayTarget(r.Context(), id); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	} else {
+		t = fresh
+	}
 	var req struct {
 		Platform     *string `json:"platform"`
 		Name         *string `json:"name"`
@@ -176,7 +204,7 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 		StreamSecret *string `json:"stream_secret"`
 		IsEnabled    *bool   `json:"is_enabled"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -198,7 +226,7 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	if req.IsEnabled != nil {
 		t.IsEnabled = *req.IsEnabled
 	}
-	if msg := validateRelayTarget(t.Platform, t.Name, t.RTMPURL, t.StreamSecret); msg != "" {
+	if msg := rt.validateRelayTarget(t.Platform, t.Name, t.RTMPURL, t.StreamSecret); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
@@ -228,6 +256,8 @@ func (rt *Router) handleDeleteRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
+	unlock := rt.lockStreamKey(t.StreamKeyID)
+	defer unlock()
 	if err := rt.db.DeleteRelayTarget(r.Context(), id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "relay not found")
@@ -252,10 +282,22 @@ func (rt *Router) handleToggleRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
+	unlock := rt.lockStreamKey(t.StreamKeyID)
+	defer unlock()
+	if fresh, err := rt.db.GetRelayTarget(r.Context(), id); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	} else {
+		t = fresh
+	}
 	var req struct {
 		Enabled *bool `json:"enabled"`
 	}
-	if err := decodeOptionalJSON(r, &req); err != nil {
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

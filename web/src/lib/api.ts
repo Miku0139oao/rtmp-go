@@ -99,8 +99,11 @@ export const api = {
     });
   },
   logout(): Promise<{ ok: boolean }> {
+    // Send an empty JSON body so the request carries Content-Type: application/json,
+    // matching the server's same-origin/JSON CSRF checks on the auth endpoints.
     return request<{ ok: boolean }>('/auth/logout', {
       method: 'POST',
+      body: {},
       skipAuthRedirect: true
     });
   },

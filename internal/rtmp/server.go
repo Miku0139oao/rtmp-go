@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	serverChunkSize    uint32 = 4096
-	serverAckWindow    uint32 = 2500000
-	connectTimeout            = 10 * time.Second
-	defaultReadTimeout        = 30 * time.Second
+	serverChunkSize     uint32 = 4096
+	serverAckWindow     uint32 = 2500000
+	connectTimeout             = 10 * time.Second
+	defaultReadTimeout         = 30 * time.Second
+	defaultWriteTimeout        = 10 * time.Second
+	defaultMaxConns            = 2048
 )
 
 // PublishCredentials is the result of authorising an inbound publish.
@@ -35,11 +37,16 @@ type Server struct {
 	OnPublishStart func(*Stream)
 	OnPublishEnd   func(*Stream)
 	ReadTimeout    time.Duration
+	WriteTimeout   time.Duration
+	// MaxConnections caps concurrently served connections. Connections over the
+	// limit are closed immediately. Values <= 0 use defaultMaxConns.
+	MaxConnections int
 
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
 	lns    []net.Listener
 	closed bool
+	sem    chan struct{}
 }
 
 // NewServer creates an ingest server bound to hub.
@@ -48,23 +55,38 @@ func NewServer(hub *Hub) *Server {
 		hub = NewHub()
 	}
 	return &Server{
-		Hub:         hub,
-		ReadTimeout: defaultReadTimeout,
-		conns:       make(map[net.Conn]struct{}),
+		Hub:            hub,
+		ReadTimeout:    defaultReadTimeout,
+		WriteTimeout:   defaultWriteTimeout,
+		MaxConnections: defaultMaxConns,
+		conns:          make(map[net.Conn]struct{}),
+		sem:            make(chan struct{}, defaultMaxConns),
 	}
 }
 
 // Serve accepts connections on ln until the listener is closed or Close is called.
 func (s *Server) Serve(ln net.Listener) error {
+	limit := s.MaxConnections
+	if limit <= 0 {
+		limit = defaultMaxConns
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		ln.Close()
 		return errors.New("rtmp: server closed")
 	}
+	if cap(s.sem) != limit {
+		s.sem = make(chan struct{}, limit)
+	}
+	sem := s.sem
 	s.lns = append(s.lns, ln)
 	s.mu.Unlock()
 
+	// Retry transient Accept errors (EMFILE, ENFILE, ECONNABORTED, timeouts, …)
+	// with exponential backoff, mirroring net/http.Server.Serve, instead of
+	// permanently killing ingest.
+	var retryDelay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -74,13 +96,28 @@ func (s *Server) Serve(ln net.Listener) error {
 			if closed || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
+			if retryDelay == 0 {
+				retryDelay = 5 * time.Millisecond
+			} else {
+				retryDelay *= 2
 			}
-			return err
+			if retryDelay > time.Second {
+				retryDelay = time.Second
+			}
+			time.Sleep(retryDelay)
+			continue
 		}
-		go s.HandleConn(conn)
+		retryDelay = 0
+		select {
+		case sem <- struct{}{}:
+			go func() {
+				defer func() { <-sem }()
+				s.HandleConn(conn)
+			}()
+		default:
+			// Connection limit reached: shed load instead of growing without bound.
+			conn.Close()
+		}
 	}
 }
 

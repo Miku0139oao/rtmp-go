@@ -21,39 +21,59 @@ type Config struct {
 	PublicDomain string
 	DBPath       string
 
+	// RelayAllowPrivateNetworks permits relay targets on loopback/private
+	// addresses (disabled by default as SSRF protection for non-admin users).
+	RelayAllowPrivateNetworks bool
+
 	JWTSecret          string
 	JWTSecretGenerated bool
 
-	AdminUsername          string
-	AdminPassword          string
-	AdminPasswordGenerated bool
+	AdminUsername            string
+	AdminPassword            string
+	AdminPasswordGenerated   bool
+	AdminPasswordPlaceholder bool
 }
 
 // Load reads configuration from the environment, applying defaults.
 func Load() *Config {
 	cfg := &Config{
-		HTTPAddr:      env("HTTP_ADDR", "127.0.0.1:8080"),
-		RTMPEnabled:   envBool("RTMP_ENABLED", true),
-		RTMPPort:      envInt("RTMP_PORT", 1935),
-		RTMPSEnabled:  envBool("RTMPS_ENABLED", false),
-		RTMPSPort:     envInt("RTMPS_PORT", 1936),
-		TLSCertFile:   strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
-		TLSKeyFile:    strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
-		PublicDomain:  strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
-		DBPath:        env("DB_PATH", "./data/rtmp-relay.db"),
-		JWTSecret:     strings.TrimSpace(os.Getenv("JWT_SECRET")),
-		AdminUsername: env("ADMIN_USERNAME", "admin"),
-		AdminPassword: strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")),
+		HTTPAddr:     env("HTTP_ADDR", "127.0.0.1:8080"),
+		RTMPEnabled:  envBool("RTMP_ENABLED", true),
+		RTMPPort:     envInt("RTMP_PORT", 1935),
+		RTMPSEnabled: envBool("RTMPS_ENABLED", false),
+		RTMPSPort:    envInt("RTMPS_PORT", 1936),
+		TLSCertFile:  strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
+		TLSKeyFile:   strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
+		PublicDomain: strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
+		DBPath:       env("DB_PATH", "./data/rtmp-relay.db"),
+
+		RelayAllowPrivateNetworks: envBool("RELAY_ALLOW_PRIVATE_NETWORKS", false),
+		JWTSecret:                 strings.TrimSpace(os.Getenv("JWT_SECRET")),
+		AdminUsername:             env("ADMIN_USERNAME", "admin"),
+		AdminPassword:             strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")),
+	}
+	if isPlaceholderSecret(cfg.JWTSecret) {
+		log.Printf("config: JWT_SECRET still has the example placeholder value; ignoring it and generating a random secret")
+		cfg.JWTSecret = ""
 	}
 	if cfg.JWTSecret == "" {
 		cfg.JWTSecret = randomHex(32)
 		cfg.JWTSecretGenerated = true
+	}
+	if isPlaceholderSecret(cfg.AdminPassword) {
+		// Leave the placeholder in place so startup validation rejects it with
+		// an actionable message instead of silently creating a known password.
+		cfg.AdminPasswordPlaceholder = true
 	}
 	if cfg.AdminPassword == "" {
 		cfg.AdminPassword = randomHex(8) // 16 hex chars
 		cfg.AdminPasswordGenerated = true
 	}
 	return cfg
+}
+
+func isPlaceholderSecret(v string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "replace-with")
 }
 
 func env(key, def string) string {

@@ -61,7 +61,7 @@
   </div>
 
   <!-- Error State -->
-  {#if streamsStore.error && !streamsStore.loaded}
+  {#if streamsStore.error}
     <div
       role="alert"
       class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-4 text-sm text-rose-200"

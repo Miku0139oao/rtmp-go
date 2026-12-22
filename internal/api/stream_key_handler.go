@@ -100,7 +100,7 @@ func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) 
 		IsEnabled *bool   `json:"is_enabled"`
 		UserID    *int64  `json:"user_id"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -190,6 +190,11 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid stream key id")
 		return
 	}
+	// Serialise read-modify-write for this key so concurrent edits (for
+	// example a title change racing with a disable toggle) cannot revert each
+	// other by writing back a stale full row.
+	unlock := rt.lockStreamKey(id)
+	defer unlock()
 	k, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, id)
 	if status != 0 {
 		writeErr(w, status, msg)
@@ -201,7 +206,7 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 		Title     *string `json:"title"`
 		IsEnabled *bool   `json:"is_enabled"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -260,11 +265,14 @@ func (rt *Router) handleDeleteStreamKey(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid stream key id")
 		return
 	}
+	unlock := rt.lockStreamKey(id)
+	defer unlock()
 	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, id); status != 0 {
 		writeErr(w, status, msg)
 		return
 	}
-	// Kick a live publisher first; its cleanup stops the relay session.
+	// Kick a live publisher first; its cleanup stops the relay session. The
+	// stream is unregistered synchronously so the row and UI reflect it at once.
 	rt.hub.KickStreamKey(id)
 	if err := rt.db.DeleteStreamKey(r.Context(), id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {

@@ -27,19 +27,30 @@
     };
   });
 
-  // Start / stop shared WebSocket lifecycle based on authentication state
+  // Start / stop shared WebSocket lifecycle based on authentication state.
+  // Also reset per-session stores whenever the signed-in user identity changes
+  // (login, logout, or switching accounts) so stale data never leaks across.
+  let lastAuthUserId: number | null = null;
   $effect(() => {
+    const userId = authStore.user?.id ?? null;
+    if (userId !== lastAuthUserId) {
+      lastAuthUserId = userId;
+      statsStore.reset();
+      streamsStore.reset();
+    }
     if (authStore.isAuthenticated) {
       statsStore.start();
     } else {
-      statsStore.reset();
-      streamsStore.reset();
+      statsStore.stop();
     }
   });
 
   // Route guards once auth status is resolved
   $effect(() => {
     if (authStore.loading) return;
+    // Initial session check failed for a non-401 reason: keep showing the
+    // retryable error screen instead of redirecting to /login.
+    if (!authStore.initialized && authStore.initError) return;
 
     if (!authStore.isAuthenticated) {
       if (router.path !== '/login') {
@@ -90,6 +101,26 @@
         <Icon name="spinner" size={16} class="text-emerald-400" />
         <span>正在確認登入狀態…</span>
       </div>
+    </div>
+  </div>
+{:else if authStore.initError && !authStore.initialized}
+  <div class="bg-console-grid flex min-h-screen w-full flex-col items-center justify-center gap-4 px-4">
+    <div class="console-card flex w-full max-w-md flex-col items-center rounded-2xl px-6 py-10 text-center">
+      <div
+        class="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-500/30 bg-rose-500/12 text-rose-300"
+      >
+        <Icon name="alert" size={24} />
+      </div>
+      <h1 class="text-lg font-semibold text-zinc-50">無法連線到伺服器</h1>
+      <p class="mt-2 text-sm leading-relaxed text-zinc-400">{authStore.initError}</p>
+      <button
+        type="button"
+        onclick={() => authStore.init()}
+        class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+      >
+        <Icon name="refresh" size={16} />
+        <span>重試</span>
+      </button>
     </div>
   </div>
 {:else if !authStore.isAuthenticated || router.path === '/login'}

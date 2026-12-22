@@ -101,6 +101,21 @@ func normalizeDataPayload(payload []byte) []byte {
 	return payload
 }
 
+// isOnMetaDataPayload reports whether an already @setDataFrame-normalized AMF0
+// data payload starts with the "onMetaData" marker string (as opposed to
+// |RtmpSampleAccess, onTextData, onCuePoint and similar side-channel data).
+func isOnMetaDataPayload(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	first, _, err := DecodeAMF0(payload)
+	if err != nil {
+		return false
+	}
+	s, ok := first.(string)
+	return ok && s == "onMetaData"
+}
+
 // MetadataInfo holds the few onMetaData fields worth surfacing in the UI.
 type MetadataInfo struct {
 	Width      int

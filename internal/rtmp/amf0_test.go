@@ -132,6 +132,64 @@ func mustFail(t *testing.T, data []byte) error {
 	return err
 }
 
+func TestAMF0DepthAndValueLimits(t *testing.T) {
+	// Deeply nested objects must be rejected instead of overflowing the stack.
+	nestObjects := func(levels int) []byte {
+		b := make([]byte, 0, levels*4+3+levels*3)
+		for i := 0; i < levels; i++ {
+			b = append(b, amfObject, 0x00, 0x01, 'a')
+		}
+		b = append(b, amfNull)
+		for i := 0; i < levels; i++ {
+			b = append(b, 0x00, 0x00, amfObjectEnd)
+		}
+		return b
+	}
+	if _, err := DecodeAMF0All(nestObjects(maxAMFDepth)); err != nil {
+		t.Fatalf("nesting at depth %d should decode: %v", maxAMFDepth, err)
+	}
+	if _, err := DecodeAMF0All(nestObjects(maxAMFDepth + 1)); !errors.Is(err, ErrAMF0Decode) {
+		t.Fatalf("nesting beyond depth %d: err = %v, want ErrAMF0Decode", maxAMFDepth, err)
+	}
+
+	// Deeply nested strict arrays are bounded as well.
+	nestArrays := func(levels int) []byte {
+		b := make([]byte, 0, levels*5+1)
+		for i := 0; i < levels; i++ {
+			b = append(b, amfStrictArray, 0x00, 0x00, 0x00, 0x01)
+		}
+		return append(b, amfNull)
+	}
+	if _, err := DecodeAMF0All(nestArrays(maxAMFDepth - 1)); err != nil {
+		t.Fatalf("array nesting at limit should decode: %v", err)
+	}
+	if _, err := DecodeAMF0All(nestArrays(maxAMFDepth + 5)); !errors.Is(err, ErrAMF0Decode) {
+		t.Fatalf("deep array nesting: err = %v, want ErrAMF0Decode", err)
+	}
+
+	// A huge strict-array count is rejected before anything is allocated.
+	absurd := []byte{amfStrictArray, 0xFF, 0xFF, 0xFF, 0xFF}
+	if _, err := DecodeAMF0All(absurd); !errors.Is(err, ErrAMF0Decode) {
+		t.Fatalf("absurd strict array: err = %v, want ErrAMF0Decode", err)
+	}
+
+	// Total decoded value count is capped per message.
+	makeArray := func(n int) []byte {
+		b := make([]byte, 0, 5+n)
+		b = append(b, amfStrictArray, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		for i := 0; i < n; i++ {
+			b = append(b, amfNull)
+		}
+		return b
+	}
+	if _, err := DecodeAMF0All(makeArray(maxAMFValues - 1)); err != nil {
+		t.Fatalf("array at value limit should decode: %v", err)
+	}
+	if _, err := DecodeAMF0All(makeArray(maxAMFValues + 1)); !errors.Is(err, ErrAMF0Decode) {
+		t.Fatalf("array beyond value limit: err = %v, want ErrAMF0Decode", err)
+	}
+}
+
 func TestAMF0ObjectHelpers(t *testing.T) {
 	obj := Object{"app": "live", "port": float64(1935)}
 	if s, ok := AmfString(obj, "app"); !ok || s != "live" {

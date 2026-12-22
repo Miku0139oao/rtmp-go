@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"rtmp-relay/internal/auth"
@@ -28,7 +29,15 @@ type Options struct {
 	RTMPPort     int
 	RTMPSEnabled bool
 	RTMPSPort    int
+	// RTMPSActive, when set, overrides RTMPSEnabled with the live listener
+	// state (RTMPS may come up after startup once certificates appear).
+	RTMPSActive func() bool
+	// RelayAllowPrivateNetworks lets relay targets point at loopback/private
+	// addresses (off by default to prevent SSRF by non-admin users).
+	RelayAllowPrivateNetworks bool
 }
+
+const streamKeyLockStripes = 64
 
 // Router wires the HTTP API, WebSocket, HTTP-FLV and embedded WebUI together.
 type Router struct {
@@ -43,6 +52,10 @@ type Router struct {
 	api    *http.ServeMux
 	static http.Handler
 
+	logins    *loginLimiter
+	bcryptSem chan struct{}
+	keyLocks  [streamKeyLockStripes]sync.Mutex
+
 	cancel    context.CancelFunc
 	statsDone chan struct{}
 }
@@ -50,16 +63,18 @@ type Router struct {
 // NewRouter builds the router and starts the 1-second stats/WebSocket loop.
 func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayManager, tokens *auth.TokenManager) *Router {
 	rt := &Router{
-		opts:   opts,
-		db:     database,
-		hub:    hub,
-		relays: relays,
-		tokens: tokens,
-		mw:     auth.NewMiddleware(tokens, database),
-		stats:  NewStatsEngine(hub, relays),
-		ws:     newWSHub(),
-		api:    http.NewServeMux(),
-		static: newStaticHandler(),
+		opts:      opts,
+		db:        database,
+		hub:       hub,
+		relays:    relays,
+		tokens:    tokens,
+		mw:        auth.NewMiddleware(tokens, database),
+		stats:     NewStatsEngine(hub, relays),
+		ws:        newWSHub(),
+		api:       http.NewServeMux(),
+		static:    newStaticHandler(),
+		logins:    newLoginLimiter(),
+		bcryptSem: make(chan struct{}, bcryptConcurrency),
 	}
 	rt.routes()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -67,6 +82,15 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 	rt.statsDone = make(chan struct{})
 	go rt.runStats(ctx)
 	return rt
+}
+
+// lockStreamKey serialises mutations (and the relay sync that follows them) for
+// one stream key so concurrent requests cannot clobber each other or push a
+// stale relay target list onto live workers.
+func (rt *Router) lockStreamKey(id int64) func() {
+	m := &rt.keyLocks[uint64(id)%streamKeyLockStripes]
+	m.Lock()
+	return m.Unlock
 }
 
 // Close stops the stats loop and closes WebSocket clients.
@@ -122,8 +146,8 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	p := r.URL.Path
 	switch {
-	case p == "/api/v1" || strings.HasPrefix(p, "/api/v1/"):
-		rt.api.ServeHTTP(w, r)
+	case p == "/api" || strings.HasPrefix(p, "/api/"):
+		serveAPI(rt.api, w, r)
 	case strings.HasPrefix(p, "/live/"):
 		rt.handleFLV(w, r)
 	default:
@@ -132,12 +156,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleFLV serves GET /live/{app}/{stream_key}.flv to any authenticated user.
+// Cookie or ?token= authentication is accepted for this streaming endpoint.
 func (rt *Router) handleFLV(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		auth.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if rt.mw.ResolveUser(r) == nil {
+	if rt.mw.ResolveUserAllowQuery(r, true) == nil {
 		auth.WriteError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
@@ -251,33 +276,57 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	auth.WriteError(w, status, msg)
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+// bodyReadTimeout bounds how long a client may take to deliver a JSON request
+// body; the HTTP server only sets a header timeout, so without this a stalled
+// body could pin a handler goroutine indefinitely.
+const bodyReadTimeout = 10 * time.Second
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return errors.New("empty request body")
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return errors.New("empty request body")
-		}
+		return decodeBodyError(err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New("invalid JSON body")
 	}
 	return nil
 }
 
 // decodeOptionalJSON decodes a JSON body when present; an empty body is not an error.
-func decodeOptionalJSON(r *http.Request, dst any) error {
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
+		return decodeBodyError(err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New("invalid JSON body")
 	}
 	return nil
+}
+
+func decodeBodyError(err error) error {
+	if errors.Is(err, io.EOF) {
+		return errors.New("empty request body")
+	}
+	if strings.HasPrefix(err.Error(), "json: unknown field ") {
+		return errors.New("invalid JSON body: " + err.Error())
+	}
+	return errors.New("invalid JSON body")
 }
 
 func parseIDParam(r *http.Request) (int64, bool) {

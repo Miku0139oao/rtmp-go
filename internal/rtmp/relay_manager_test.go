@@ -41,6 +41,14 @@ func closedChan() <-chan struct{} {
 func TestRelayWorkerDropFramePolicy(t *testing.T) {
 	opts := RelayManagerOptions{QueueSize: 4}.withDefaults()
 	w := newRelayWorker(&relaySession{}, RelayTargetConfig{ID: 1}, nil, opts)
+	done := closedChan()
+
+	// Prime with a keyframe: until one is seen, a worker ignores video delta
+	// frames (it has no complete GOP to start from). Drain it so the queue is empty.
+	w.enqueue(Packet{TypeID: msgVideo, Timestamp: 0, Payload: keyFrame(0), IsKeyFrame: true})
+	if _, ok := w.nextPacket(done); !ok {
+		t.Fatal("failed to drain priming keyframe")
+	}
 
 	// Fill the queue with non-critical audio frames.
 	for i := byte(1); i <= 4; i++ {
@@ -69,7 +77,6 @@ func TestRelayWorkerDropFramePolicy(t *testing.T) {
 	}
 
 	// Drain and verify order and contents: audio(3), audio(4), keyframe(6), video seq.
-	done := closedChan()
 	var got []Packet
 	for i := 0; i < 4; i++ {
 		pkt, ok := w.nextPacket(done)
@@ -80,6 +87,22 @@ func TestRelayWorkerDropFramePolicy(t *testing.T) {
 	}
 	if got[0].Timestamp != 3 || got[1].Timestamp != 4 || got[2].Timestamp != 6 || !got[2].IsKeyFrame || got[3].Timestamp != 7 || !got[3].IsSeqHeader {
 		t.Fatalf("drained packets out of order: %+v", []uint32{got[0].Timestamp, got[1].Timestamp, got[2].Timestamp, got[3].Timestamp})
+	}
+
+	// A fresh worker (no cached GOP) drops video delta frames until a keyframe.
+	wKey := newRelayWorker(&relaySession{}, RelayTargetConfig{ID: 9}, nil, opts)
+	wKey.enqueue(Packet{TypeID: msgVideo, Timestamp: 1, Payload: interFrame(1)})
+	wKey.enqueue(Packet{TypeID: msgAudio, Timestamp: 2, Payload: audioFrame(2)})
+	wKey.enqueue(Packet{TypeID: msgVideo, Timestamp: 3, Payload: keyFrame(3), IsKeyFrame: true})
+	wKey.enqueue(Packet{TypeID: msgVideo, Timestamp: 4, Payload: interFrame(4)})
+	if p, ok := wKey.nextPacket(done); !ok || p.TypeID != msgAudio || p.Timestamp != 2 {
+		t.Fatalf("first queued packet after drop-filtering = %+v ok=%v, want audio@2", p, ok)
+	}
+	if p, ok := wKey.nextPacket(done); !ok || !p.IsKeyFrame || p.Timestamp != 3 {
+		t.Fatalf("second queued packet = %+v ok=%v, want keyframe@3", p, ok)
+	}
+	if p, ok := wKey.nextPacket(done); !ok || p.IsKeyFrame || p.Timestamp != 4 {
+		t.Fatalf("third queued packet = %+v ok=%v, want inter@4", p, ok)
 	}
 
 	// Evicting a non-critical packet from the middle must preserve the order of critical packets.
@@ -205,10 +228,11 @@ func (s *packetSink) total() int {
 func TestRelayManagerMockPlatforms(t *testing.T) {
 	mainHub := NewHub()
 	mgr := NewRelayManager(mainHub, RelayManagerOptions{
-		BaseBackoff: 120 * time.Millisecond,
-		MaxBackoff:  400 * time.Millisecond,
-		DialTimeout: 2 * time.Second,
-		QueueSize:   64,
+		BaseBackoff:          120 * time.Millisecond,
+		MaxBackoff:           400 * time.Millisecond,
+		DialTimeout:          2 * time.Second,
+		QueueSize:            64,
+		AllowPrivateNetworks: true, // mock platforms listen on 127.0.0.1
 	})
 	platA := newMockPlatform(t)
 	platB := newMockPlatform(t)
@@ -240,7 +264,9 @@ func TestRelayManagerMockPlatforms(t *testing.T) {
 		}
 		return &PublishCredentials{Allowed: false, Reason: "Invalid stream key"}, nil
 	}
-	ingest.OnPublishStart = func(s *Stream) { mgr.StartStream(s, getTargets()) }
+	ingest.OnPublishStart = func(s *Stream) {
+		mgr.StartStream(s, getTargets)
+	}
 	ingest.OnPublishEnd = func(s *Stream) { mgr.StopStream(s) }
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -254,11 +280,14 @@ func TestRelayManagerMockPlatforms(t *testing.T) {
 	})
 
 	// An unauthorized publish must be rejected with NetStream.Publish.BadName.
-	if _, err := Publish(context.Background(), "rtmp://"+ln.Addr().String()+"/live/wrong-key", 2*time.Second); err == nil {
+	localPub := func(rawURL string, timeout time.Duration) (*Client, error) {
+		return PublishWithOptions(context.Background(), rawURL, timeout, PublishOptions{AllowPrivateNetworks: true})
+	}
+	if _, err := localPub("rtmp://"+ln.Addr().String()+"/live/wrong-key", 2*time.Second); err == nil {
 		t.Fatal("publishing with a wrong key unexpectedly succeeded")
 	}
 
-	pub, err := Publish(context.Background(), "rtmp://"+ln.Addr().String()+"/live/main", 3*time.Second)
+	pub, err := localPub("rtmp://"+ln.Addr().String()+"/live/main", 3*time.Second)
 	if err != nil {
 		t.Fatalf("main publisher connect: %v", err)
 	}
@@ -495,4 +524,70 @@ func TestRelayManagerMockPlatforms(t *testing.T) {
 	waitFor(t, 4*time.Second, "mock platforms disconnected", func() bool {
 		return platA.hub.Get("live", "keyA") == nil && platB.hub.Get("live", "keyB") == nil && platC.hub.Get("live", "keyC") == nil
 	})
+}
+
+func TestSameConnectionTargetAndConfigUpdate(t *testing.T) {
+	base := RelayTargetConfig{
+		ID: 1, StreamKeyID: 2, Platform: "youtube", Name: "Main",
+		RTMPURL: "rtmp://a.rtmp.youtube.com/live2", StreamSecret: "sec", Enabled: true,
+	}
+	if !sameConnectionTarget(base, base) {
+		t.Fatal("identical configs must compare equal")
+	}
+	displayOnly := base
+	displayOnly.Name = "Renamed"
+	displayOnly.Platform = "custom"
+	if !sameConnectionTarget(base, displayOnly) {
+		t.Fatal("display-only change (name/platform) must not reconnect the worker")
+	}
+	for _, mutate := range []func(*RelayTargetConfig){
+		func(c *RelayTargetConfig) { c.RTMPURL = "rtmp://b.rtmp.youtube.com/live2" },
+		func(c *RelayTargetConfig) { c.StreamSecret = "other" },
+		func(c *RelayTargetConfig) { c.Enabled = false },
+		func(c *RelayTargetConfig) { c.ID = 9 },
+		func(c *RelayTargetConfig) { c.StreamKeyID = 9 },
+	} {
+		changed := base
+		mutate(&changed)
+		if sameConnectionTarget(base, changed) {
+			t.Fatalf("connection-affecting change compared equal: %+v", changed)
+		}
+	}
+
+	// setConfig updates the metadata a worker reads on its next (re)connect.
+	w := newRelayWorker(&relaySession{}, base, nil, RelayManagerOptions{QueueSize: 4}.withDefaults())
+	w.setConfig(displayOnly)
+	if got := w.config(); got.Name != "Renamed" || got.Platform != "custom" || got.RTMPURL != base.RTMPURL {
+		t.Fatalf("worker config after setConfig = %+v", got)
+	}
+}
+
+func TestStartStreamIgnoresReplacedPublisher(t *testing.T) {
+	hub := NewHub()
+	mgr := NewRelayManager(hub, RelayManagerOptions{QueueSize: 8, AllowPrivateNetworks: true})
+	info := PublishInfo{App: "live", StreamKey: "k", StreamKeyID: 1, UserID: 1, Username: "u"}
+	first, _ := hub.Register(info, nil)
+	second, replaced := hub.Register(info, nil)
+	if replaced != first {
+		t.Fatal("Register did not return the replaced stream")
+	}
+	defer hub.Unregister(second)
+
+	loaded := false
+	mgr.StartStream(first, func() []RelayTargetConfig {
+		loaded = true
+		return []RelayTargetConfig{{ID: 1, StreamKeyID: 1, RTMPURL: "rtmp://127.0.0.1:1/live", StreamSecret: "x", Enabled: true}}
+	})
+	if loaded || mgr.ActiveSessionCount() != 0 {
+		t.Fatalf("late StartStream for a replaced publisher was accepted (loaded=%v sessions=%d)", loaded, mgr.ActiveSessionCount())
+	}
+
+	mgr.StartStream(second, func() []RelayTargetConfig { return nil })
+	defer mgr.StopStream(second)
+	if mgr.ActiveSessionCount() != 1 {
+		t.Fatalf("accepted StartStream did not install a session: %d", mgr.ActiveSessionCount())
+	}
+	if hub.Get("live", "k") != second {
+		t.Fatal("hub current stream mismatch")
+	}
 }

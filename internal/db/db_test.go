@@ -72,6 +72,92 @@ func TestUsersAndCascade(t *testing.T) {
 	}
 }
 
+func TestUpdateUserAtomicAndLastAdmin(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	admin, err := d.CreateUser(ctx, "root", "hash", RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser admin: %v", err)
+	}
+	alice, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+
+	// A partial patch only touches the provided fields.
+	newName := "alice2"
+	updated, err := d.UpdateUserAtomic(ctx, alice.ID, admin.ID, UserPatch{Username: &newName})
+	if err != nil {
+		t.Fatalf("UpdateUserAtomic username: %v", err)
+	}
+	if updated.Username != "alice2" || updated.Role != RoleUser || !updated.IsActive || updated.PasswordHash != "hash" {
+		t.Fatalf("partial update changed unrelated fields: %+v", updated)
+	}
+	if updated.TokenVersion != 0 {
+		t.Fatalf("token version after username change = %d, want 0", updated.TokenVersion)
+	}
+
+	// Changing the password bumps token_version and leaves the new username intact.
+	newHash := "newhash"
+	updated, err = d.UpdateUserAtomic(ctx, alice.ID, admin.ID, UserPatch{PasswordHash: &newHash})
+	if err != nil {
+		t.Fatalf("UpdateUserAtomic password: %v", err)
+	}
+	if updated.PasswordHash != newHash || updated.Username != "alice2" || updated.TokenVersion != 1 {
+		t.Fatalf("password update = %+v", updated)
+	}
+
+	// The last active admin can be neither demoted, deactivated nor deleted.
+	userRole := RoleUser
+	inactive := false
+	if _, err := d.UpdateUserAtomic(ctx, admin.ID, 9999, UserPatch{Role: &userRole}); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("demote last admin err = %v, want ErrLastAdmin", err)
+	}
+	if _, err := d.UpdateUserAtomic(ctx, admin.ID, 9999, UserPatch{IsActive: &inactive}); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("deactivate last admin err = %v, want ErrLastAdmin", err)
+	}
+	if err := d.DeleteUserAtomic(ctx, admin.ID); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("delete last admin err = %v, want ErrLastAdmin", err)
+	}
+	// Self-lockout is reported when an admin targets their own account.
+	if _, err := d.UpdateUserAtomic(ctx, admin.ID, admin.ID, UserPatch{IsActive: &inactive}); !errors.Is(err, ErrSelfLockout) {
+		t.Fatalf("self-deactivate err = %v, want ErrSelfLockout", err)
+	}
+
+	// With a second active admin the change is allowed, after which the guard
+	// protects the remaining admin.
+	admin2, err := d.CreateUser(ctx, "root2", "hash", RoleAdmin)
+	if err != nil {
+		t.Fatalf("CreateUser admin2: %v", err)
+	}
+	if _, err := d.UpdateUserAtomic(ctx, admin.ID, admin2.ID, UserPatch{IsActive: &inactive}); err != nil {
+		t.Fatalf("deactivate admin with second admin present: %v", err)
+	}
+	if err := d.DeleteUserAtomic(ctx, admin2.ID); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("delete remaining active admin err = %v, want ErrLastAdmin", err)
+	}
+	if _, err := d.UpdateUserAtomic(ctx, admin2.ID, admin2.ID, UserPatch{IsActive: &inactive}); !errors.Is(err, ErrSelfLockout) {
+		t.Fatalf("admin2 self-deactivate err = %v, want ErrSelfLockout", err)
+	}
+
+	// Logout/password revocation helper.
+	if err := d.BumpTokenVersion(ctx, alice.ID); err != nil {
+		t.Fatalf("BumpTokenVersion: %v", err)
+	}
+	got, err := d.GetUserByID(ctx, alice.ID)
+	if err != nil || got.TokenVersion != 2 {
+		t.Fatalf("token version after bump = %+v (err %v), want 2", got, err)
+	}
+	if err := d.BumpTokenVersion(ctx, 99999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("BumpTokenVersion missing user err = %v, want ErrNotFound", err)
+	}
+
+	n, err := d.CountUsers(ctx)
+	if err != nil || n != 3 {
+		t.Fatalf("CountUsers = %d (err %v), want 3", n, err)
+	}
+}
+
 func TestLookupPublish(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t)

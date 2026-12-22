@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"rtmp-relay/internal/api"
 	"rtmp-relay/internal/auth"
@@ -20,10 +22,31 @@ import (
 	"rtmp-relay/internal/rtmp"
 )
 
+// rtmpsRetryInterval is how often RTMPS startup is retried when the Caddy
+// certificate files are not on disk yet (for example during first-boot ACME
+// issuance).
+const rtmpsRetryInterval = 15 * time.Second
+
+func validateAdminPassword(pw string, placeholder bool) string {
+	if placeholder {
+		return "ADMIN_PASSWORD still has the example placeholder value; set a real password or leave it unset to auto-generate one"
+	}
+	if utf8.RuneCountInString(pw) < 8 {
+		return "ADMIN_PASSWORD must be at least 8 characters"
+	}
+	if len(pw) > 72 {
+		return "ADMIN_PASSWORD must be at most 72 bytes (bcrypt limit)"
+	}
+	return ""
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("[rtmp-relay] ")
 	cfg := config.Load()
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	database, err := db.Open(cfg.DBPath)
 	if err != nil {
@@ -31,17 +54,36 @@ func main() {
 	}
 	defer database.Close()
 
-	// Bootstrap the initial admin account on an empty database.
-	adminHash, err := auth.HashPassword(cfg.AdminPassword)
-	if err != nil {
-		log.Fatalf("hash admin password: %v", err)
-	}
+	// Bootstrap the initial admin account on an empty database. ADMIN_PASSWORD
+	// is only validated and hashed when it will actually be used, so a leftover
+	// env value (for example an over-long passphrase) cannot block restarts
+	// once an admin already exists.
 	bootCtx, cancelBoot := context.WithTimeout(context.Background(), 10*time.Second)
-	created, err := database.EnsureAdmin(bootCtx, cfg.AdminUsername, adminHash)
-	cancelBoot()
+	userCount, err := database.CountUsers(bootCtx)
 	if err != nil {
-		log.Fatalf("bootstrap admin user: %v", err)
+		cancelBoot()
+		log.Fatalf("count users: %v", err)
 	}
+	created := false
+	if userCount == 0 {
+		if !cfg.AdminPasswordGenerated {
+			if msg := validateAdminPassword(cfg.AdminPassword, cfg.AdminPasswordPlaceholder); msg != "" {
+				cancelBoot()
+				log.Fatalf("invalid ADMIN_PASSWORD: %s", msg)
+			}
+		}
+		adminHash, herr := auth.HashPassword(cfg.AdminPassword)
+		if herr != nil {
+			cancelBoot()
+			log.Fatalf("hash admin password: %v", herr)
+		}
+		created, err = database.EnsureAdmin(bootCtx, cfg.AdminUsername, adminHash)
+		if err != nil {
+			cancelBoot()
+			log.Fatalf("bootstrap admin user: %v", err)
+		}
+	}
+	cancelBoot()
 	if created {
 		if cfg.AdminPasswordGenerated {
 			log.Printf("initial admin account created: username=%q password=%q (set ADMIN_PASSWORD to choose your own)", cfg.AdminUsername, cfg.AdminPassword)
@@ -56,7 +98,9 @@ func main() {
 	tokens := auth.NewTokenManager(cfg.JWTSecret, 24*time.Hour)
 
 	hub := rtmp.NewHub()
-	relays := rtmp.NewRelayManager(hub, rtmp.RelayManagerOptions{})
+	relays := rtmp.NewRelayManager(hub, rtmp.RelayManagerOptions{
+		AllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
+	})
 
 	ingest := rtmp.NewServer(hub)
 	ingest.Authorize = func(ctx context.Context, app, key string) (*rtmp.PublishCredentials, error) {
@@ -82,26 +126,31 @@ func main() {
 		}, nil
 	}
 	ingest.OnPublishStart = func(s *rtmp.Stream) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		targets, err := database.ListRelayTargetsByStreamKey(ctx, s.Info.StreamKeyID)
-		if err != nil {
-			log.Printf("load relay targets for stream key %d: %v", s.Info.StreamKeyID, err)
-			return
-		}
-		cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
-		for _, t := range targets {
-			cfgs = append(cfgs, rtmp.RelayTargetConfig{
-				ID:           t.ID,
-				StreamKeyID:  t.StreamKeyID,
-				Platform:     t.Platform,
-				Name:         t.Name,
-				RTMPURL:      t.RTMPURL,
-				StreamSecret: t.StreamSecret,
-				Enabled:      t.IsEnabled,
-			})
-		}
-		relays.StartStream(s, cfgs)
+		// Targets are loaded by the relay manager after the session is
+		// registered (under its lock), so a relay edit racing with stream start
+		// is never lost.
+		relays.StartStream(s, func() []rtmp.RelayTargetConfig {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			targets, err := database.ListRelayTargetsByStreamKey(ctx, s.Info.StreamKeyID)
+			if err != nil {
+				log.Printf("load relay targets for stream key %d: %v", s.Info.StreamKeyID, err)
+				return nil
+			}
+			cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
+			for _, t := range targets {
+				cfgs = append(cfgs, rtmp.RelayTargetConfig{
+					ID:           t.ID,
+					StreamKeyID:  t.StreamKeyID,
+					Platform:     t.Platform,
+					Name:         t.Name,
+					RTMPURL:      t.RTMPURL,
+					StreamSecret: t.StreamSecret,
+					Enabled:      t.IsEnabled,
+				})
+			}
+			return cfgs
+		})
 	}
 	ingest.OnPublishEnd = func(s *rtmp.Stream) {
 		relays.StopStream(s)
@@ -122,48 +171,85 @@ func main() {
 		log.Printf("RTMP ingest listening on :%d", cfg.RTMPPort)
 	}
 
-	rtmpsActive := false
+	var rtmpsActive atomic.Bool
+	tryStartRTMPS := func(logFailure bool) bool {
+		if sigCtx.Err() != nil {
+			return false
+		}
+		reloader, err := rtmp.NewCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			if logFailure {
+				log.Printf("WARNING: RTMPS disabled for now, failed to load certificate: %v (falling back to plain RTMP only)", err)
+			}
+			return false
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.RTMPSPort))
+		if err != nil {
+			if logFailure {
+				log.Printf("WARNING: RTMPS disabled for now, cannot listen on :%d: %v (falling back to plain RTMP only)", cfg.RTMPSPort, err)
+			}
+			return false
+		}
+		tlsCfg := &tls.Config{
+			GetCertificate: reloader.GetCertificate,
+			MinVersion:     tls.VersionTLS12,
+		}
+		rtmpsActive.Store(true)
+		go func() {
+			if err := ingest.Serve(tls.NewListener(ln, tlsCfg)); err != nil {
+				rtmpsActive.Store(false)
+				log.Printf("RTMPS server stopped: %v", err)
+			}
+		}()
+		log.Printf("RTMPS ingest listening on :%d (certificate hot-reload from %s)", cfg.RTMPSPort, cfg.TLSCertFile)
+		return true
+	}
 	if cfg.RTMPSEnabled {
 		switch {
 		case cfg.TLSCertFile == "" || cfg.TLSKeyFile == "":
 			log.Printf("WARNING: RTMPS_ENABLED=true but TLS_CERT_FILE/TLS_KEY_FILE are not set; RTMPS disabled, falling back to plain RTMP only")
 		default:
-			reloader, err := rtmp.NewCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
-			if err != nil {
-				log.Printf("WARNING: RTMPS disabled, failed to load certificate: %v (falling back to plain RTMP only)", err)
-				break
+			if !tryStartRTMPS(true) {
+				// Caddy may still be obtaining the certificate (first boot,
+				// ACME issuance); keep retrying in the background instead of
+				// leaving RTMPS disabled until a manual restart.
+				log.Printf("RTMPS will be retried every %s until the certificate files are available", rtmpsRetryInterval)
+				go func() {
+					ticker := time.NewTicker(rtmpsRetryInterval)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-sigCtx.Done():
+							return
+						case <-ticker.C:
+							if tryStartRTMPS(false) {
+								return
+							}
+						}
+					}
+				}()
 			}
-			ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.RTMPSPort))
-			if err != nil {
-				log.Printf("WARNING: RTMPS disabled, cannot listen on :%d: %v (falling back to plain RTMP only)", cfg.RTMPSPort, err)
-				break
-			}
-			tlsCfg := &tls.Config{
-				GetCertificate: reloader.GetCertificate,
-				MinVersion:     tls.VersionTLS12,
-			}
-			rtmpsActive = true
-			go func() {
-				if err := ingest.Serve(tls.NewListener(ln, tlsCfg)); err != nil {
-					log.Printf("RTMPS server stopped: %v", err)
-				}
-			}()
-			log.Printf("RTMPS ingest listening on :%d (certificate hot-reload from %s)", cfg.RTMPSPort, cfg.TLSCertFile)
 		}
 	}
-	if !rtmpActive && !rtmpsActive {
+	if !rtmpActive && !rtmpsActive.Load() {
 		log.Printf("WARNING: no ingest listener is active (RTMP_ENABLED=false and RTMPS unavailable)")
 	}
-	if cfg.RTMPSEnabled && !rtmpsActive {
-		log.Printf("WARNING: RTMPS_ENABLED=true but RTMPS is not active; the WebUI will hide RTMPS URLs")
+	if cfg.RTMPSEnabled && !rtmpsActive.Load() {
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			log.Printf("WARNING: RTMPS_ENABLED=true but RTMPS is not active yet; the WebUI will show RTMPS URLs once it comes up")
+		} else {
+			log.Printf("WARNING: RTMPS_ENABLED=true but RTMPS is not active; the WebUI will hide RTMPS URLs")
+		}
 	}
 
 	router := api.NewRouter(api.Options{
-		PublicDomain: cfg.PublicDomain,
-		RTMPEnabled:  rtmpActive,
-		RTMPPort:     cfg.RTMPPort,
-		RTMPSEnabled: rtmpsActive,
-		RTMPSPort:    cfg.RTMPSPort,
+		PublicDomain:              cfg.PublicDomain,
+		RTMPEnabled:               rtmpActive,
+		RTMPPort:                  cfg.RTMPPort,
+		RTMPSEnabled:              rtmpsActive.Load(),
+		RTMPSPort:                 cfg.RTMPSPort,
+		RTMPSActive:               rtmpsActive.Load,
+		RelayAllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
@@ -182,8 +268,6 @@ func main() {
 	}()
 	log.Printf("WebUI/API/HTTP-FLV listening on http://%s (public domain: %q)", cfg.HTTPAddr, cfg.PublicDomain)
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	<-sigCtx.Done()
 	log.Printf("shutting down...")
 

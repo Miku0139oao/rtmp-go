@@ -6,6 +6,10 @@ class AuthStore {
   user = $state<User | null>(null);
   loading = $state(true);
   initialized = $state(false);
+  // initError is set when the initial session check failed for a reason other
+  // than 401 (for example the backend is unreachable or returned 5xx). In that
+  // case the user is not treated as logged out; the UI offers a retry.
+  initError = $state<string | null>(null);
   isAuthenticated = $derived(this.user !== null);
   isAdmin = $derived(this.user?.role === 'admin');
 
@@ -18,18 +22,25 @@ class AuthStore {
   async init(): Promise<void> {
     if (this.initialized) return;
     this.loading = true;
+    this.initError = null;
     try {
       const res = await api.me(true);
       this.user = res.user;
+      this.initialized = true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         this.user = null;
+        this.initialized = true;
       } else {
-        this.user = null;
+        // Network failure or server error: keep the session undecided so the
+        // user can retry instead of being bounced to the login screen.
+        this.initError =
+          err instanceof ApiError && err.message
+            ? err.message
+            : '無法連線到伺服器，請確認網路與後端服務狀態';
       }
     } finally {
       this.loading = false;
-      this.initialized = true;
     }
   }
 
@@ -38,6 +49,7 @@ class AuthStore {
     this.user = res.user;
     this.loading = false;
     this.initialized = true;
+    this.initError = null;
     return res.user;
   }
 
@@ -57,6 +69,7 @@ class AuthStore {
     this.user = null;
     this.loading = false;
     this.initialized = true;
+    this.initError = null;
     if (router.path !== '/login' || wasLoggedIn) {
       router.navigate('/login', { replace: true });
     }

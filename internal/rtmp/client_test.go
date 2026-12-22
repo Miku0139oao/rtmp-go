@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,16 +206,20 @@ func TestPublishRTMPS(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	url := "rtmps://127.0.0.1:" + itoaPort(port) + "/live/secure-key"
 
-	// Default verification rejects our private CA.
-	if c, err := Publish(context.Background(), url, 2*time.Second); err == nil {
+	// The first publish attempt to 127.0.0.1 also opts into private networks so
+	// the failure comes from certificate verification, not the SSRF guard.
+	if c, err := PublishWithOptions(context.Background(), url, 2*time.Second, PublishOptions{AllowPrivateNetworks: true}); err == nil {
 		c.Close()
 		t.Fatal("Publish to rtmps with an untrusted certificate unexpectedly succeeded")
 	}
 
 	// With the test CA in the root pool the RTMPS publish handshake succeeds.
-	client, err := PublishWithTLS(context.Background(), url, 3*time.Second, &tls.Config{RootCAs: pool})
+	client, err := PublishWithOptions(context.Background(), url, 3*time.Second, PublishOptions{
+		TLSConfig:            &tls.Config{RootCAs: pool},
+		AllowPrivateNetworks: true,
+	})
 	if err != nil {
-		t.Fatalf("PublishWithTLS: %v", err)
+		t.Fatalf("PublishWithOptions: %v", err)
 	}
 	defer client.Close()
 
@@ -288,6 +293,82 @@ func TestPublishRTMPS(t *testing.T) {
 	snap := stream.Snapshot()
 	if snap.VideoCodec != CodecH264 || snap.AudioCodec != CodecAAC {
 		t.Fatalf("codec info from RTMPS stream = %+v", snap)
+	}
+}
+
+func TestBuildPublishURLRoundTripEscaping(t *testing.T) {
+	cases := []struct {
+		base, secret string
+		wantFull     string
+		wantStream   string
+	}{
+		// '#' must be escaped so it does not start a URL fragment and truncate the secret.
+		{"rtmp://host/live", "abc#def", "rtmp://host/live/abc%23def", "abc#def"},
+		// '%' must be escaped so "%%XX" sequences are not decoded a second time.
+		{"rtmp://host/live", "abc%2Fdef", "rtmp://host/live/abc%252Fdef", "abc%2Fdef"},
+		// A base query string is preserved alongside the stream name.
+		{"rtmp://host/live?foo=1", "abc#def", "rtmp://host/live/abc%23def?foo=1", "abc#def?foo=1"},
+	}
+	for _, tc := range cases {
+		got, err := BuildPublishURL(tc.base, tc.secret)
+		if err != nil {
+			t.Fatalf("BuildPublishURL(%q,%q): %v", tc.base, tc.secret, err)
+		}
+		if got != tc.wantFull {
+			t.Errorf("BuildPublishURL(%q,%q) = %q, want %q", tc.base, tc.secret, got, tc.wantFull)
+		}
+		target, err := parsePublishURL(got)
+		if err != nil {
+			t.Fatalf("parsePublishURL(%q): %v", got, err)
+		}
+		if target.app != "live" || target.streamName != tc.wantStream {
+			t.Errorf("parsePublishURL(%q) = app %q stream %q, want live / %q", got, target.app, target.streamName, tc.wantStream)
+		}
+	}
+}
+
+func TestRelayHostValidation(t *testing.T) {
+	blocked := []string{
+		"localhost", "foo.localhost",
+		"127.0.0.1", "127.1.2.3", "10.0.0.5", "172.16.0.1", "192.168.1.1",
+		"169.254.169.254", "0.0.0.0", "100.64.0.1", "224.0.0.1", "255.255.255.255",
+		"::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::",
+	}
+	for _, h := range blocked {
+		if err := ValidateRelayHost(h); err == nil {
+			t.Errorf("ValidateRelayHost(%q) = nil, want error", h)
+		}
+	}
+	allowed := []string{"a.rtmp.youtube.com", "live.twitch.tv", "8.8.8.8", "2001:4860:4860::8888"}
+	for _, h := range allowed {
+		if err := ValidateRelayHost(h); err != nil {
+			t.Errorf("ValidateRelayHost(%q) = %v, want nil", h, err)
+		}
+	}
+	for _, s := range []string{"127.0.0.1", "10.1.2.3", "::1", "64:ff9b::a00:1", "2002:c0a8:101::"} {
+		if !IsBlockedRelayIP(net.ParseIP(s)) {
+			t.Errorf("IsBlockedRelayIP(%s) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		if IsBlockedRelayIP(net.ParseIP(s)) {
+			t.Errorf("IsBlockedRelayIP(%s) = true, want false", s)
+		}
+	}
+}
+
+func TestPublishRefusesPrivateAddressByDefault(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, raw := range []string{"rtmp://127.0.0.1:1/live/key", "rtmp://[::1]:1/live/key", "rtmp://localhost:1/live/key"} {
+		c, err := Publish(ctx, raw, time.Second)
+		if err == nil {
+			c.Close()
+			t.Fatalf("Publish(%q) unexpectedly succeeded", raw)
+		}
+		if !strings.Contains(err.Error(), "private or loopback") {
+			t.Fatalf("Publish(%q) error = %v, want SSRF refusal", raw, err)
+		}
 	}
 }
 
