@@ -22,6 +22,16 @@ type relayLifecycle struct {
 	relays       *rtmp.RelayManager
 	locker       *api.StreamKeyLocker
 	startSecrets sync.Map // *rtmp.Stream -> map[int64]string
+	// pendingSecrets holds the startSecrets snapshot of a stream that was
+	// replaced in the hub before the replacement broadcast started. It is
+	// consumed if the replacement ends without ever taking a snapshot (e.g.
+	// it fails its publish recheck), and discarded when a replacement starts.
+	pendingSecrets sync.Map // int64 (stream key id) -> map[int64]string
+	// cleanupMu serialises relay session start/end (and one-time secret
+	// cleanup) across stream keys so a broadcast starting on one key cannot
+	// load a shared one-time secret while another key's end-of-broadcast
+	// cleanup is clearing it. Always taken after the per-key stripe lock.
+	cleanupMu    sync.Mutex
 	shuttingDown atomic.Bool
 	logf         func(format string, args ...any)
 }
@@ -49,6 +59,8 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 	}
 	unlock := lc.locker.Lock(s.Info.StreamKeyID)
 	defer unlock()
+	lc.cleanupMu.Lock()
+	defer lc.cleanupMu.Unlock()
 	lc.relays.StartStream(s, func() []rtmp.RelayTargetConfig {
 		ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
 		defer cancel()
@@ -65,7 +77,7 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 			}
 			cfgs = append(cfgs, rtmp.RelayTargetConfig{
 				ID:           t.ID,
-				StreamKeyID:  t.StreamKeyID,
+				StreamKeyID:  s.Info.StreamKeyID,
 				Platform:     t.Platform,
 				Name:         t.Name,
 				RTMPURL:      t.RTMPURL,
@@ -73,6 +85,9 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 				Enabled:      t.IsEnabled,
 			})
 		}
+		// A new broadcast takes over cleanup for this key; any snapshot kept
+		// from a replaced stream is superseded by this one.
+		lc.pendingSecrets.Delete(s.Info.StreamKeyID)
 		lc.startSecrets.Store(s, startSecrets)
 		return cfgs
 	})
@@ -81,8 +96,10 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 // onPublishEnd stops the relay session for s and clears the one-time stream
 // secrets used by this broadcast (see db.ClearOneTimeSecrets for the rotation
 // rules). Cleanup is skipped when the server is shutting down or when a newer
-// stream has already replaced s in the hub: those secrets belong to the newer
-// broadcast and must not be consumed here.
+// stream has already replaced s in the hub and started its own broadcast:
+// those secrets belong to the newer broadcast and must not be consumed here.
+// Shared one-time secrets used by another still-live stream key are kept until
+// the last live broadcast using them ends.
 func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	if s == nil {
 		return
@@ -90,18 +107,47 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	keyID := s.Info.StreamKeyID
 	unlock := lc.locker.Lock(keyID)
 	defer unlock()
+	lc.cleanupMu.Lock()
+	defer lc.cleanupMu.Unlock()
 	lc.relays.StopStream(s)
-	v, ok := lc.startSecrets.LoadAndDelete(s)
-	if !ok || lc.shuttingDown.Load() {
+	v, hasEntry := lc.startSecrets.LoadAndDelete(s)
+	if lc.shuttingDown.Load() {
 		return
+	}
+	var startSecrets map[int64]string
+	if hasEntry {
+		startSecrets = v.(map[int64]string)
 	}
 	if cur := lc.hub.FindByStreamKeyID(keyID); cur != nil && cur != s {
+		// A newer stream replaced s while this broadcast was ending. If that
+		// stream never started its own broadcast (e.g. its publish recheck
+		// failed), keep this snapshot pending so the secrets are still
+		// consumed when the replacement ends.
+		if hasEntry {
+			if _, started := lc.startSecrets.Load(cur); !started {
+				lc.pendingSecrets.Store(keyID, startSecrets)
+			}
+		}
 		return
 	}
-	startSecrets := v.(map[int64]string)
+	if !hasEntry {
+		p, ok := lc.pendingSecrets.LoadAndDelete(keyID)
+		if !ok {
+			return
+		}
+		startSecrets = p.(map[int64]string)
+	}
+	// Other stream keys that are still live may be bound to the same shared
+	// one-time targets and still relaying with this broadcast's secret.
+	liveKeyIDs := make([]int64, 0)
+	for _, st := range lc.hub.ActiveStreams() {
+		if st.Info.StreamKeyID != keyID {
+			liveKeyIDs = append(liveKeyIDs, st.Info.StreamKeyID)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
 	defer cancel()
-	cleared, err := lc.db.ClearOneTimeSecrets(ctx, keyID, startSecrets)
+	cleared, err := lc.db.ClearOneTimeSecrets(ctx, keyID, startSecrets, liveKeyIDs)
 	if err != nil {
 		lc.log("clear one-time relay secrets for stream key %d: %v", keyID, err)
 	} else if cleared > 0 {

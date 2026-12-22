@@ -181,6 +181,25 @@ func (m *RelayManager) RestartWorker(streamKeyID, targetID int64) bool {
 	return sess.restartWorker(targetID)
 }
 
+// RestartTarget force-reconnects targetID in every live session that relays
+// it (shared targets can be bound to several stream keys). It returns true
+// when at least one worker was restarted.
+func (m *RelayManager) RestartTarget(targetID int64) bool {
+	m.mu.Lock()
+	sessions := make([]*relaySession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	restarted := false
+	for _, s := range sessions {
+		if s.restartWorker(targetID) {
+			restarted = true
+		}
+	}
+	return restarted
+}
+
 // StopStream stops the relay session belonging to stream (if it is still current).
 func (m *RelayManager) StopStream(stream *Stream) {
 	if stream == nil {

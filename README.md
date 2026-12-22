@@ -7,7 +7,7 @@
 - **純 Go、零 CGo、零 FFmpeg**：所有轉推都是原畫質封包直通（passthrough），由推流端（如 OBS）統一輸出所有平台相容的碼率（建議 1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps）。
 - **架構分工**：標準版 Caddy 負責 HTTPS（WebUI / API / WebSocket / HTTP-FLV）反向代理與憑證續期；Go 伺服器自行監聽明文 RTMP（1935）與 RTMPS（1936，憑證檔熱載入、續期免重啟），並內建 RTMP/RTMPS 出站客戶端轉推到外部平台。**只要啟用 RTMPS（`RTMPS_ENABLED=true`），明文 RTMP 入站會自動停用**（WebUI 也只顯示 RTMPS 位址），除非明確設定 `RTMP_ALLOW_PLAINTEXT=true`。
 - **WebUI**：Svelte 5 + Vite + Tailwind CSS v4 暗色控制台，以 `go:embed` 打包進單一靜態執行檔。
-- **功能**：JWT + HttpOnly Cookie 登入、bcrypt、**Passkey（WebAuthn）登入與管理**（可註冊多把平台/硬體金鑰，免密碼登入）、Admin/User RBAC、Stream Key 管理、多平台轉推（douyin / bilibili / youtube / twitch / facebook / custom、`rtmp://` 與 `rtmps://`）、**一次性串流**（適合每次開播都換串流碼的平台，如 Facebook：串流碼單次使用，來源直播結束後自動清除，下次開播前再輸入）、直播中熱開關/熱新增/強制重連、非阻塞 fan-out 與丟幀保護、GOP Cache、指數退避自動重連（1s→2s→4s→8s→10s）、HTTP-FLV 低延遲預覽、WebSocket 每秒即時統計、**存取日誌（Access Log）與 HTTP 延遲 p50/p95/p99 統計**（記錄 API／靜態資源／HTTP-FLV／WebSocket 請求，金鑰與 `?token=` 自動去識別化，admin 專用頁面）。
+- **功能**：JWT + HttpOnly Cookie 登入、bcrypt、**Passkey（WebAuthn）登入與管理**（可註冊多把平台/硬體金鑰，免密碼登入）、Admin/User RBAC、Stream Key 管理（可重新生成 `sk_` 推流金鑰）、多平台轉推（douyin / bilibili / youtube / twitch / facebook / custom、`rtmp://` 與 `rtmps://`）、**共享轉推目標**（轉推目標存於共享庫，可同時綁定多個推流金鑰，也可從金鑰解除綁定而不刪除目標）、**一次性串流**（適合每次開播都換串流碼的平台，如 Facebook：串流碼單次使用，來源直播結束後自動清除，下次開播前再輸入）、直播中熱開關/熱新增/強制重連、非阻塞 fan-out 與丟幀保護、GOP Cache、指數退避自動重連（1s→2s→4s→8s→10s）、HTTP-FLV 低延遲預覽、WebSocket 每秒即時統計、**存取日誌（Access Log）與 HTTP 延遲 p50/p95/p99 統計**（記錄 API／靜態資源／HTTP-FLV／WebSocket 請求，金鑰與 `?token=` 自動去識別化，admin 專用頁面）。
 
 ## 目錄結構
 
@@ -47,7 +47,7 @@ docs/API.md            API 契約
 >
 > Passkey（WebAuthn）：登入頁與「帳號安全」頁支援 Passkey 註冊／登入（需 HTTPS 或 `http://localhost` 的安全上下文；RP ID 由 `PUBLIC_DOMAIN` 決定，設定後不受 Host 標頭影響）。註冊新 Passkey 需再次輸入目前密碼；每帳號最多 20 把（儲存時於資料庫交易內再檢查）；`login/begin` 每 IP 每分鐘最多 60 次（超過回 `429`）；登入時簽章計數與 backup flags 會回寫，偵測到計數倒退會記錄 clone warning；並行登入驗證會序列化以避免 clone warning 遺失。Passkey 憑證以公開金鑰與詮釋資料存於 SQLite `passkeys` 表（隨使用者刪除 cascade）。
 >
-> 一次性串流（`is_one_time`）：轉推目標可勾選「一次性串流」，建立時可先留空串流碼（狀態為 `awaiting_secret`），開播前或直播中再設定本次串流碼（直播中設定會立即熱啟動轉推）。來源直播結束時，本場使用的串流碼會自動清除；若直播中把原本已設定的串流碼改為新碼，新碼視為下一場預填而保留。未設定串流碼時不會建立轉推 worker。
+> 一次性串流（`is_one_time`）：轉推目標可勾選「一次性串流」，建立時可先留空串流碼（狀態為 `awaiting_secret`），開播前或直播中再設定本次串流碼（直播中設定會立即熱啟動轉推）。來源直播結束時，本場使用的串流碼會自動清除；若直播中把原本已設定的串流碼改為新碼，新碼視為下一場預填而保留。未設定串流碼時不會建立轉推 worker。共享轉推目標的所有綁定金鑰共用同一組串流碼：只要仍有其他綁定金鑰正在直播，本場串流碼會保留到最後一把直播中的金鑰結束才清除；編輯或切換共享目標不會覆寫已清除的串流碼（需明確輸入新串流碼才會更新）。
 >
 > 安全性：登入失敗過多會暫時鎖定（429 + `Retry-After`，bcrypt 併發有上限）；Passkey 登入失敗以 IP 計數；登出或管理員重設密碼會立即使該使用者先前簽發的 JWT 失效；`?token=` 僅允許用於 WebSocket 與 HTTP-FLV，REST API 只接受 Cookie 或 `Authorization` 標頭。
 

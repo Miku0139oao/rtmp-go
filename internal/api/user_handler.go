@@ -185,7 +185,24 @@ func (rt *Router) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "you cannot delete your own account")
 		return
 	}
-	if err := rt.db.DeleteUserAtomic(r.Context(), id); err != nil {
+	// Deleting the user cascades their stream keys, shared relay targets and
+	// all bindings. Serialise with relay/binding mutations and the ingest
+	// lifecycle (relayMu -> key stripes, the same order as the relay handlers)
+	// so bindings cannot change under us, then push fresh (now missing) relay
+	// lists to every affected key: other users' live streams may have relay
+	// workers bound to a target owned by the deleted user.
+	rt.relayMu.Lock()
+	affected, err := rt.db.ListStreamKeyIDsAffectedByUserDelete(r.Context(), id)
+	if err != nil {
+		rt.relayMu.Unlock()
+		writeErr(w, http.StatusInternalServerError, "failed to delete user")
+		return
+	}
+	unlockKeys := rt.lockStreamKeys(affected)
+	err = rt.db.DeleteUserAtomic(r.Context(), id)
+	if err != nil {
+		unlockKeys()
+		rt.relayMu.Unlock()
 		switch {
 		case errors.Is(err, db.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "user not found")
@@ -196,6 +213,9 @@ func (rt *Router) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	rt.syncRelaysForKeys(affected)
+	unlockKeys()
+	rt.relayMu.Unlock()
 	// The row and its stream keys/relays are gone; cut any live streams and
 	// WebSocket sessions the user still has open.
 	rt.hub.KickUser(id)

@@ -23,11 +23,35 @@
   import { toast } from '../lib/stores/toast.svelte';
   import type { Relay, Stream } from '../lib/types';
 
+  type SharedRelayAction =
+    | {
+        kind: 'toggle';
+        stream: Stream;
+        relay: Relay;
+        nextEnabled: boolean;
+        otherLiveIds: number[];
+      }
+    | {
+        kind: 'restart';
+        stream: Stream;
+        relay: Relay;
+        otherLiveIds: number[];
+      };
+
   let nowMs = $state(Date.now());
   let previewStream = $state<Stream | null>(null);
   let kickTarget = $state<Stream | null>(null);
   let kicking = $state(false);
+  let sharedRelayConfirm = $state<SharedRelayAction | null>(null);
   let collapsedIds = $state<Record<number, boolean>>({});
+
+  const sharedConfirmBusy = $derived(
+    sharedRelayConfirm
+      ? sharedRelayConfirm.kind === 'toggle'
+        ? relaysStore.isToggling(sharedRelayConfirm.relay.id)
+        : relaysStore.isRestarting(sharedRelayConfirm.relay.id)
+      : false
+  );
 
   onMount(() => {
     streamsStore.fetch();
@@ -69,27 +93,99 @@
     }
   }
 
-  async function handleToggleRelay(relay: Relay, nextEnabled: boolean) {
+  function boundKeyIds(relay: Relay): number[] {
+    return Array.isArray(relay.bound_stream_key_ids) ? relay.bound_stream_key_ids : [];
+  }
+
+  function canManageRelay(relay: Relay): boolean {
+    return authStore.isAdmin || relay.user_id === (authStore.user?.id ?? -1);
+  }
+
+  function streamKeyLabel(keyId: number): string {
+    const live = streamsStore.items.find((s) => s.stream_key_id === keyId);
+    if (live) return live.title || maskSecret(live.stream_key);
+    return `金鑰 #${keyId}`;
+  }
+
+  function boundKeysTitle(ids: number[]): string {
+    return ids.map((id) => streamKeyLabel(id)).join('、');
+  }
+
+  function otherLiveBoundKeyIds(stream: Stream, relay: Relay): number[] {
+    return boundKeyIds(relay).filter(
+      (id) => id !== stream.stream_key_id && streamsStore.items.some((s) => s.stream_key_id === id)
+    );
+  }
+
+  function requestToggleRelay(stream: Stream, relay: Relay, nextEnabled: boolean) {
+    if (!canManageRelay(relay)) return;
+    const otherLiveIds = otherLiveBoundKeyIds(stream, relay);
+    if (otherLiveIds.length > 0) {
+      sharedRelayConfirm = { kind: 'toggle', stream, relay, nextEnabled, otherLiveIds };
+      return;
+    }
+    executeToggleRelay(stream, relay, nextEnabled);
+  }
+
+  async function executeToggleRelay(stream: Stream, relay: Relay, nextEnabled: boolean) {
+    const affectsOtherLive = otherLiveBoundKeyIds(stream, relay).length > 0;
+    const affectedLiveCount = boundKeyIds(relay).filter((id) =>
+      streamsStore.items.some((s) => s.stream_key_id === id)
+    ).length;
     try {
       const updated = await relaysStore.toggle(relay.id, nextEnabled);
-      toast.success(
-        updated.is_enabled ? `已啟用轉推「${relay.name}」` : `已停用轉推「${relay.name}」`
-      );
+      if (affectsOtherLive) {
+        toast.success(
+          updated.is_enabled
+            ? `已啟用共享轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+            : `已停用共享轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+        );
+      } else {
+        toast.success(
+          updated.is_enabled ? `已啟用轉推「${relay.name}」` : `已停用轉推「${relay.name}」`
+        );
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '切換轉推狀態失敗');
+    } finally {
+      if (sharedRelayConfirm?.kind === 'toggle' && sharedRelayConfirm.relay.id === relay.id) {
+        sharedRelayConfirm = null;
+      }
     }
   }
 
-  async function handleRestartRelay(relay: Relay) {
+  function requestRestartRelay(stream: Stream, relay: Relay) {
+    if (!canManageRelay(relay)) return;
+    const otherLiveIds = otherLiveBoundKeyIds(stream, relay);
+    if (otherLiveIds.length > 0) {
+      sharedRelayConfirm = { kind: 'restart', stream, relay, otherLiveIds };
+      return;
+    }
+    executeRestartRelay(stream, relay);
+  }
+
+  async function executeRestartRelay(stream: Stream, relay: Relay) {
+    const affectsOtherLive = otherLiveBoundKeyIds(stream, relay).length > 0;
+    const affectedLiveCount = boundKeyIds(relay).filter((id) =>
+      streamsStore.items.some((s) => s.stream_key_id === id)
+    ).length;
     try {
       const res = await relaysStore.restart(relay.id);
       if (res.restarted) {
-        toast.success(`已觸發「${relay.name}」強制重連`);
+        toast.success(
+          affectsOtherLive
+            ? `已觸發共享轉推「${relay.name}」強制重連（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+            : `已觸發「${relay.name}」強制重連`
+        );
       } else {
         toast.warning(`「${relay.name}」目前未在線或已停用，未執行重連`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '強制重連失敗');
+    } finally {
+      if (sharedRelayConfirm?.kind === 'restart' && sharedRelayConfirm.relay.id === relay.id) {
+        sharedRelayConfirm = null;
+      }
     }
   }
 
@@ -340,6 +436,12 @@
                   {#each stream.relays as relay (relay.id)}
                     {const toggling = $derived(relaysStore.isToggling(relay.id))}
                     {const restarting = $derived(relaysStore.isRestarting(relay.id))}
+                    {const relayBoundIds = $derived(boundKeyIds(relay))}
+                    {const isSharedRelay = $derived(
+                      relayBoundIds.length > 1 ||
+                        relayBoundIds.some((id) => id !== stream.stream_key_id)
+                    )}
+                    {const canManage = $derived(canManageRelay(relay))}
                     <div
                       class="flex min-w-0 flex-col justify-between gap-3.5 rounded-xl border border-white/8 bg-zinc-900/75 p-4 transition-colors hover:border-white/14"
                     >
@@ -351,6 +453,16 @@
                               <span class="truncate text-sm font-medium text-zinc-100">
                                 {relay.name}
                               </span>
+                              {#if isSharedRelay}
+                                <span
+                                  title={`已綁定：${boundKeysTitle(relayBoundIds)}`}
+                                  class="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-violet-300"
+                                >
+                                  <Icon name="link" size={10} />
+                                  <span>共享 · {relayBoundIds.length} 把金鑰</span>
+                                  <span class="sr-only">，已綁定：{boundKeysTitle(relayBoundIds)}</span>
+                                </span>
+                              {/if}
                               {#if relay.is_one_time}
                                 <span
                                   class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
@@ -407,7 +519,11 @@
                           >
                             <Icon name="info" size={13} class="mt-0.5 shrink-0 text-sky-400" />
                             <span class="min-w-0 flex-1 break-words">
-                              尚未設定本次串流碼，請至「推流金鑰與轉推」設定後才會開始轉推。
+                              {#if canManage}
+                                尚未設定本次串流碼，請至「推流金鑰與轉推」設定後才會開始轉推。
+                              {:else}
+                                尚未設定本次串流碼，需由目標擁有者設定後才會開始轉推。
+                              {/if}
                             </span>
                           </div>
                         {/if}
@@ -432,31 +548,49 @@
                       </div>
 
                       <div class="flex items-center justify-between gap-2 border-t border-white/6 pt-3">
-                        <div class="flex items-center gap-2">
-                          <Toggle
-                            size="sm"
-                            checked={relay.is_enabled}
-                            loading={toggling}
-                            label={`即時切換「${relay.name}」轉推`}
-                            onchange={(next) => handleToggleRelay(relay, next)}
-                          />
-                          <span class="text-xs text-zinc-300">
-                            {relay.is_enabled ? '轉推開啟' : '已停用'}
-                          </span>
-                        </div>
+                        {#if canManage}
+                          <div class="flex items-center gap-2">
+                            <Toggle
+                              size="sm"
+                              checked={relay.is_enabled}
+                              loading={toggling}
+                              label={`即時切換「${relay.name}」轉推`}
+                              onchange={(next) => requestToggleRelay(stream, relay, next)}
+                            />
+                            <span class="text-xs text-zinc-300">
+                              {relay.is_enabled ? '轉推開啟' : '已停用'}
+                            </span>
+                          </div>
 
-                        <button
-                          type="button"
-                          disabled={restarting || !relay.is_enabled || relay.stream_secret === '' || relay.state === 'awaiting_secret'}
-                          title={relay.stream_secret === '' || relay.state === 'awaiting_secret'
-                            ? '尚未設定本次串流碼'
-                            : undefined}
-                          onclick={() => handleRestartRelay(relay)}
-                          class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
-                        >
-                          <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
-                          <span>強制重連</span>
-                        </button>
+                          <button
+                            type="button"
+                            disabled={restarting || !relay.is_enabled || relay.stream_secret === '' || relay.state === 'awaiting_secret'}
+                            title={relay.stream_secret === '' || relay.state === 'awaiting_secret'
+                              ? '尚未設定本次串流碼'
+                              : undefined}
+                            onclick={() => requestRestartRelay(stream, relay)}
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
+                          >
+                            <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
+                            <span>強制重連</span>
+                          </button>
+                        {:else}
+                          <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                            <span
+                              class={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                                relay.is_enabled
+                                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-white/10 bg-zinc-800/80 text-zinc-400'
+                              }`}
+                            >
+                              {relay.is_enabled ? '轉推開啟' : '已停用'}
+                            </span>
+                            <span class="inline-flex items-center gap-1 text-zinc-400">
+                              <Icon name="lock" size={12} class="shrink-0" />
+                              <span>由其他使用者擁有</span>
+                            </span>
+                          </div>
+                        {/if}
                       </div>
                     </div>
                   {/each}
@@ -499,5 +633,44 @@
   onconfirm={confirmKick}
   oncancel={() => {
     if (!kicking) kickTarget = null;
+  }}
+/>
+
+<!-- Shared Relay Toggle / Restart Confirm Dialog -->
+<ConfirmDialog
+  open={sharedRelayConfirm !== null}
+  title={sharedRelayConfirm?.kind === 'restart'
+    ? '確認強制重連共享轉推目標'
+    : sharedRelayConfirm?.nextEnabled
+      ? '確認啟用共享轉推目標'
+      : '確認停用共享轉推目標'}
+  message={sharedRelayConfirm
+    ? sharedRelayConfirm.kind === 'restart'
+      ? `「${sharedRelayConfirm.relay.name}」為共享轉推目標，強制重連會套用到全部已綁定的直播金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}），讓這些串流的該平台輸出一起重新連線，確定要繼續嗎？`
+      : sharedRelayConfirm.nextEnabled
+        ? `「${sharedRelayConfirm.relay.name}」為共享轉推目標，此操作會套用到全部已綁定的直播金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。啟用後將同時啟動這些串流的該平台轉推輸出，確定要繼續嗎？`
+        : `「${sharedRelayConfirm.relay.name}」為共享轉推目標，此操作會套用到全部已綁定的直播金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。停用後將立即停止這些串流的該平台轉推輸出，確定要繼續嗎？`
+    : ''}
+  confirmLabel={sharedRelayConfirm?.kind === 'restart'
+    ? '確認重連'
+    : sharedRelayConfirm?.nextEnabled
+      ? '啟用共享轉推'
+      : '停用共享轉推'}
+  tone="warning"
+  busy={sharedConfirmBusy}
+  onconfirm={() => {
+    if (!sharedRelayConfirm) return;
+    if (sharedRelayConfirm.kind === 'toggle') {
+      executeToggleRelay(
+        sharedRelayConfirm.stream,
+        sharedRelayConfirm.relay,
+        sharedRelayConfirm.nextEnabled
+      );
+    } else {
+      executeRestartRelay(sharedRelayConfirm.stream, sharedRelayConfirm.relay);
+    }
+  }}
+  oncancel={() => {
+    if (!sharedConfirmBusy) sharedRelayConfirm = null;
   }}
 />

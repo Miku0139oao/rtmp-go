@@ -101,6 +101,60 @@ CREATE INDEX IF NOT EXISTS idx_passkeys_user_id ON passkeys(user_id);
 	`
 ALTER TABLE relay_targets ADD COLUMN is_one_time BOOLEAN NOT NULL DEFAULT 0;
 `,
+	// v5: shared relay targets. Relay targets become owner-level resources that
+	// can be bound to any number of stream keys through stream_key_relays.
+	// Existing targets keep their row id and are bound to their previous stream
+	// key, owned by that key's owner.
+	`
+ALTER TABLE relay_targets RENAME TO relay_targets_old;
+
+CREATE TABLE relay_targets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform      TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    rtmp_url      TEXT NOT NULL,
+    stream_secret TEXT NOT NULL,
+    is_enabled    BOOLEAN NOT NULL DEFAULT 1,
+    is_one_time   BOOLEAN NOT NULL DEFAULT 0,
+    created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO relay_targets (id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at)
+SELECT rt.id, sk.user_id, rt.platform, rt.name, rt.rtmp_url, rt.stream_secret, rt.is_enabled, rt.is_one_time, rt.created_at
+FROM relay_targets_old rt
+JOIN stream_keys sk ON sk.id = rt.stream_key_id;
+
+CREATE TABLE stream_key_relays (
+    stream_key_id   INTEGER NOT NULL REFERENCES stream_keys(id) ON DELETE CASCADE,
+    relay_target_id INTEGER NOT NULL REFERENCES relay_targets(id) ON DELETE CASCADE,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (stream_key_id, relay_target_id)
+);
+
+INSERT INTO stream_key_relays (stream_key_id, relay_target_id, created_at)
+SELECT rt.stream_key_id, rt.id, rt.created_at
+FROM relay_targets_old rt
+JOIN relay_targets cur ON cur.id = rt.id
+JOIN stream_keys sk ON sk.id = rt.stream_key_id;
+
+-- Preserve the AUTOINCREMENT high-water mark of the old table so ids deleted
+-- before the upgrade are never handed out again after the rebuild.
+UPDATE sqlite_sequence
+SET seq = max(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'relay_targets_old'), seq))
+WHERE name = 'relay_targets';
+
+INSERT INTO sqlite_sequence (name, seq)
+SELECT 'relay_targets', seq
+FROM sqlite_sequence
+WHERE name = 'relay_targets_old'
+  AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'relay_targets');
+
+DROP TABLE relay_targets_old;
+
+CREATE INDEX IF NOT EXISTS idx_relay_targets_user_id ON relay_targets(user_id);
+CREATE INDEX IF NOT EXISTS idx_stream_key_relays_relay_target_id ON stream_key_relays(relay_target_id);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

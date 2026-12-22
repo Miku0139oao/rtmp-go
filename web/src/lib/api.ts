@@ -209,8 +209,21 @@ export const api = {
   },
 
   // Relays
+  listAllRelays(): Promise<{ relays: Relay[] }> {
+    return request<{ relays: Relay[] }>('/relays');
+  },
   listRelays(streamKeyId: number): Promise<{ relays: Relay[] }> {
     return request<{ relays: Relay[] }>(`/stream-keys/${streamKeyId}/relays`);
+  },
+  bindRelay(streamKeyId: number, relayId: number): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/stream-keys/${streamKeyId}/relays/${relayId}`, {
+      method: 'PUT'
+    });
+  },
+  unbindRelay(streamKeyId: number, relayId: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/stream-keys/${streamKeyId}/relays/${relayId}`, {
+      method: 'DELETE'
+    });
   },
   getRelaySecret(id: number): Promise<{ id: number; stream_secret: string }> {
     return request<{ id: number; stream_secret: string }>(`/relays/${id}/secret`);

@@ -129,7 +129,8 @@ export type RelayState =
 
 export interface Relay {
   id: number;
-  stream_key_id: number;
+  user_id: number;
+  bound_stream_key_ids: number[];
   platform: Platform;
   name: string;
   rtmp_url: string;

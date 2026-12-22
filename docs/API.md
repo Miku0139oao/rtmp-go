@@ -172,16 +172,25 @@ manages all.
 - `GET /api/v1/stream-keys` → `{ "stream_keys": [StreamKey] }`
 - `POST /api/v1/stream-keys` — body `{ "app_name"?: string, "stream_key"?: string, "title"?: string, "is_enabled"?: bool, "user_id"?: number (admin only) }`
   - `stream_key` is generated server-side when omitted. → `201 { "stream_key": StreamKey }`
-- `PUT /api/v1/stream-keys/{id}` — body any subset of `{ "app_name", "stream_key", "title", "is_enabled" }` → `200 { "stream_key": StreamKey }`. Disabling a key kicks its live stream.
-- `DELETE /api/v1/stream-keys/{id}` → `200 { "ok": true }` (kicks live stream, cascades relays).
+- `PUT /api/v1/stream-keys/{id}` — body any subset of `{ "app_name", "stream_key", "title", "is_enabled" }` → `200 { "stream_key": StreamKey }`. Changing `stream_key` / `app_name` or disabling a live key kicks its live stream (changing `stream_key` also invalidates the old OBS ingest URL until OBS is updated). `stream_key` is limited to `[A-Za-z0-9_.-]{4,64}`; generated keys are `sk_` + 24 lowercase hex characters.
+- `DELETE /api/v1/stream-keys/{id}` → `200 { "ok": true }` (kicks live stream and removes the key's relay bindings; shared relay targets themselves are kept in the owner's library).
 
 ## Relays
+
+Relay targets are **shared per owner**: each target belongs to a user and lives
+in that user's library, and can be bound to any number of stream keys (a
+many-to-many binding, `stream_key_relays`). Binding the same target to several
+keys means every bound key pushes to that target when it goes live (useful for
+alternate OBS keys for the same platforms). A target's config and secret are
+shared by all bound keys. Non-admins only see/manage their own targets and can
+only bind their own targets to their own keys; admins see and manage all
+targets and bindings.
 
 `Relay` (flattened with live runtime state):
 
 ```json
 {
-  "id": 7, "stream_key_id": 3,
+  "id": 7, "user_id": 1, "bound_stream_key_ids": [1, 2],
   "platform": "youtube", "name": "YouTube Main",
   "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
   "stream_secret": "••••••••abcd",
@@ -201,28 +210,47 @@ manages all.
   create / update / toggle response. The full value is only returned by
   `GET /api/v1/relays/{id}/secret`. When the stored secret is empty (a
   one-time target waiting for its next key) the field is `""`.
+- `bound_stream_key_ids`: ids of every stream key the target is currently bound
+  to, sorted ascending (`[]` when bound to none; the library can contain
+  unbound targets after unbinding them from all keys).
 - `state`: `connected` | `connecting` | `reconnecting` | `error` | `disabled` | `offline` | `awaiting_secret`.
-  `offline` = enabled target but stream is not live; `disabled` = `is_enabled == false`;
-  `awaiting_secret` = enabled one-time target whose secret has not been set yet
-  (no worker is started until a secret is provided).
+  `offline` = enabled target but no bound stream is live; `disabled` = `is_enabled == false`;
+  `awaiting_secret` = enabled one-time target whose secret has not been set yet and
+  no worker exists for it (no worker is started until a secret is provided; if a
+  worker is somehow still running after the stored secret was cleared, its runtime
+  state and counters are reported as-is). Per-key responses
+  (`GET /stream-keys/{id}/relays`, create/bind on a key) report `state` for that
+  key's session. Target-level responses (`GET /relays`, update, toggle) merge
+  the runtime from the first live bound key (lowest bound stream key id), or
+  fall back to `offline` / `disabled` / `awaiting_secret` when no bound key is
+  live.
 - `is_one_time`: one-time stream mode for platforms that issue a new stream key
   per broadcast (e.g. Facebook Live). For a one-time target `stream_secret` may
   be omitted/empty on create; the target stays `awaiting_secret` until a secret
-  is set. When the source stream ends, the secret used for that broadcast is
-  cleared automatically (a new secret set during the stream while an older one
-  was already in use is kept for the next broadcast). Setting a secret on a
-  live stream starts the relay immediately (hot switch). Switching
-  `is_one_time` off requires a non-empty secret.
+  is set. Because the target is shared, all bound keys use the same secret: when
+  a broadcast on a bound key ends, the secret used for that broadcast is cleared
+  automatically **unless another bound stream key is still live** — the cleared
+  check runs when the last live bound key's broadcast ends (a new secret set
+  during the stream while an older one was already in use is kept for the next
+  broadcast). Setting a secret on a live bound stream starts the relay
+  immediately (hot switch). Switching `is_one_time` off requires a non-empty
+  secret. Update/toggle requests never rewrite an existing secret unless a
+  non-empty `stream_secret` is supplied, so a rename/toggle cannot restore a
+  secret that was just cleared. Deleting a user also removes their owned targets
+  and stops live relay workers on any other user's stream keys bound to them.
 
-Endpoints (ownership enforced: owner or admin):
+Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404`):
 
-- `GET /api/v1/stream-keys/{id}/relays` → `{ "relays": [Relay] }`
+- `GET /api/v1/relays` → `{ "relays": [Relay] }` — caller's shared target library (admin: all targets).
+- `GET /api/v1/stream-keys/{id}/relays` → `{ "relays": [Relay] }` — targets bound to this stream key, in target-id order.
+- `POST /api/v1/stream-keys/{id}/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool, "is_one_time"?: bool }` (`stream_secret` may be empty only when `is_one_time` is `true`) → creates a new target owned by the key's owner and binds it to this key → `201 { "relay": Relay }`.
+- `PUT /api/v1/stream-keys/{id}/relays/{relayID}` — bind an existing shared target to this stream key (idempotent; non-admin: target must be caller's own). Applies immediately to a live stream. → `200 { "relay": Relay }` (per-key state).
+- `DELETE /api/v1/stream-keys/{id}/relays/{relayID}` — unbind a target from this key only (the target stays in the library and on its other keys; stops this key's live relay immediately) → `200 { "ok": true }`. Allowed for the key's owner or an admin.
 - `GET /api/v1/relays/{id}/secret` → `{ "id": 7, "stream_secret": "<full secret>" }`
-- `POST /api/v1/stream-keys/{id}/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool, "is_one_time"?: bool }` (`stream_secret` may be empty only when `is_one_time` is `true`) → `201 { "relay": Relay }`
-- `PUT /api/v1/relays/{id}` — body any subset of `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled", "is_one_time" }`. An omitted or empty `stream_secret` keeps the existing secret (edit forms leave it blank to mean "unchanged"); on a one-time target that is how a freshly cleared target is left waiting, and sending a non-empty `stream_secret` sets the key for the next broadcast. → `200 { "relay": Relay }`
-- `DELETE /api/v1/relays/{id}` → `200 { "ok": true }`
-- `POST /api/v1/relays/{id}/toggle` — body optional `{ "enabled"?: bool }`; omitted toggles. Works during a live stream (hot switch). → `200 { "relay": Relay }`
-- `POST /api/v1/relays/{id}/restart` — force reconnect. → `200 { "ok": true, "restarted": true|false }` (`false` when stream offline / target disabled / one-time target still `awaiting_secret`).
+- `PUT /api/v1/relays/{id}` — body any subset of `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled", "is_one_time" }`; edits the shared target and hot-applies to every live bound stream. An omitted or empty `stream_secret` keeps the existing secret (edit forms leave it blank to mean "unchanged"); on a one-time target that is how a freshly cleared target is left waiting, and sending a non-empty `stream_secret` sets the key for the next broadcast. → `200 { "relay": Relay }`
+- `DELETE /api/v1/relays/{id}` → deletes the shared target from the library and unbinds it from every stream key (stops live relays on all bound keys) → `200 { "ok": true }`
+- `POST /api/v1/relays/{id}/toggle` — body optional `{ "enabled"?: bool }`; omitted toggles. Works during live streams on every bound key (hot switch). → `200 { "relay": Relay }`
+- `POST /api/v1/relays/{id}/restart` — force reconnect every live worker currently relaying this target → `200 { "ok": true, "restarted": true|false }` (`false` when no bound key is live / target disabled / one-time target still `awaiting_secret`).
 
 ## Active Streams
 
@@ -244,8 +272,9 @@ Endpoints (ownership enforced: owner or admin):
 `video_codec` is `"H.264"`, `"H.265"`, `"AV1"`, `"VP9"` or `""`; `audio_codec` is
 `"AAC"`, `"MP3"`, `"Opus"` or `""`;
 `width` / `height` are `0` until known. `viewers` = HTTP-FLV preview clients.
-`relays` lists **all** relay targets configured for the stream's key, with
-runtime state merged in.
+`relays` lists **all** shared relay targets bound to the stream's key, with
+runtime state merged in and `bound_stream_key_ids` showing every key the target
+is bound to.
 
 - `GET /api/v1/streams` → `{ "streams": [Stream] }` (admin: all; user: own only)
 - `DELETE /api/v1/streams/{id}` → `200 { "ok": true }` — kick the publisher (closes RTMP connection and all relays).
