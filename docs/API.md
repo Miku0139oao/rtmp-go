@@ -182,9 +182,11 @@ in that user's library, and can be bound to any number of stream keys (a
 many-to-many binding, `stream_key_relays`). Binding the same target to several
 keys means every bound key pushes to that target when it goes live (useful for
 alternate OBS keys for the same platforms). A target's config and secret are
-shared by all bound keys. Non-admins only see/manage their own targets and can
-only bind their own targets to their own keys; admins see and manage all
-targets and bindings.
+shared by all bound keys. Non-admins see targets they own plus any target bound
+to one of their stream keys (a foreign target is read-only except that the key
+owner may remove their own keys' bindings); non-admin owners can manage their
+own targets and bind them to their own keys; admins see and manage all targets
+and bindings.
 
 `Relay` (flattened with live runtime state):
 
@@ -239,11 +241,17 @@ targets and bindings.
   secret that was just cleared. Deleting a user also removes their owned targets
   and stops live relay workers on any other user's stream keys bound to them.
 
-Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404`):
+Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` unless noted):
 
-- `GET /api/v1/relays` → `{ "relays": [Relay] }` — caller's shared target library (admin: all targets).
+- `GET /api/v1/relays` → `{ "relays": [Relay] }` — every visible target in target-id order (admin: all targets; non-admin: targets they own plus targets bound to one of their stream keys).
+- `POST /api/v1/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool, "is_one_time"?: bool, "stream_key_ids"?: number[], "user_id"?: number }` (`stream_secret` may be empty only when `is_one_time` is `true`). Creates a standalone shared target without a stream key context and optionally binds it to `stream_key_ids` (default `[]`). `user_id` is admin-only (owner of the new target; defaults to caller; non-admin sending another user id → `403`). Non-admin `stream_key_ids` must be caller's own keys. Unknown/foreign key → `404`, unknown owner → `404`. Newly bound live keys are synced immediately. → `201 { "relay": Relay }`
+- `PUT /api/v1/relays/{id}/stream-keys` — body `{ "stream_key_ids": number[] }` (required) — sets which stream keys this target applies to in one atomic update and hot-syncs every changed live key (starts/stops relays on added/removed keys). Semantics:
+  - admin: `stream_key_ids` is the complete desired binding set (any existing keys may be added or removed);
+  - non-admin owner: `stream_key_ids` selects among the caller's own stream keys; bindings on other users' keys (e.g. added by an admin) are preserved; any other key id → `404`;
+  - non-admin non-owner (target is bound to one of the caller's keys): may only remove bindings on caller-owned keys (`stream_key_ids` must be a subset of the caller's currently bound keys). Trying to add a key → `403`; a key not owned by the caller → `404`; a target not visible → `404`.
+  - → `200 { "relay": Relay }` (target-level state).
 - `GET /api/v1/stream-keys/{id}/relays` → `{ "relays": [Relay] }` — targets bound to this stream key, in target-id order.
-- `POST /api/v1/stream-keys/{id}/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool, "is_one_time"?: bool }` (`stream_secret` may be empty only when `is_one_time` is `true`) → creates a new target owned by the key's owner and binds it to this key → `201 { "relay": Relay }`.
+- `POST /api/v1/stream-keys/{id}/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool, "is_one_time"?: bool }` (`stream_secret` may be empty only when `is_one_time` is `true`) → creates a new target owned by the key's owner and binds it to this key → `201 { "relay": Relay }` (lower-level alternative to `POST /relays`).
 - `PUT /api/v1/stream-keys/{id}/relays/{relayID}` — bind an existing shared target to this stream key (idempotent; non-admin: target must be caller's own). Applies immediately to a live stream. → `200 { "relay": Relay }` (per-key state).
 - `DELETE /api/v1/stream-keys/{id}/relays/{relayID}` — unbind a target from this key only (the target stays in the library and on its other keys; stops this key's live relay immediately) → `200 { "ok": true }`. Allowed for the key's owner or an admin.
 - `GET /api/v1/relays/{id}/secret` → `{ "id": 7, "stream_secret": "<full secret>" }`

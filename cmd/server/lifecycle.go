@@ -49,6 +49,43 @@ func (lc *relayLifecycle) log(format string, args ...any) {
 	}
 }
 
+// TrackLiveOneTimeSecret records a one-time secret that became active on an
+// already-live stream key mid-broadcast (target created or bound after the
+// broadcast started). The caller (API layer) holds the stream key lock, which
+// serialises this with onPublishStart/onPublishEnd for the same key. An
+// existing snapshot entry is kept so a secret rotated during the broadcast is
+// still preserved for the next one (see db.ClearOneTimeSecrets).
+func (lc *relayLifecycle) TrackLiveOneTimeSecret(streamKeyID, relayID int64, secret string) {
+	if secret == "" {
+		return
+	}
+	s := lc.hub.FindByStreamKeyID(streamKeyID)
+	if s == nil {
+		return
+	}
+	add := func(secrets map[int64]string) {
+		if _, exists := secrets[relayID]; !exists {
+			secrets[relayID] = secret
+		}
+	}
+	if v, ok := lc.startSecrets.Load(s); ok {
+		if secrets, ok := v.(map[int64]string); ok {
+			add(secrets)
+		}
+		return
+	}
+	// The replacement stream has not stored its snapshot yet (onPublishStart
+	// holds the stripe, so it will query the bindings after this call and
+	// capture the secret itself). If an older broadcast's snapshot is parked
+	// pending, add the secret there so it survives the merge at start or the
+	// cleanup when the replacement ends without starting.
+	if p, ok := lc.pendingSecrets.Load(streamKeyID); ok {
+		if pending, ok := p.(map[int64]string); ok {
+			add(pending)
+		}
+	}
+}
+
 // onPublishStart attaches the relay session for s and snapshots the one-time
 // secrets in use so they can be consumed when this broadcast ends. The stream
 // key lock is shared with the API router, so relay edits for the same key
@@ -67,7 +104,6 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 		targets, err := lc.db.ListRelayTargetsByStreamKey(ctx, s.Info.StreamKeyID)
 		if err != nil {
 			lc.log("load relay targets for stream key %d: %v", s.Info.StreamKeyID, err)
-			return nil
 		}
 		cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
 		startSecrets := make(map[int64]string)
@@ -85,9 +121,19 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 				Enabled:      t.IsEnabled,
 			})
 		}
-		// A new broadcast takes over cleanup for this key; any snapshot kept
-		// from a replaced stream is superseded by this one.
-		lc.pendingSecrets.Delete(s.Info.StreamKeyID)
+		// A new broadcast takes over cleanup for this key. Carry over entries
+		// parked by a replaced broadcast that never started so one-time secrets
+		// from the previous broadcast are still consumed when this one ends;
+		// fresh entries win because they reflect what this broadcast uses.
+		if prev, ok := lc.pendingSecrets.LoadAndDelete(s.Info.StreamKeyID); ok {
+			if old, ok := prev.(map[int64]string); ok {
+				for id, secret := range old {
+					if _, exists := startSecrets[id]; !exists {
+						startSecrets[id] = secret
+					}
+				}
+			}
+		}
 		lc.startSecrets.Store(s, startSecrets)
 		return cfgs
 	})
@@ -97,9 +143,10 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 // secrets used by this broadcast (see db.ClearOneTimeSecrets for the rotation
 // rules). Cleanup is skipped when the server is shutting down or when a newer
 // stream has already replaced s in the hub and started its own broadcast:
-// those secrets belong to the newer broadcast and must not be consumed here.
-// Shared one-time secrets used by another still-live stream key are kept until
-// the last live broadcast using them ends.
+// that broadcast's snapshot takes over, with secrets only s knew about merged
+// into it so they are still consumed when the replacement ends. Shared
+// one-time secrets used by another still-live stream key are kept until the
+// last live broadcast using them ends.
 func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	if s == nil {
 		return
@@ -120,11 +167,20 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	}
 	if cur := lc.hub.FindByStreamKeyID(keyID); cur != nil && cur != s {
 		// A newer stream replaced s while this broadcast was ending. If that
-		// stream never started its own broadcast (e.g. its publish recheck
-		// failed), keep this snapshot pending so the secrets are still
-		// consumed when the replacement ends.
+		// stream already took its snapshot, merge entries it does not know
+		// about (targets unbound mid-broadcast) so those secrets are still
+		// consumed when the replacement ends; if it has not started yet (or
+		// its publish recheck fails), keep this snapshot pending instead.
 		if hasEntry {
-			if _, started := lc.startSecrets.Load(cur); !started {
+			if v, started := lc.startSecrets.Load(cur); started {
+				if curSecrets, ok := v.(map[int64]string); ok {
+					for id, secret := range startSecrets {
+						if _, exists := curSecrets[id]; !exists {
+							curSecrets[id] = secret
+						}
+					}
+				}
+			} else {
 				lc.pendingSecrets.Store(keyID, startSecrets)
 			}
 		}
