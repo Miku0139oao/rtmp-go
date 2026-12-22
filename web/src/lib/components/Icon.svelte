@@ -34,7 +34,8 @@
     | 'chevron-left'
     | 'external'
     | 'spinner'
-    | 'user';
+    | 'user'
+    | 'log';
 
   let {
     name,
@@ -196,5 +197,10 @@
     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
   {:else if name === 'spinner'}
     <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+  {:else if name === 'log'}
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="8" y1="13" x2="16" y2="13" />
+    <line x1="8" y1="17" x2="13" y2="17" />
   {/if}
 </svg>

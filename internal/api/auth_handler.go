@@ -162,6 +162,7 @@ func (rt *Router) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.setAuthCookie(w, r, token)
+	noteAccessUserFor(r, u)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 

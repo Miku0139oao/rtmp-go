@@ -8,6 +8,7 @@
   import { router } from './lib/stores/router.svelte';
   import { statsStore } from './lib/stores/stats.svelte';
   import { streamsStore } from './lib/stores/streams.svelte';
+  import AccessLog from './routes/AccessLog.svelte';
   import Dashboard from './routes/Dashboard.svelte';
   import Login from './routes/Login.svelte';
   import Security from './routes/Security.svelte';
@@ -17,7 +18,7 @@
 
   let mobileNavOpen = $state(false);
 
-  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/security', '/users', '/login']);
+  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/security', '/access-log', '/users', '/login']);
 
   onMount(() => {
     router.init();
@@ -65,7 +66,7 @@
       return;
     }
 
-    if (router.path === '/users' && !authStore.isAdmin) {
+    if ((router.path === '/users' || router.path === '/access-log') && !authStore.isAdmin) {
       router.navigate('/', { replace: true });
     }
   });
@@ -86,6 +87,8 @@
         return '推流金鑰與轉推';
       case '/security':
         return '帳號安全';
+      case '/access-log':
+        return '存取日誌';
       case '/users':
         return '帳號管理';
       default:
@@ -228,6 +231,8 @@
           <StreamKeys />
         {:else if router.path === '/security'}
           <Security />
+        {:else if router.path === '/access-log' && authStore.isAdmin}
+          <AccessLog />
         {:else if router.path === '/users' && authStore.isAdmin}
           <Users />
         {:else if isNotFound}

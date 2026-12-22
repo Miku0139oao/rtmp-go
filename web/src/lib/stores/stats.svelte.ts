@@ -1,5 +1,49 @@
-import type { BandwidthSample, WsStatsMessage } from '../types';
+import type { BandwidthSample, LatencySummary, WsStatsMessage } from '../types';
 import { streamsStore } from './streams.svelte';
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function parseLatencySummary(raw: unknown): LatencySummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  const {
+    window_seconds,
+    requests,
+    errors_4xx,
+    errors_5xx,
+    p50_ms,
+    p95_ms,
+    p99_ms,
+    avg_ms,
+    max_ms
+  } = candidate;
+  if (
+    !isFiniteNumber(window_seconds) ||
+    !isFiniteNumber(requests) ||
+    !isFiniteNumber(errors_4xx) ||
+    !isFiniteNumber(errors_5xx) ||
+    !isFiniteNumber(p50_ms) ||
+    !isFiniteNumber(p95_ms) ||
+    !isFiniteNumber(p99_ms) ||
+    !isFiniteNumber(avg_ms) ||
+    !isFiniteNumber(max_ms)
+  ) {
+    return null;
+  }
+  return {
+    window_seconds,
+    requests,
+    errors_4xx,
+    errors_5xx,
+    p50_ms,
+    p95_ms,
+    p99_ms,
+    avg_ms,
+    max_ms
+  };
+}
 
 export type WsStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
@@ -17,6 +61,7 @@ class StatsStore {
   inboundBps = $state(0);
   outboundBps = $state(0);
   samples = $state<BandwidthSample[]>([]);
+  http = $state<LatencySummary | null>(null);
   lastMessageAt = $state<number | null>(null);
   reconnectAttempt = $state(0);
   nextRetrySeconds = $state(0);
@@ -106,6 +151,7 @@ class StatsStore {
     this.inboundBps = 0;
     this.outboundBps = 0;
     this.samples = [];
+    this.http = null;
     this.lastMessageAt = null;
   }
 
@@ -185,6 +231,11 @@ class StatsStore {
 
       if (Array.isArray(msg.streams)) {
         streamsStore.applySnapshot(msg.streams);
+      }
+
+      const nextHttp = parseLatencySummary(msg.http);
+      if (nextHttp) {
+        this.http = nextHttp;
       }
     };
 

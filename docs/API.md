@@ -250,6 +250,68 @@ runtime state merged in.
 - `GET /api/v1/streams` → `{ "streams": [Stream] }` (admin: all; user: own only)
 - `DELETE /api/v1/streams/{id}` → `200 { "ok": true }` — kick the publisher (closes RTMP connection and all relays).
 
+## Access Log & HTTP Latency (admin only; non-admin → `403`)
+
+The server records every completed HTTP request into an in-memory ring buffer of
+the most recent 500 entries (API calls, static WebUI assets, HTTP-FLV viewer
+sessions and WebSocket sessions) and writes a compact `access: <method> <path>
+<status> <duration> <bytes> ip=… user=…` line to the process log. HTTP-FLV and
+WebSocket entries appear when the connection closes, so their `duration_ms`
+reflects the whole session. `bytes` counts response-body bytes written through
+the `ResponseWriter`: it covers API/asset bodies and HTTP-FLV output, but is `0`
+for hijacked WebSocket sessions (frames bypass the recorder). The log resets on
+restart.
+
+Before recording, paths are canonicalized (repeated slashes and dot segments
+resolved) and every `/live/…` path has its stream key masked: for
+`/live/{app}/{key}.flv` the app segment is kept and the key becomes
+`••••••••` + last 4 characters for keys longer than 4 characters, or just
+`••••••••` for shorter keys; any other `/live/…` shape masks everything after
+`/live/`. Query parameter names are compared case-insensitively after
+percent-decoding, and `token` / `access_token` values are replaced with `***`
+(`?%74oken=…` is redacted too). Control characters (decoded `%0A`, `%1B`, …) are
+escaped (`\x0a`, `\x1b`) so fields stay on one log line, and oversized fields
+are truncated (path/query 2048 bytes, method 16, ip/user 64). `user` is the
+authenticated username, or `""` when the request was anonymous (successful
+password / Passkey login and logout record the user).
+
+- `GET /api/v1/access-log?limit=100&kind=api` (admin only)
+  - `limit`: 1–500 (default 100; empty value = default). `kind`: `api` | `flv`
+    | `ws` | `asset` (omit or leave empty for all). Out-of-range / unknown
+    values → `400`.
+  - → `200 { "entries": [AccessEntry], "summary": LatencySummary }`, newest
+    first; the filter is applied before `limit`.
+
+`AccessEntry`:
+
+```json
+{
+  "id": 42, "time": "2026-12-22T10:00:00.123Z", "method": "GET",
+  "path": "/live/live/••••••••c22.flv", "query": "token=***", "kind": "flv",
+  "status": 200, "duration_ms": 60123.45, "bytes": 48123456,
+  "ip": "203.0.113.5", "user": "admin"
+}
+```
+
+`LatencySummary` is a rolling 5-minute aggregation over `kind = "api"` requests
+only (HTTP-FLV / WebSocket sessions live much longer than handler latency, and
+static assets are excluded). Failed WebSocket handshakes (any non-`101`
+response on `/api/v1/ws`) are recorded as `kind = "api"`, so they are counted
+in `requests` and `errors_4xx` / `errors_5xx`; `kind = "ws"` entries are
+established sessions only.
+
+```json
+{
+  "window_seconds": 300, "requests": 12, "errors_4xx": 1, "errors_5xx": 0,
+  "p50_ms": 1.8, "p95_ms": 12.4, "p99_ms": 20.1, "avg_ms": 3.2, "max_ms": 20.1
+}
+```
+
+Percentiles use nearest-rank over the retained samples (capped at 4096). No
+samples → all latency values are `0`. The same summary is pushed as `http` in
+WebSocket `stats` frames, but only to connections whose user has the `admin`
+role; the field is omitted for non-admin clients.
+
 ## Users (admin only; non-admin → `403`)
 
 - `GET /api/v1/users` → `{ "users": [User] }`
@@ -270,12 +332,17 @@ text frame immediately on connect and then every second:
   "timestamp": "2026-12-22T10:00:00Z",
   "inbound_bps": 6123456,
   "outbound_bps": 12246912,
-  "streams": [ Stream ]
+  "streams": [ Stream ],
+  "http": { "window_seconds": 300, "requests": 12, "errors_4xx": 0, "errors_5xx": 0,
+            "p50_ms": 1.8, "p95_ms": 8.4, "p99_ms": 12.1, "avg_ms": 2.5, "max_ms": 12.1 }
 }
 ```
 
 - `inbound_bps` = sum of active streams' inbound bitrate (bits/sec).
 - `outbound_bps` = sum of relay worker bitrates across active streams.
+- `http` = the rolling API latency summary (same shape as `LatencySummary` from
+  `GET /api/v1/access-log`); included only on admin connections (re-read on
+  every tick, so a demoted user stops receiving it) and omitted otherwise.
 - `streams` uses the same `Stream` shape as `GET /streams` (including `relays`
   with `state`, `dropped_frames`, `reconnect_count`, `last_error`,
   `bitrate_kbps`, `bytes_sent`, `queue_len`).

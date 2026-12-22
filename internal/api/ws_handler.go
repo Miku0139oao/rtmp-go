@@ -17,11 +17,12 @@ import (
 )
 
 type wsStatsMessage struct {
-	Type        string       `json:"type"`
-	Timestamp   time.Time    `json:"timestamp"`
-	InboundBps  float64      `json:"inbound_bps"`
-	OutboundBps float64      `json:"outbound_bps"`
-	Streams     []StreamView `json:"streams"`
+	Type        string          `json:"type"`
+	Timestamp   time.Time       `json:"timestamp"`
+	InboundBps  float64         `json:"inbound_bps"`
+	OutboundBps float64         `json:"outbound_bps"`
+	Streams     []StreamView    `json:"streams"`
+	HTTP        *latencySummary `json:"http,omitempty"`
 }
 
 type wsClient struct {
@@ -109,7 +110,7 @@ func wsOriginAllowed(r *http.Request) bool {
 	return false
 }
 
-func buildStatsPayload(now time.Time, streams []StreamView) ([]byte, error) {
+func buildStatsPayload(now time.Time, streams []StreamView, httpStats *latencySummary) ([]byte, error) {
 	if streams == nil {
 		streams = []StreamView{}
 	}
@@ -126,6 +127,7 @@ func buildStatsPayload(now time.Time, streams []StreamView) ([]byte, error) {
 		InboundBps:  inbound,
 		OutboundBps: outbound,
 		Streams:     streams,
+		HTTP:        httpStats,
 	})
 }
 
@@ -133,7 +135,7 @@ func buildStatsPayload(now time.Time, streams []StreamView) ([]byte, error) {
 // Each client's account is re-read from the database on every tick so a demoted,
 // deactivated, deleted or password-reset user stops receiving (or over-
 // receiving) data immediately instead of relying on the role cached at connect.
-func (rt *Router) broadcastStats(now time.Time, all []StreamView) {
+func (rt *Router) broadcastStats(now time.Time, all []StreamView, httpStats latencySummary) {
 	rt.ws.mu.Lock()
 	defer rt.ws.mu.Unlock()
 	for c := range rt.ws.clients {
@@ -156,6 +158,7 @@ func (rt *Router) broadcastStats(now time.Time, all []StreamView) {
 			continue
 		}
 		streams := all
+		var clientHTTP *latencySummary
 		if u.Role != db.RoleAdmin {
 			filtered := make([]StreamView, 0, len(all))
 			for _, s := range all {
@@ -164,8 +167,11 @@ func (rt *Router) broadcastStats(now time.Time, all []StreamView) {
 				}
 			}
 			streams = filtered
+		} else {
+			httpCopy := httpStats
+			clientHTTP = &httpCopy
 		}
-		payload, err := buildStatsPayload(now, streams)
+		payload, err := buildStatsPayload(now, streams, clientHTTP)
 		if err != nil {
 			continue
 		}
@@ -196,13 +202,25 @@ func (rt *Router) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	rt.ws.add(c)
 
-	// Send an immediate snapshot so the UI does not wait a full second.
+	// Send an immediate snapshot so the UI does not wait a full second. Hold
+	// the hub lock and verify the client is still registered: closeUser /
+	// broadcastStats may have closed c.send concurrently (account changed), and
+	// sending on a closed channel panics.
 	initial := rt.buildStreamViews(r.Context(), user, true)
-	if payload, err := buildStatsPayload(time.Now().UTC(), initial); err == nil {
-		select {
-		case c.send <- payload:
-		default:
+	var initialHTTP *latencySummary
+	if user.Role == db.RoleAdmin {
+		summary := rt.access.summary()
+		initialHTTP = &summary
+	}
+	if payload, err := buildStatsPayload(time.Now().UTC(), initial, initialHTTP); err == nil {
+		rt.ws.mu.Lock()
+		if _, ok := rt.ws.clients[c]; ok {
+			select {
+			case c.send <- payload:
+			default:
+			}
 		}
+		rt.ws.mu.Unlock()
 	}
 	go rt.wsWritePump(c)
 
