@@ -332,7 +332,7 @@
         </div>
         <h3 class="text-sm font-semibold text-zinc-100">目前沒有直播中的串流</h3>
         <p class="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-400">
-          請前往推流金鑰頁面取得 OBS 伺服器位址與金鑰，開始推流後此處將即時顯示串流與轉推平台狀態。
+          請前往「轉推目標」頁面設定推流金鑰與 OBS 伺服器位址，開始推流後此處將即時顯示串流與轉推平台狀態。
         </p>
         <button
           type="button"
@@ -340,7 +340,7 @@
           class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
         >
           <Icon name="keys" size={15} />
-          <span>前往推流金鑰與轉推</span>
+          <span>前往轉推目標</span>
         </button>
       </div>
     {:else}

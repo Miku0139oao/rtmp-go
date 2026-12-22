@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -87,16 +88,44 @@ func (rt *Router) loadRelayOwned(ctx context.Context, caller *db.User, id int64)
 	return t, 0, ""
 }
 
-// handleListAllRelays serves GET /api/v1/relays: the caller's shared relay
-// library (admin sees every target).
+// normalizeRelayKeyIDs validates, deduplicates and sorts stream key ids.
+func normalizeRelayKeyIDs(ids []int64) ([]int64, bool) {
+	out := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, false
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, true
+}
+
+func idSet(ids []int64) map[int64]struct{} {
+	out := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
+// handleListAllRelays serves GET /api/v1/relays: every target the caller may
+// see (admin sees every target; other users see targets they own plus targets
+// bound to one of their stream keys).
 func (rt *Router) handleListAllRelays(w http.ResponseWriter, r *http.Request) {
 	caller := auth.UserFromContext(r.Context())
-	var owner *int64
-	if !auth.IsAdmin(caller) {
-		id := caller.ID
-		owner = &id
+	var targets []db.RelayTarget
+	var err error
+	if auth.IsAdmin(caller) {
+		targets, err = rt.db.ListRelayTargets(r.Context(), nil)
+	} else {
+		targets, err = rt.db.ListRelayTargetsVisibleToUser(r.Context(), caller.ID)
 	}
-	targets, err := rt.db.ListRelayTargets(r.Context(), owner)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to list relays")
 		return
@@ -106,6 +135,288 @@ func (rt *Router) handleListAllRelays(w http.ResponseWriter, r *http.Request) {
 		views = append(views, rt.relayViewForTarget(r.Context(), &targets[i]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"relays": views})
+}
+
+// handleCreateRelayStandalone serves POST /api/v1/relays: creates a shared
+// relay target without requiring a stream key context, optionally binding it
+// to an initial set of stream keys (and, for admins, assigning an owner).
+func (rt *Router) handleCreateRelayStandalone(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	var req struct {
+		Platform     string  `json:"platform"`
+		Name         string  `json:"name"`
+		RTMPURL      string  `json:"rtmp_url"`
+		StreamSecret string  `json:"stream_secret"`
+		IsEnabled    *bool   `json:"is_enabled"`
+		IsOneTime    *bool   `json:"is_one_time"`
+		StreamKeyIDs []int64 `json:"stream_key_ids"`
+		UserID       *int64  `json:"user_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	platform := strings.ToLower(strings.TrimSpace(req.Platform))
+	name := strings.TrimSpace(req.Name)
+	urlStr := strings.TrimSpace(req.RTMPURL)
+	secret := strings.TrimSpace(req.StreamSecret)
+	oneTime := false
+	if req.IsOneTime != nil {
+		oneTime = *req.IsOneTime
+	}
+	if msg := rt.validateRelayTarget(platform, name, urlStr, secret, oneTime); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	enabled := true
+	if req.IsEnabled != nil {
+		enabled = *req.IsEnabled
+	}
+	keyIDs, ok := normalizeRelayKeyIDs(req.StreamKeyIDs)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	ownerID := caller.ID
+	if req.UserID != nil && *req.UserID != caller.ID {
+		if !auth.IsAdmin(caller) {
+			writeErr(w, http.StatusForbidden, "only admins can set user_id")
+			return
+		}
+		if *req.UserID <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid user id")
+			return
+		}
+		ownerID = *req.UserID
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	unlock := rt.lockStreamKeys(keyIDs)
+	defer unlock()
+	if ownerID != caller.ID {
+		if _, err := rt.db.GetUserByID(r.Context(), ownerID); err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "user not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "failed to load user")
+			return
+		}
+	}
+	for _, keyID := range keyIDs {
+		if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+			writeErr(w, status, msg)
+			return
+		}
+	}
+	created, err := rt.db.CreateRelayTargetWithBindings(r.Context(), &db.RelayTarget{
+		UserID:       ownerID,
+		Platform:     platform,
+		Name:         name,
+		RTMPURL:      urlStr,
+		StreamSecret: secret,
+		IsEnabled:    enabled,
+		IsOneTime:    oneTime,
+	}, keyIDs)
+	if err != nil {
+		if isFKConstraintError(err) {
+			writeErr(w, http.StatusConflict, "stream key or relay no longer exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to create relay")
+		return
+	}
+	rt.syncRelaysForKeys(keyIDs)
+	view := rt.relayViewForTarget(r.Context(), created)
+	writeJSON(w, http.StatusCreated, map[string]any{"relay": view})
+}
+
+// handleSetRelayStreamKeys serves PUT /api/v1/relays/{id}/stream-keys: sets
+// which stream keys a target applies to in one atomic update.
+//
+//   - admin: stream_key_ids is the complete desired binding set (any keys).
+//   - non-admin owner: stream_key_ids selects among the caller's own keys;
+//     bindings to other users' keys (created by an admin) are left untouched.
+//   - non-admin non-owner (target bound to one of their keys): may only remove
+//     their own keys' bindings; adding keys is reserved for the owner/admin.
+func (rt *Router) handleSetRelayStreamKeys(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid relay id")
+		return
+	}
+	var req struct {
+		StreamKeyIDs []int64 `json:"stream_key_ids"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.StreamKeyIDs == nil {
+		writeErr(w, http.StatusBadRequest, "stream_key_ids is required")
+		return
+	}
+	requested, ok := normalizeRelayKeyIDs(req.StreamKeyIDs)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	t, err := rt.db.GetRelayTarget(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	isAdmin := auth.IsAdmin(caller)
+	isOwner := isAdmin || t.UserID == caller.ID
+	var ownKeys map[int64]struct{}
+	if !isAdmin {
+		keys, err := rt.db.ListStreamKeys(r.Context(), &caller.ID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to load stream keys")
+			return
+		}
+		ownKeys = make(map[int64]struct{}, len(keys))
+		for _, k := range keys {
+			ownKeys[k.ID] = struct{}{}
+		}
+	}
+	current, err := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	visibleToCaller := func(bound []int64) bool {
+		if isOwner {
+			return true
+		}
+		for _, keyID := range bound {
+			if _, ok := ownKeys[keyID]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if !visibleToCaller(current) {
+		writeErr(w, http.StatusNotFound, "relay not found")
+		return
+	}
+	lockIDs := make([]int64, 0, len(current)+len(requested))
+	lockIDs = append(lockIDs, current...)
+	lockIDs = append(lockIDs, requested...)
+	unlock := rt.lockStreamKeys(lockIDs)
+	defer unlock()
+	// Re-read under the key stripes: a stream key deletion may have cascaded
+	// bindings while we waited for its stripe.
+	t, err = rt.db.GetRelayTarget(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	current, err = rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !visibleToCaller(current) {
+		writeErr(w, http.StatusNotFound, "relay not found")
+		return
+	}
+	// Re-validate every requested key under the stripes: non-admins may only
+	// select their own keys, admins may select any existing key.
+	for _, keyID := range requested {
+		if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+			writeErr(w, status, msg)
+			return
+		}
+	}
+	if !isAdmin {
+		// Refresh the caller's own key set under the lock (a key deletion may
+		// have completed while we waited for its stripe).
+		keys, err := rt.db.ListStreamKeys(r.Context(), &caller.ID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to load stream keys")
+			return
+		}
+		ownKeys = make(map[int64]struct{}, len(keys))
+		for _, k := range keys {
+			ownKeys[k.ID] = struct{}{}
+		}
+	}
+	requestedSet := idSet(requested)
+	currentSet := idSet(current)
+	var additions, removals []int64
+	if isAdmin {
+		for _, keyID := range requested {
+			if _, ok := currentSet[keyID]; !ok {
+				additions = append(additions, keyID)
+			}
+		}
+		for _, keyID := range current {
+			if _, ok := requestedSet[keyID]; !ok {
+				removals = append(removals, keyID)
+			}
+		}
+	} else if isOwner {
+		// A non-admin owner can only select their own keys; bindings on other
+		// users' keys (e.g. added by an admin) are preserved.
+		for _, keyID := range requested {
+			if _, ok := currentSet[keyID]; !ok {
+				additions = append(additions, keyID)
+			}
+		}
+		for _, keyID := range current {
+			if _, own := ownKeys[keyID]; !own {
+				continue
+			}
+			if _, ok := requestedSet[keyID]; !ok {
+				removals = append(removals, keyID)
+			}
+		}
+	} else {
+		for _, keyID := range requested {
+			if _, ok := currentSet[keyID]; !ok {
+				additions = append(additions, keyID)
+			}
+		}
+		if len(additions) > 0 {
+			writeErr(w, http.StatusForbidden, "only the target owner can bind additional stream keys")
+			return
+		}
+		for _, keyID := range current {
+			if _, own := ownKeys[keyID]; !own {
+				continue
+			}
+			if _, ok := requestedSet[keyID]; !ok {
+				removals = append(removals, keyID)
+			}
+		}
+	}
+	if err := rt.db.ReplaceRelayBindings(r.Context(), id, additions, removals); err != nil {
+		if isFKConstraintError(err) {
+			writeErr(w, http.StatusConflict, "stream key or relay no longer exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to update relay bindings")
+		return
+	}
+	changed := make([]int64, 0, len(additions)+len(removals))
+	changed = append(changed, additions...)
+	changed = append(changed, removals...)
+	sort.Slice(changed, func(i, j int) bool { return changed[i] < changed[j] })
+	rt.syncRelaysForKeys(changed)
+	view := rt.relayViewForTarget(r.Context(), t)
+	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 
 func (rt *Router) handleListRelays(w http.ResponseWriter, r *http.Request) {

@@ -137,8 +137,8 @@
       if (affectsOtherLive) {
         toast.success(
           updated.is_enabled
-            ? `已啟用共享轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
-            : `已停用共享轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+            ? `已啟用轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+            : `已停用轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
         );
       } else {
         toast.success(
@@ -174,7 +174,7 @@
       if (res.restarted) {
         toast.success(
           affectsOtherLive
-            ? `已觸發共享轉推「${relay.name}」強制重連（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+            ? `已觸發「${relay.name}」強制重連（套用至 ${affectedLiveCount} 把直播中的金鑰）`
             : `已觸發「${relay.name}」強制重連`
         );
       } else {
@@ -272,7 +272,7 @@
           class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
         >
           <Icon name="keys" size={16} />
-          <span>前往推流金鑰與轉推</span>
+          <span>前往轉推目標</span>
         </button>
       </div>
     </Card>
@@ -455,12 +455,12 @@
                               </span>
                               {#if isSharedRelay}
                                 <span
-                                  title={`已綁定：${boundKeysTitle(relayBoundIds)}`}
+                                  title={`套用至：${boundKeysTitle(relayBoundIds)}`}
                                   class="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-violet-300"
                                 >
                                   <Icon name="link" size={10} />
-                                  <span>共享 · {relayBoundIds.length} 把金鑰</span>
-                                  <span class="sr-only">，已綁定：{boundKeysTitle(relayBoundIds)}</span>
+                                  <span>套用至 {relayBoundIds.length} 把金鑰</span>
+                                  <span class="sr-only">，套用至：{boundKeysTitle(relayBoundIds)}</span>
                                 </span>
                               {/if}
                               {#if relay.is_one_time}
@@ -520,7 +520,7 @@
                             <Icon name="info" size={13} class="mt-0.5 shrink-0 text-sky-400" />
                             <span class="min-w-0 flex-1 break-words">
                               {#if canManage}
-                                尚未設定本次串流碼，請至「推流金鑰與轉推」設定後才會開始轉推。
+                                尚未設定本次串流碼，請至「轉推目標」設定後才會開始轉推。
                               {:else}
                                 尚未設定本次串流碼，需由目標擁有者設定後才會開始轉推。
                               {/if}
@@ -640,22 +640,22 @@
 <ConfirmDialog
   open={sharedRelayConfirm !== null}
   title={sharedRelayConfirm?.kind === 'restart'
-    ? '確認強制重連共享轉推目標'
+    ? '確認強制重連此轉推目標'
     : sharedRelayConfirm?.nextEnabled
-      ? '確認啟用共享轉推目標'
-      : '確認停用共享轉推目標'}
+      ? '確認啟用此轉推目標'
+      : '確認停用此轉推目標'}
   message={sharedRelayConfirm
     ? sharedRelayConfirm.kind === 'restart'
-      ? `「${sharedRelayConfirm.relay.name}」為共享轉推目標，強制重連會套用到全部已綁定的直播金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}），讓這些串流的該平台輸出一起重新連線，確定要繼續嗎？`
+      ? `「${sharedRelayConfirm.relay.name}」套用至多把推流金鑰，強制重連會套用到全部正在直播的套用金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}），讓這些串流的該平台輸出一起重新連線，確定要繼續嗎？`
       : sharedRelayConfirm.nextEnabled
-        ? `「${sharedRelayConfirm.relay.name}」為共享轉推目標，此操作會套用到全部已綁定的直播金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。啟用後將同時啟動這些串流的該平台轉推輸出，確定要繼續嗎？`
-        : `「${sharedRelayConfirm.relay.name}」為共享轉推目標，此操作會套用到全部已綁定的直播金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。停用後將立即停止這些串流的該平台轉推輸出，確定要繼續嗎？`
+        ? `「${sharedRelayConfirm.relay.name}」套用至多把推流金鑰，此操作會套用到全部正在直播的套用金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。啟用後將同時啟動這些串流的該平台轉推輸出，確定要繼續嗎？`
+        : `「${sharedRelayConfirm.relay.name}」套用至多把推流金鑰，此操作會套用到全部正在直播的套用金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。停用後將立即停止這些串流的該平台轉推輸出，確定要繼續嗎？`
     : ''}
   confirmLabel={sharedRelayConfirm?.kind === 'restart'
     ? '確認重連'
     : sharedRelayConfirm?.nextEnabled
-      ? '啟用共享轉推'
-      : '停用共享轉推'}
+      ? '啟用轉推'
+      : '停用轉推'}
   tone="warning"
   busy={sharedConfirmBusy}
   onconfirm={() => {

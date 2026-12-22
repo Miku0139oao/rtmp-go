@@ -700,3 +700,79 @@ INSERT INTO relay_targets (id, stream_key_id, platform, name, rtmp_url, stream_s
 		t.Fatalf("next relay id = %d, want > 2", next.ID)
 	}
 }
+
+func TestVisibleRelayTargetsAndBindingHelpers(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	alice, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := d.CreateUser(ctx, "bob", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+	a1, _ := d.CreateStreamKey(ctx, alice.ID, "live", "alice-1", "A1", true)
+	a2, _ := d.CreateStreamKey(ctx, alice.ID, "live", "alice-2", "A2", true)
+	b1, _ := d.CreateStreamKey(ctx, bob.ID, "live", "bob-1", "B1", true)
+	mk := func(owner, keyID int64, name string, keys []int64) *RelayTarget {
+		t.Helper()
+		rt, err := d.CreateRelayTargetWithBindings(ctx, &RelayTarget{
+			UserID: owner, Platform: "custom", Name: name,
+			RTMPURL: "rtmp://example.com/live", StreamSecret: "s", IsEnabled: true,
+		}, keys)
+		if err != nil {
+			t.Fatalf("CreateRelayTargetWithBindings %s: %v", name, err)
+		}
+		return rt
+	}
+	t1 := mk(alice.ID, a1.ID, "T1", []int64{a1.ID})
+	t2 := mk(alice.ID, a1.ID, "T2", nil)
+	mk(bob.ID, b1.ID, "T3", []int64{b1.ID})
+	bound, err := d.ListStreamKeyIDsByRelayTarget(ctx, t1.ID)
+	if err != nil || len(bound) != 1 || bound[0] != a1.ID {
+		t.Fatalf("t1 bindings = %v err=%v", bound, err)
+	}
+	if bound, _ := d.ListStreamKeyIDsByRelayTarget(ctx, t2.ID); len(bound) != 0 {
+		t.Fatalf("t2 bindings = %v, want none", bound)
+	}
+
+	// Admin shares Alice's T1 with Bob's key (cross-owner binding).
+	if err := d.BindRelayToStreamKey(ctx, b1.ID, t1.ID); err != nil {
+		t.Fatalf("BindRelayToStreamKey: %v", err)
+	}
+	names := func(targets []RelayTarget) []string {
+		out := make([]string, len(targets))
+		for i, rt := range targets {
+			out[i] = rt.Name
+		}
+		return out
+	}
+	aliceVisible, err := d.ListRelayTargetsVisibleToUser(ctx, alice.ID)
+	if err != nil || len(aliceVisible) != 2 || names(aliceVisible)[0] != "T1" || names(aliceVisible)[1] != "T2" {
+		t.Fatalf("alice visible = %v err=%v", names(aliceVisible), err)
+	}
+	bobVisible, err := d.ListRelayTargetsVisibleToUser(ctx, bob.ID)
+	if err != nil || len(bobVisible) != 2 || names(bobVisible)[0] != "T1" || names(bobVisible)[1] != "T3" {
+		t.Fatalf("bob visible = %v err=%v", names(bobVisible), err)
+	}
+
+	// ReplaceRelayBindings applies additions/removals atomically.
+	if err := d.ReplaceRelayBindings(ctx, t1.ID, []int64{a2.ID}, []int64{a1.ID}); err != nil {
+		t.Fatalf("ReplaceRelayBindings: %v", err)
+	}
+	bound, _ = d.ListStreamKeyIDsByRelayTarget(ctx, t1.ID)
+	if len(bound) != 2 || bound[0] != a2.ID || bound[1] != b1.ID {
+		t.Fatalf("t1 bindings after replace = %v, want [%d %d]", bound, a2.ID, b1.ID)
+	}
+	if err := d.ReplaceRelayBindings(ctx, t1.ID, nil, []int64{a2.ID, b1.ID}); err != nil {
+		t.Fatalf("ReplaceRelayBindings remove: %v", err)
+	}
+	if bound, _ = d.ListStreamKeyIDsByRelayTarget(ctx, t1.ID); len(bound) != 0 {
+		t.Fatalf("t1 bindings after remove = %v", bound)
+	}
+	// No-op replace succeeds.
+	if err := d.ReplaceRelayBindings(ctx, t1.ID, nil, nil); err != nil {
+		t.Fatalf("ReplaceRelayBindings noop: %v", err)
+	}
+}

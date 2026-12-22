@@ -79,6 +79,63 @@ func (d *DB) CreateRelayTargetBound(ctx context.Context, t *RelayTarget, streamK
 	return d.GetRelayTarget(ctx, id)
 }
 
+// CreateRelayTargetWithBindings atomically inserts t (owned by t.UserID) and
+// binds it to every given stream key.
+func (d *DB) CreateRelayTargetWithBindings(ctx context.Context, t *RelayTarget, streamKeyIDs []int64) (*RelayTarget, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	created := now()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO relay_targets (user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.UserID, t.Platform, t.Name, t.RTMPURL, t.StreamSecret, t.IsEnabled, t.IsOneTime, created)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	for _, keyID := range streamKeyIDs {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO stream_key_relays (stream_key_id, relay_target_id, created_at) VALUES (?, ?, ?)`,
+			keyID, id, created); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return d.GetRelayTarget(ctx, id)
+}
+
+// ReplaceRelayBindings applies binding removals and additions for relayID in a
+// single transaction. Both slices are expected to contain only real changes.
+func (d *DB) ReplaceRelayBindings(ctx context.Context, relayID int64, addIDs, removeIDs []int64) error {
+	if len(addIDs) == 0 && len(removeIDs) == 0 {
+		return nil
+	}
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, keyID := range removeIDs {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`, relayID, keyID); err != nil {
+			return err
+		}
+	}
+	created := now()
+	for _, keyID := range addIDs {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO stream_key_relays (stream_key_id, relay_target_id, created_at) VALUES (?, ?, ?)`,
+			keyID, relayID, created); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // GetRelayTarget fetches a relay target by id.
 func (d *DB) GetRelayTarget(ctx context.Context, id int64) (*RelayTarget, error) {
 	return scanRelay(d.sql.QueryRowContext(ctx, `SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, id))
@@ -95,6 +152,31 @@ func (d *DB) ListRelayTargets(ctx context.Context, ownerID *int64) ([]RelayTarge
 	}
 	q += ` ORDER BY id`
 	rows, err := d.sql.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RelayTarget, 0)
+	for rows.Next() {
+		r, err := scanRelay(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// ListRelayTargetsVisibleToUser returns the relay targets a user may see: the
+// targets they own plus any target bound to at least one of their stream keys
+// (for example when an admin shares a target with them). Ordered by id.
+func (d *DB) ListRelayTargetsVisibleToUser(ctx context.Context, userID int64) ([]RelayTarget, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT DISTINCT `+relayColsRT+` FROM relay_targets rt
+		 LEFT JOIN stream_key_relays skr ON skr.relay_target_id = rt.id
+		 LEFT JOIN stream_keys sk ON sk.id = skr.stream_key_id
+		 WHERE rt.user_id = ? OR sk.user_id = ?
+		 ORDER BY rt.id`, userID, userID)
 	if err != nil {
 		return nil, err
 	}

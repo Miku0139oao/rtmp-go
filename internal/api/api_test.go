@@ -1771,3 +1771,179 @@ func TestDeleteUserStopsSharedRelayOnOtherUsersLiveKey(t *testing.T) {
 		t.Fatalf("admin key relays after delete = %v", m["relays"])
 	}
 }
+
+func TestStandaloneRelayCreateAndBatchBindings(t *testing.T) {
+	e := newTestEnv(t)
+	k1 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_b1", "title": "Alice One"})
+	k2 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_b2", "title": "Alice Two"})
+	kb1 := createKey(t, e, e.bobTok, map[string]any{"app_name": "live", "stream_key": "bob_b1", "title": "Bob One"})
+	kb2 := createKey(t, e, e.bobTok, map[string]any{"app_name": "live", "stream_key": "bob_b2", "title": "Bob Two"})
+	k1ID, k2ID := int64(num(t, k1, "id")), int64(num(t, k2, "id"))
+	kb1ID, kb2ID := int64(num(t, kb1, "id")), int64(num(t, kb2, "id"))
+
+	boundIDs := func(relay map[string]any) []int64 {
+		t.Helper()
+		raw := relay["bound_stream_key_ids"].([]any)
+		out := make([]int64, 0, len(raw))
+		for _, v := range raw {
+			out = append(out, int64(v.(float64)))
+		}
+		return out
+	}
+
+	// Alice creates a standalone target bound to k1.
+	status, m, _ := e.do("POST", "/api/v1/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Standalone YT",
+		"rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "stream_secret": "yt-secret-abcd",
+		"stream_key_ids": []int64{k1ID},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create standalone relay: status %d body %v", status, m)
+	}
+	relay := m["relay"].(map[string]any)
+	relayID := int64(num(t, relay, "id"))
+	if numI(t, relay, "user_id") != e.alice.ID {
+		t.Fatalf("standalone relay owner = %v, want alice", relay["user_id"])
+	}
+	if ids := boundIDs(relay); len(ids) != 1 || ids[0] != k1ID {
+		t.Fatalf("standalone relay bound ids = %v, want [%d]", ids, k1ID)
+	}
+
+	// Validation: unknown/foreign key, non-admin user_id, missing stream_key_ids on batch.
+	if status, m, _ := e.do("POST", "/api/v1/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Bad Key", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
+		"stream_secret": "abcd", "stream_key_ids": []int64{kb1ID},
+	}); status != http.StatusNotFound {
+		t.Fatalf("create with foreign key: status %d body %v, want 404", status, m)
+	}
+	if status, m, _ := e.do("POST", "/api/v1/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Bad Owner", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
+		"stream_secret": "abcd", "user_id": e.bob.ID,
+	}); status != http.StatusForbidden {
+		t.Fatalf("non-admin user_id: status %d body %v, want 403", status, m)
+	}
+	if status, m, _ := e.do("POST", "/api/v1/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Bad Secret", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
+	}); status != http.StatusBadRequest {
+		t.Fatalf("missing secret non-one-time: status %d body %v, want 400", status, m)
+	}
+
+	// Admin creates a standalone unbound target owned by Bob, and one with no keys.
+	status, m, _ = e.do("POST", "/api/v1/relays", e.adminTok, map[string]any{
+		"platform": "custom", "name": "Bob Target", "rtmp_url": "rtmp://example.com/live",
+		"stream_secret": "bob-secret", "user_id": e.bob.ID, "stream_key_ids": []int64{kb1ID},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("admin create for bob: status %d body %v", status, m)
+	}
+	bobRelay := m["relay"].(map[string]any)
+	bobRelayID := int64(num(t, bobRelay, "id"))
+	if numI(t, bobRelay, "user_id") != e.bob.ID {
+		t.Fatalf("admin-created owner = %v, want bob", bobRelay["user_id"])
+	}
+	status, m, _ = e.do("POST", "/api/v1/relays", e.adminTok, map[string]any{
+		"platform": "custom", "name": "Unbound", "rtmp_url": "rtmp://example.com/live", "stream_secret": "s123",
+	})
+	if status != http.StatusCreated || len(boundIDs(m["relay"].(map[string]any))) != 0 {
+		t.Fatalf("admin unbound create: status %d body %v", status, m)
+	}
+	unboundID := int64(num(t, m["relay"].(map[string]any), "id"))
+
+	// Owner batch-updates keys.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.aliceTok, map[string]any{"stream_key_ids": []int64{k1ID, k2ID}})
+	if status != http.StatusOK {
+		t.Fatalf("batch bind k1,k2: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 2 || ids[0] != k1ID || ids[1] != k2ID {
+		t.Fatalf("bound after batch = %v, want [%d %d]", ids, k1ID, k2ID)
+	}
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.aliceTok, map[string]any{"stream_key_ids": []int64{k2ID}})
+	if status != http.StatusOK {
+		t.Fatalf("batch bind k2 only: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 1 || ids[0] != k2ID {
+		t.Fatalf("bound after removing k1 = %v, want [%d]", ids, k2ID)
+	}
+	if status, m, _ := e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.aliceTok, map[string]any{"stream_key_ids": []int64{kb1ID}}); status != http.StatusNotFound {
+		t.Fatalf("owner batch with foreign key: status %d body %v, want 404", status, m)
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.aliceTok, map[string]any{}); status != http.StatusBadRequest {
+		t.Fatalf("batch missing stream_key_ids: status %d, want 400", status)
+	}
+
+	// Admin binds Alice's target to Bob's key; Bob now sees it in GET /relays.
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(kb1ID)+"/relays/"+itoa(relayID), e.adminTok, nil); status != http.StatusOK {
+		t.Fatalf("admin bind to bob key: status %d", status)
+	}
+	_, m, _ = e.do("GET", "/api/v1/relays", e.bobTok, nil)
+	var seenForeign map[string]any
+	for _, rv := range m["relays"].([]any) {
+		rm := rv.(map[string]any)
+		if int64(num(t, rm, "id")) == relayID {
+			seenForeign = rm
+		}
+	}
+	if seenForeign == nil || numI(t, seenForeign, "user_id") != e.alice.ID {
+		t.Fatalf("bob library missing foreign bound target: %v", m["relays"])
+	}
+	if ids := boundIDs(seenForeign); len(ids) != 2 || ids[0] != k2ID || ids[1] != kb1ID {
+		t.Fatalf("foreign bound ids = %v, want [%d %d]", ids, k2ID, kb1ID)
+	}
+
+	// Bob (non-owner) cannot add keys, even his own, but can remove his own binding.
+	if status, m, _ := e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{kb1ID, kb2ID}}); status != http.StatusForbidden {
+		t.Fatalf("non-owner add key: status %d body %v, want 403", status, m)
+	}
+	if status, m, _ := e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{kb2ID}}); status != http.StatusForbidden {
+		t.Fatalf("non-owner swap to unbound key: status %d body %v, want 403", status, m)
+	}
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{}})
+	if status != http.StatusOK {
+		t.Fatalf("non-owner remove own binding: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 1 || ids[0] != k2ID {
+		t.Fatalf("bound after bob removal = %v, want [%d]", ids, k2ID)
+	}
+	_, m, _ = e.do("GET", "/api/v1/relays", e.bobTok, nil)
+	for _, rv := range m["relays"].([]any) {
+		if int64(num(t, rv.(map[string]any), "id")) == relayID {
+			t.Fatalf("foreign target still visible after bob unbound own key: %v", m["relays"])
+		}
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{}}); status != http.StatusNotFound {
+		t.Fatalf("batch on invisible foreign target: status %d, want 404", status)
+	}
+
+	// Admin re-binds kb1; Alice (non-admin owner) keeps admin's binding when
+	// selecting her own keys; admin can then clear everything.
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(kb1ID)+"/relays/"+itoa(relayID), e.adminTok, nil); status != http.StatusOK {
+		t.Fatalf("admin re-bind kb1: status %d", status)
+	}
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.aliceTok, map[string]any{"stream_key_ids": []int64{k1ID}})
+	if status != http.StatusOK {
+		t.Fatalf("owner select own keys: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 2 || ids[0] != k1ID || ids[1] != kb1ID {
+		t.Fatalf("owner-preserved bound ids = %v, want [%d %d]", ids, k1ID, kb1ID)
+	}
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID)+"/stream-keys", e.adminTok, map[string]any{"stream_key_ids": []int64{}})
+	if status != http.StatusOK {
+		t.Fatalf("admin clear bindings: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 0 {
+		t.Fatalf("bound after admin clear = %v, want []", ids)
+	}
+
+	// Bob's own target can be batch-managed by Bob.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(bobRelayID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{kb1ID, kb2ID}})
+	if status != http.StatusOK {
+		t.Fatalf("bob bind own target: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 2 || ids[0] != kb1ID || ids[1] != kb2ID {
+		t.Fatalf("bob target bound ids = %v", ids)
+	}
+	// Bob cannot touch Alice's target by id when it is not visible at all.
+	if status, _, _ := e.do("PUT", "/api/v1/relays/"+itoa(unboundID)+"/stream-keys", e.bobTok, map[string]any{"stream_key_ids": []int64{}}); status != http.StatusNotFound {
+		t.Fatalf("batch on admin target as bob: status %d, want 404", status)
+	}
+}

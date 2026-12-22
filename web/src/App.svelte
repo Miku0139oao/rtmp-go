@@ -84,7 +84,7 @@
       case '/streams':
         return '活躍串流';
       case '/stream-keys':
-        return '推流金鑰與轉推';
+        return '轉推目標';
       case '/security':
         return '帳號安全';
       case '/access-log':

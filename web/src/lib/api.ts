@@ -7,6 +7,7 @@ import type {
   MeResponse,
   Passkey,
   PasskeyBeginResponse,
+  Platform,
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
   Relay,
@@ -211,6 +212,27 @@ export const api = {
   // Relays
   listAllRelays(): Promise<{ relays: Relay[] }> {
     return request<{ relays: Relay[] }>('/relays');
+  },
+  createRelayStandalone(payload: {
+    platform: Platform;
+    name: string;
+    rtmp_url: string;
+    stream_secret?: string;
+    is_enabled?: boolean;
+    is_one_time?: boolean;
+    stream_key_ids?: number[];
+    user_id?: number;
+  }): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>('/relays', {
+      method: 'POST',
+      body: payload
+    });
+  },
+  setRelayStreamKeys(relayId: number, streamKeyIds: number[]): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/relays/${relayId}/stream-keys`, {
+      method: 'PUT',
+      body: { stream_key_ids: streamKeyIds }
+    });
   },
   listRelays(streamKeyId: number): Promise<{ relays: Relay[] }> {
     return request<{ relays: Relay[] }>(`/stream-keys/${streamKeyId}/relays`);
