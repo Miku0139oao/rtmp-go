@@ -228,7 +228,7 @@
 
 <div class="space-y-6">
   <!-- Header -->
-  <div class="flex flex-wrap items-end justify-between gap-3">
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">帳號管理</h1>
       <p class="mt-1 text-sm text-zinc-400">
@@ -236,12 +236,12 @@
       </p>
     </div>
 
-    <div class="flex items-center gap-2">
+    <div class="flex w-full items-center gap-2 sm:w-auto sm:shrink-0">
       <button
         type="button"
         onclick={loadUsers}
         disabled={loading}
-        class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 hover:border-white/20 hover:bg-zinc-800 disabled:opacity-50"
+        class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
       >
         <Icon name={loading ? 'spinner' : 'refresh'} size={14} />
         <span>重新整理</span>
@@ -249,7 +249,7 @@
       <button
         type="button"
         onclick={openCreateModal}
-        class="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+        class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 sm:flex-none"
       >
         <Icon name="plus" size={16} />
         <span>新增帳號</span>
@@ -270,7 +270,7 @@
       <button
         type="button"
         onclick={loadUsers}
-        class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 hover:bg-rose-500/25"
+        class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
       >
         <Icon name="refresh" size={14} />
         <span>重試</span>
@@ -280,6 +280,15 @@
 
   <!-- Content -->
   <Card padding="p-0" class="overflow-hidden">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 bg-zinc-950/35 px-5 py-4 sm:px-6">
+      <div class="flex items-center gap-2.5">
+        <Icon name="users" size={18} class="text-emerald-400" />
+        <h2 class="text-sm font-semibold text-zinc-100">帳號清單</h2>
+      </div>
+      <span class="font-mono-num rounded-full border border-white/10 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-300">
+        {users.length}
+      </span>
+    </div>
     {#if loading && users.length === 0}
       <div class="space-y-3 p-5 sm:p-6">
         {#each [1, 2, 3] as n (n)}
@@ -315,7 +324,7 @@
             {#each users as u (u.id)}
               {const self = $derived(isSelf(u))}
               {const toggling = $derived(Boolean(togglePendingIds[u.id]))}
-              <tr class="transition-colors hover:bg-white/3">
+              <tr class="transition-colors hover:bg-white/4">
                 <td class="px-6 py-4">
                   <div class="flex items-center gap-3">
                     <div
@@ -323,10 +332,12 @@
                     >
                       {u.username.slice(0, 2)}
                     </div>
-                    <div class="flex items-center gap-2">
-                      <span class="font-medium text-zinc-100">{u.username}</span>
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span class="max-w-[200px] truncate font-medium text-zinc-100" title={u.username}>
+                        {u.username}
+                      </span>
                       {#if self}
-                        <span class="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                        <span class="shrink-0 rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300">
                           目前帳號
                         </span>
                       {/if}
@@ -336,7 +347,7 @@
 
                 <td class="px-4 py-4">
                   <span
-                    class={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                    class={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${
                       u.role === 'admin'
                         ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
                         : 'border-white/12 bg-zinc-800/80 text-zinc-300'
@@ -371,7 +382,7 @@
                     <button
                       type="button"
                       onclick={() => openResetModal(u)}
-                      class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-300 hover:bg-white/8 hover:text-white"
+                      class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
                     >
                       <Icon name="lock" size={13} />
                       <span>重設密碼</span>
@@ -379,7 +390,7 @@
                     <button
                       type="button"
                       onclick={() => openEditModal(u)}
-                      class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-300 hover:bg-white/8 hover:text-white"
+                      class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
                     >
                       <Icon name="edit" size={13} />
                       <span>編輯</span>
@@ -389,7 +400,7 @@
                       disabled={self}
                       title={self ? '無法刪除目前登入的帳號' : `刪除「${u.username}」`}
                       onclick={() => (deleteTarget = u)}
-                      class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-500/12 hover:text-rose-200 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+                      class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
                     >
                       <Icon name="trash" size={13} />
                       <span>刪除</span>
@@ -408,31 +419,32 @@
           {const self = $derived(isSelf(u))}
           {const toggling = $derived(Boolean(togglePendingIds[u.id]))}
           <div class="space-y-3 p-4">
-            <div class="flex items-start justify-between gap-2">
-              <div class="flex items-center gap-2.5">
+            <div class="flex items-start justify-between gap-2.5">
+              <div class="flex min-w-0 items-center gap-2.5">
                 <div
                   class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-800 text-xs font-semibold text-zinc-200 uppercase"
                 >
                   {u.username.slice(0, 2)}
                 </div>
-                <div>
+                <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-medium text-zinc-100">{u.username}</span>
+                    <span class="truncate font-medium text-zinc-100" title={u.username}>{u.username}</span>
                     {#if self}
-                      <span class="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-300">
+                      <span class="shrink-0 rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-[10px] whitespace-nowrap text-sky-300">
                         目前帳號
                       </span>
                     {/if}
                   </div>
-                  <div class="mt-0.5 flex items-center gap-2">
+                  <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span
-                      class={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                      class={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
                         u.role === 'admin'
                           ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
                           : 'border-white/12 bg-zinc-800/80 text-zinc-300'
                       }`}
                     >
-                      {u.role === 'admin' ? '管理員' : '使用者'}
+                      <Icon name={u.role === 'admin' ? 'shield' : 'user'} size={11} />
+                      <span>{u.role === 'admin' ? '管理員' : '使用者'}</span>
                     </span>
                     <span class="font-mono-num text-[11px] text-zinc-400">
                       {formatDateTime(u.created_at)}
@@ -454,7 +466,7 @@
               <button
                 type="button"
                 onclick={() => openResetModal(u)}
-                class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
               >
                 <Icon name="lock" size={13} />
                 <span>重設密碼</span>
@@ -462,7 +474,7 @@
               <button
                 type="button"
                 onclick={() => openEditModal(u)}
-                class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
               >
                 <Icon name="edit" size={13} />
                 <span>編輯</span>
@@ -471,7 +483,7 @@
                 type="button"
                 disabled={self}
                 onclick={() => (deleteTarget = u)}
-                class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 disabled:cursor-not-allowed disabled:opacity-35"
+                class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <Icon name="trash" size={13} />
                 <span>刪除</span>
@@ -535,7 +547,8 @@
           type="button"
           onclick={() => (createShowPassword = !createShowPassword)}
           aria-label={createShowPassword ? '隱藏密碼' : '顯示密碼'}
-          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 hover:text-zinc-100"
+          aria-pressed={createShowPassword}
+          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60"
         >
           <Icon name={createShowPassword ? 'eye-off' : 'eye'} size={16} />
         </button>
@@ -560,7 +573,7 @@
       type="button"
       disabled={creating}
       onclick={() => (createOpen = false)}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
     >
       取消
     </button>
@@ -568,7 +581,7 @@
       type="submit"
       form="create-user-form"
       disabled={creating}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
     >
       {#if creating}
         <Icon name="spinner" size={16} />
@@ -629,7 +642,7 @@
       type="button"
       disabled={editing}
       onclick={() => (editTarget = null)}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
     >
       取消
     </button>
@@ -637,7 +650,7 @@
       type="submit"
       form="edit-user-form"
       disabled={editing}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
     >
       {#if editing}
         <Icon name="spinner" size={16} />
@@ -685,7 +698,8 @@
           type="button"
           onclick={() => (resetShowPassword = !resetShowPassword)}
           aria-label={resetShowPassword ? '隱藏密碼' : '顯示密碼'}
-          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 hover:text-zinc-100"
+          aria-pressed={resetShowPassword}
+          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60"
         >
           <Icon name={resetShowPassword ? 'eye-off' : 'eye'} size={16} />
         </button>
@@ -698,7 +712,7 @@
       type="button"
       disabled={resetting}
       onclick={() => (resetTarget = null)}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
     >
       取消
     </button>
@@ -706,7 +720,7 @@
       type="submit"
       form="reset-pass-form"
       disabled={resetting}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
     >
       {#if resetting}
         <Icon name="spinner" size={16} />

@@ -194,13 +194,13 @@
     {/if}
   </div>
 
-  <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-    <div class="flex items-center gap-2">
-      <span class="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono-num text-[11px] text-zinc-300">
+  <div class="flex flex-col gap-1.5 text-xs text-zinc-400 sm:flex-row sm:items-center sm:justify-between">
+    <div class="flex min-w-0 items-start gap-2 sm:items-center">
+      <span class="shrink-0 rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono-num text-[11px] text-zinc-300">
         HTTP-FLV
       </span>
-      <span class="font-mono-num break-all text-zinc-300">{previewUrl}</span>
+      <span class="font-mono-num min-w-0 break-all text-zinc-300">{previewUrl}</span>
     </div>
-    <span>預設靜音自動播放，關閉視窗即自動釋放連線</span>
+    <span class="shrink-0 text-zinc-400">預設靜音自動播放，關閉視窗即自動釋放連線</span>
   </div>
 </div>

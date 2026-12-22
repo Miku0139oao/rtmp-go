@@ -10,13 +10,14 @@
   import { streamsStore } from './lib/stores/streams.svelte';
   import Dashboard from './routes/Dashboard.svelte';
   import Login from './routes/Login.svelte';
+  import Security from './routes/Security.svelte';
   import StreamKeys from './routes/StreamKeys.svelte';
   import Streams from './routes/Streams.svelte';
   import Users from './routes/Users.svelte';
 
   let mobileNavOpen = $state(false);
 
-  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/users', '/login']);
+  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/security', '/users', '/login']);
 
   onMount(() => {
     router.init();
@@ -83,10 +84,41 @@
         return '活躍串流';
       case '/stream-keys':
         return '推流金鑰與轉推';
+      case '/security':
+        return '帳號安全';
       case '/users':
         return '帳號管理';
       default:
         return '找不到頁面';
+    }
+  });
+
+  const mobileWsMeta = $derived.by(() => {
+    switch (statsStore.status) {
+      case 'connected':
+        return {
+          label: '即時',
+          badge: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
+          dot: 'bg-emerald-400'
+        };
+      case 'connecting':
+        return {
+          label: '連線中',
+          badge: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
+          dot: 'bg-amber-400'
+        };
+      case 'reconnecting':
+        return {
+          label: '重連中',
+          badge: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
+          dot: 'bg-amber-400'
+        };
+      default:
+        return {
+          label: '已中斷',
+          badge: 'border-rose-500/30 bg-rose-500/10 text-rose-300',
+          dot: 'bg-rose-400'
+        };
     }
   });
 
@@ -149,19 +181,13 @@
         </div>
 
         <span
-          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-            statsStore.status === 'connected'
-              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-              : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
-          }`}
+          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap ${mobileWsMeta.badge}`}
         >
           <span
-            class={`h-1.5 w-1.5 rounded-full ${
-              statsStore.status === 'connected' ? 'bg-emerald-400' : 'bg-amber-400'
-            }`}
+            class={`h-1.5 w-1.5 rounded-full ${mobileWsMeta.dot}`}
             aria-hidden="true"
           ></span>
-          <span>{statsStore.status === 'connected' ? '即時' : '重連中'}</span>
+          <span>{mobileWsMeta.label}</span>
         </span>
       </header>
 
@@ -193,13 +219,15 @@
         </div>
       {/if}
 
-      <main class="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+      <main class="mx-auto w-full max-w-[1440px] flex-1 px-4 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-6 lg:px-8 lg:py-8">
         {#if router.path === '/'}
           <Dashboard />
         {:else if router.path === '/streams'}
           <Streams />
         {:else if router.path === '/stream-keys'}
           <StreamKeys />
+        {:else if router.path === '/security'}
+          <Security />
         {:else if router.path === '/users' && authStore.isAdmin}
           <Users />
         {:else if isNotFound}

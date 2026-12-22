@@ -9,7 +9,9 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8080',
-        changeOrigin: true,
+        // Keep the browser's Host header so same-origin CSRF checks and
+        // WebAuthn RP ID derivation (http://localhost:5173) work in dev.
+        changeOrigin: false,
         ws: true
       },
       '/live': {

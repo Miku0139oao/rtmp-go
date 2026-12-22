@@ -24,6 +24,7 @@
     { path: '/', label: '總覽 Dashboard', icon: 'dashboard' },
     { path: '/streams', label: '活躍串流', icon: 'streams' },
     { path: '/stream-keys', label: '推流金鑰與轉推', icon: 'keys' },
+    { path: '/security', label: '帳號安全', icon: 'shield' },
     { path: '/users', label: '帳號管理', icon: 'users', adminOnly: true }
   ];
 
@@ -128,7 +129,7 @@
           href={item.path}
           onclick={(e) => go(item.path, e)}
           aria-current={active ? 'page' : undefined}
-          class={`flex min-h-[42px] items-center gap-3 rounded-xl px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 ${
+          class={`flex min-h-[42px] items-center gap-3 rounded-xl px-3 text-sm font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 ${
             active
               ? 'border border-emerald-500/25 bg-emerald-500/10 text-emerald-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]'
               : 'border border-transparent text-zinc-300 hover:bg-white/5 hover:text-white'
@@ -145,7 +146,7 @@
     </nav>
 
     <!-- Bottom Status & User -->
-    <div class="shrink-0 space-y-3 border-t border-white/8 p-3">
+    <div class="shrink-0 space-y-3 border-t border-white/8 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <!-- WS status -->
       <div class={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${wsMeta.box}`}>
         <div class="flex min-w-0 items-center gap-2">

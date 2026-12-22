@@ -135,7 +135,7 @@
 
       {#if footer}
         <div
-          class="flex flex-wrap items-center justify-end gap-2.5 border-t border-white/8 bg-zinc-900/50 px-5 py-3.5 sm:px-6"
+          class="flex flex-wrap items-center justify-end gap-2.5 border-t border-white/8 bg-zinc-900/50 px-5 py-3.5 max-sm:pb-[max(0.875rem,env(safe-area-inset-bottom))] max-sm:[&>button]:flex-1 sm:px-6"
         >
           {@render footer()}
         </div>

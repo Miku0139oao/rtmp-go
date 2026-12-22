@@ -7,7 +7,7 @@ import (
 func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
+		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_ALLOW_PLAINTEXT", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
 		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
 		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
 	} {
@@ -97,6 +97,35 @@ func TestLoadPlaceholderSecrets(t *testing.T) {
 	}
 	if cfg.AdminPasswordGenerated {
 		t.Fatal("placeholder ADMIN_PASSWORD must not be silently replaced")
+	}
+}
+
+func TestPlaintextRTMPDisabledWhenRTMPSEnabled(t *testing.T) {
+	clearEnv(t)
+	if cfg := Load(); !cfg.PlaintextRTMPEnabled() {
+		t.Fatal("plaintext RTMP should be enabled by default when RTMPS is off")
+	}
+
+	clearEnv(t)
+	t.Setenv("RTMPS_ENABLED", "true")
+	cfg := Load()
+	if !cfg.RTMPEnabled || cfg.PlaintextRTMPEnabled() {
+		t.Fatalf("plaintext RTMP must be disabled when RTMPS is enabled: %+v", cfg)
+	}
+
+	clearEnv(t)
+	t.Setenv("RTMPS_ENABLED", "true")
+	t.Setenv("RTMP_ALLOW_PLAINTEXT", "true")
+	if cfg := Load(); !cfg.PlaintextRTMPEnabled() {
+		t.Fatal("RTMP_ALLOW_PLAINTEXT=true should allow plaintext RTMP alongside RTMPS")
+	}
+
+	clearEnv(t)
+	t.Setenv("RTMPS_ENABLED", "true")
+	t.Setenv("RTMP_ENABLED", "false")
+	t.Setenv("RTMP_ALLOW_PLAINTEXT", "true")
+	if cfg := Load(); cfg.PlaintextRTMPEnabled() {
+		t.Fatal("RTMP_ENABLED=false must keep plaintext RTMP disabled")
 	}
 }
 

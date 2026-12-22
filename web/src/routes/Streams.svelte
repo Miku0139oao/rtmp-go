@@ -99,7 +99,7 @@
 
 <div class="space-y-6">
   <!-- Header -->
-  <div class="flex flex-wrap items-end justify-between gap-3">
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">活躍串流</h1>
       <p class="mt-1 text-sm text-zinc-400">
@@ -107,7 +107,7 @@
       </p>
     </div>
 
-    <div class="flex items-center gap-2">
+    <div class="flex items-center justify-end gap-2">
       <button
         type="button"
         onclick={() => streamsStore.fetch()}
@@ -246,11 +246,11 @@
               </div>
 
               <!-- Actions -->
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:shrink-0">
                 <button
                   type="button"
                   onclick={() => (previewStream = stream)}
-                  class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                  class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:flex-1"
                 >
                   <Icon name="play" size={14} />
                   <span>預覽</span>
@@ -258,7 +258,7 @@
                 <button
                   type="button"
                   onclick={() => (kickTarget = stream)}
-                  class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 text-xs font-medium text-rose-200 transition-colors hover:border-rose-400/50 hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                  class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 text-xs font-medium text-rose-200 transition-colors hover:border-rose-400/50 hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 max-sm:flex-1"
                 >
                   <Icon name="stop" size={14} />
                   <span>踢出推流</span>
@@ -267,7 +267,7 @@
                   type="button"
                   onclick={() => toggleCollapse(stream.id)}
                   aria-expanded={isExpanded}
-                  class="inline-flex min-h-[40px] cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-300 transition-colors hover:border-white/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+                  class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-300 transition-colors hover:border-white/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
                 >
                   <span>轉推 ({connectedCount}/{stream.relays.length})</span>
                   <Icon
@@ -346,19 +346,26 @@
                     {const toggling = $derived(relaysStore.isToggling(relay.id))}
                     {const restarting = $derived(relaysStore.isRestarting(relay.id))}
                     <div
-                      class="flex flex-col justify-between gap-3.5 rounded-xl border border-white/8 bg-zinc-900/75 p-4"
+                      class="flex min-w-0 flex-col justify-between gap-3.5 rounded-xl border border-white/8 bg-zinc-900/75 p-4 transition-colors hover:border-white/14"
                     >
                       <div class="space-y-2.5">
                         <div class="flex items-start justify-between gap-2">
-                          <div class="min-w-0">
+                          <div class="min-w-0 flex-1">
                             <div class="flex flex-wrap items-center gap-1.5">
                               <PlatformBadge platform={relay.platform} />
                               <span class="truncate text-sm font-medium text-zinc-100">
                                 {relay.name}
                               </span>
+                              {#if relay.is_one_time}
+                                <span
+                                  class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
+                                >
+                                  一次性
+                                </span>
+                              {/if}
                             </div>
                             <p
-                              class="font-mono-num mt-1.5 truncate text-[11px] text-zinc-400"
+                              class="font-mono-num mt-1.5 break-all text-[11px] text-zinc-400 sm:truncate"
                               title={maskRelayUrl(relay.rtmp_url)}
                             >
                               {maskRelayUrl(relay.rtmp_url)}
@@ -399,13 +406,24 @@
                           {/if}
                         </div>
 
+                        {#if relay.state === 'awaiting_secret'}
+                          <div
+                            class="flex items-start gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200"
+                          >
+                            <Icon name="info" size={13} class="mt-0.5 shrink-0 text-sky-400" />
+                            <span class="min-w-0 flex-1 break-words">
+                              尚未設定本次串流碼，請至「推流金鑰與轉推」設定後才會開始轉推。
+                            </span>
+                          </div>
+                        {/if}
+
                         {#if relay.last_error}
                           <div
                             title={relay.last_error}
                             class="flex items-start gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300"
                           >
                             <Icon name="alert" size={13} class="mt-0.5 shrink-0 text-rose-400" />
-                            <span class="truncate">{relay.last_error}</span>
+                            <span class="min-w-0 flex-1 line-clamp-2 break-words">{relay.last_error}</span>
                           </div>
                         {/if}
                       </div>
@@ -426,7 +444,10 @@
 
                         <button
                           type="button"
-                          disabled={restarting || !relay.is_enabled}
+                          disabled={restarting || !relay.is_enabled || relay.stream_secret === '' || relay.state === 'awaiting_secret'}
+                          title={relay.stream_secret === '' || relay.state === 'awaiting_secret'
+                            ? '尚未設定本次串流碼'
+                            : undefined}
                           onclick={() => handleRestartRelay(relay)}
                           class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
                         >

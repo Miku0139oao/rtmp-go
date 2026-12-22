@@ -29,8 +29,10 @@
 #   read access to the two files and re-checks their mtime on every TLS
 #   handshake, so replaced files are picked up automatically (no restart).
 #
-# Firewall: allow tcp/80 + tcp/443 (Caddy), tcp/1935 (RTMP) and tcp/1936 (RTMPS).
-# The HTTP listener (127.0.0.1:8080) must stay bound to loopback.
+# Firewall: allow tcp/80 + tcp/443 (Caddy) and tcp/1936 (RTMPS). tcp/1935
+# (plaintext RTMP) is only needed when RTMPS_ENABLED=false or
+# RTMP_ALLOW_PLAINTEXT=true; otherwise plaintext RTMP is auto-disabled.
+# The HTTP listener (the HTTP_ADDR port, 127.0.0.1:8080 by default) must stay bound to loopback.
 
 [Unit]
 Description=RTMP Relay Server (pure Go RTMP/RTMPS multi-platform relay)

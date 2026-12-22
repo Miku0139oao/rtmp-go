@@ -4,6 +4,10 @@ import type {
   CreateUserInput,
   LoginResponse,
   MeResponse,
+  Passkey,
+  PasskeyBeginResponse,
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
   Relay,
   ServerInfo,
   Stream,
@@ -109,6 +113,65 @@ export const api = {
   },
   me(skipAuthRedirect = true): Promise<MeResponse> {
     return request<MeResponse>('/auth/me', { skipAuthRedirect });
+  },
+
+  // Passkeys (WebAuthn)
+  passkeyLoginBegin(
+    username?: string
+  ): Promise<PasskeyBeginResponse<PublicKeyCredentialRequestOptionsJSON>> {
+    const trimmed = username?.trim();
+    return request<PasskeyBeginResponse<PublicKeyCredentialRequestOptionsJSON>>(
+      '/auth/passkey/login/begin',
+      {
+        method: 'POST',
+        body: trimmed ? { username: trimmed } : {},
+        skipAuthRedirect: true
+      }
+    );
+  },
+  passkeyLoginFinish(sessionId: string, credential: unknown): Promise<LoginResponse> {
+    return request<LoginResponse>('/auth/passkey/login/finish', {
+      method: 'POST',
+      body: { session_id: sessionId, credential },
+      skipAuthRedirect: true
+    });
+  },
+  passkeyRegisterBegin(
+    password: string
+  ): Promise<PasskeyBeginResponse<PublicKeyCredentialCreationOptionsJSON>> {
+    return request<PasskeyBeginResponse<PublicKeyCredentialCreationOptionsJSON>>(
+      '/auth/passkeys/register/begin',
+      {
+        method: 'POST',
+        body: { password }
+      }
+    );
+  },
+  passkeyRegisterFinish(
+    sessionId: string,
+    name: string | undefined,
+    credential: unknown
+  ): Promise<{ passkey: Passkey }> {
+    const trimmedName = name?.trim();
+    const body: { session_id: string; name?: string; credential: unknown } = {
+      session_id: sessionId,
+      credential
+    };
+    if (trimmedName) {
+      body.name = trimmedName;
+    }
+    return request<{ passkey: Passkey }>('/auth/passkeys/register/finish', {
+      method: 'POST',
+      body
+    });
+  },
+  listPasskeys(): Promise<{ passkeys: Passkey[] }> {
+    return request<{ passkeys: Passkey[] }>('/auth/passkeys');
+  },
+  deletePasskey(id: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/auth/passkeys/${id}`, {
+      method: 'DELETE'
+    });
   },
 
   // Server info

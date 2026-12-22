@@ -123,3 +123,54 @@ func (rt *Router) acquireBcrypt(ctx context.Context) bool {
 }
 
 func (rt *Router) releaseBcrypt() { <-rt.bcryptSem }
+
+// fixedWindowLimiter caps how many operations a key (client IP) may perform in
+// a rolling fixed window. It is used to throttle anonymous Passkey login/begin
+// calls, which each allocate a short-lived ceremony session.
+type fixedWindowLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*rateWindow
+	window  time.Duration
+	max     int
+	now     func() time.Time
+}
+
+type rateWindow struct {
+	start time.Time
+	count int
+}
+
+func newFixedWindowLimiter(max int, window time.Duration) *fixedWindowLimiter {
+	return &fixedWindowLimiter{entries: make(map[string]*rateWindow), window: window, max: max, now: time.Now}
+}
+
+// allow records one operation for key. When the window budget is exhausted it
+// returns false and the time at which the window resets.
+func (l *fixedWindowLimiter) allow(key string) (bool, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if len(l.entries) >= loginMaxEntries {
+		for k, e := range l.entries {
+			if now.Sub(e.start) >= l.window {
+				delete(l.entries, k)
+			}
+		}
+		for len(l.entries) >= loginMaxEntries {
+			for k := range l.entries {
+				delete(l.entries, k)
+				break
+			}
+		}
+	}
+	e := l.entries[key]
+	if e == nil || now.Sub(e.start) >= l.window {
+		e = &rateWindow{start: now}
+		l.entries[key] = e
+	}
+	if e.count >= l.max {
+		return false, e.start.Add(l.window)
+	}
+	e.count++
+	return true, time.Time{}
+}

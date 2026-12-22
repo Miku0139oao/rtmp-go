@@ -1098,3 +1098,196 @@ func TestRelayTargetValidationRejectsPrivateHosts(t *testing.T) {
 		t.Fatalf("public relay target: status %d body %v, want 201", code, m)
 	}
 }
+
+func TestFacebookPlatformAndOneTimeRelayAPI(t *testing.T) {
+	e := newTestEnv(t)
+	key := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_fb_key", "title": "FB"})
+	keyID := int64(num(t, key, "id"))
+	relaysPath := "/api/v1/stream-keys/" + itoa(keyID) + "/relays"
+
+	// Unknown platform error lists facebook among the accepted values.
+	status, m, _ := e.do("POST", relaysPath, e.aliceTok, map[string]any{
+		"platform": "tiktok", "name": "x", "rtmp_url": "rtmp://h/app", "stream_secret": "secret",
+	})
+	if status != http.StatusBadRequest || !strings.Contains(m["error"].(string), "facebook") {
+		t.Fatalf("unknown platform error: status %d body %v", status, m)
+	}
+
+	// The Facebook preset is accepted with its RTMPS ingest URL.
+	status, m, _ = e.do("POST", relaysPath, e.aliceTok, map[string]any{
+		"platform": "facebook", "name": "Facebook Live",
+		"rtmp_url": "rtmps://live-api-s.facebook.com:443/rtmp/", "stream_secret": "FB-secret-1234",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create facebook relay: status %d body %v", status, m)
+	}
+	fb := m["relay"].(map[string]any)
+	if fb["platform"] != "facebook" || fb["is_one_time"] != false || fb["state"] != "offline" || fb["stream_secret"] != "••••••••1234" {
+		t.Fatalf("facebook relay view = %v", fb)
+	}
+
+	// Non-one-time relays still require a secret.
+	status, _, _ = e.do("POST", relaysPath, e.aliceTok, map[string]any{
+		"platform": "facebook", "name": "FB", "rtmp_url": "rtmps://live-api-s.facebook.com:443/rtmp/", "stream_secret": "",
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("non-one-time empty secret: status %d, want 400", status)
+	}
+
+	// A one-time relay can be created with an empty secret and waits for its key.
+	status, m, _ = e.do("POST", relaysPath, e.aliceTok, map[string]any{
+		"platform": "facebook", "name": "FB One-time", "rtmp_url": "rtmps://live-api-s.facebook.com:443/rtmp/",
+		"stream_secret": "", "is_one_time": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create one-time relay: status %d body %v", status, m)
+	}
+	ot := m["relay"].(map[string]any)
+	otID := int64(num(t, ot, "id"))
+	if ot["is_one_time"] != true || ot["stream_secret"] != "" || ot["state"] != "awaiting_secret" {
+		t.Fatalf("one-time relay view = %v", ot)
+	}
+	status, m, _ = e.do("GET", "/api/v1/relays/"+itoa(otID)+"/secret", e.aliceTok, nil)
+	if status != http.StatusOK || m["stream_secret"] != "" {
+		t.Fatalf("reveal empty secret: status %d body %v", status, m)
+	}
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(otID)+"/restart", e.aliceTok, nil)
+	if status != http.StatusOK || m["restarted"] != false {
+		t.Fatalf("restart awaiting relay: status %d body %v", status, m)
+	}
+
+	// While live, an enabled one-time target without a secret reports
+	// awaiting_secret (no worker is started for it).
+	stream, err := e.hub.Register(rtmp.PublishInfo{
+		StreamKeyID: keyID, UserID: e.alice.ID, Username: "alice",
+		App: key["app_name"].(string), StreamKey: key["stream_key"].(string), Title: "FB", RemoteAddr: "127.0.0.1:5555",
+	}, func() {})
+	if err != nil {
+		t.Fatalf("hub.Register: %v", err)
+	}
+	e.relays.StartStream(stream, func() []rtmp.RelayTargetConfig {
+		return []rtmp.RelayTargetConfig{{
+			ID: otID, StreamKeyID: keyID, Platform: "facebook", Name: "FB One-time",
+			RTMPURL: "rtmps://live-api-s.facebook.com:443/rtmp/", StreamSecret: "", Enabled: true,
+		}}
+	})
+	var liveRelay map[string]any
+	waitUntil(t, 3*time.Second, "awaiting_secret live relay in GET /streams", func() bool {
+		st, body, _ := e.do("GET", "/api/v1/streams", e.aliceTok, nil)
+		if st != http.StatusOK {
+			return false
+		}
+		for _, item := range body["streams"].([]any) {
+			for _, r := range item.(map[string]any)["relays"].([]any) {
+				rm := r.(map[string]any)
+				if int64(num(t, rm, "id")) == otID {
+					liveRelay = rm
+					return rm["state"] == "awaiting_secret"
+				}
+			}
+		}
+		return false
+	})
+	if liveRelay["is_one_time"] != true || liveRelay["stream_secret"] != "" {
+		t.Fatalf("live awaiting relay = %v", liveRelay)
+	}
+	e.relays.StopStream(stream)
+	e.hub.Unregister(stream)
+
+	// Setting the key for this broadcast moves the relay out of awaiting_secret.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(otID), e.aliceTok, map[string]any{"stream_secret": "FB-ONE-5678"})
+	if status != http.StatusOK {
+		t.Fatalf("set one-time secret: status %d body %v", status, m)
+	}
+	ot = m["relay"].(map[string]any)
+	if ot["stream_secret"] != "••••••••5678" || ot["state"] != "offline" || ot["is_one_time"] != true {
+		t.Fatalf("one-time relay after secret = %v", ot)
+	}
+	// Editing other fields keeps the stored secret.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(otID), e.aliceTok, map[string]any{"name": "FB Renamed"})
+	if status != http.StatusOK || m["relay"].(map[string]any)["stream_secret"] != "••••••••5678" {
+		t.Fatalf("rename one-time relay: status %d body %v", status, m)
+	}
+
+	// A one-time target without a secret cannot be switched to persistent mode
+	// unless a secret is supplied at the same time.
+	status, m, _ = e.do("POST", relaysPath, e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "YT One-time", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
+		"stream_secret": "", "is_one_time": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create empty one-time youtube: status %d body %v", status, m)
+	}
+	ytID := int64(num(t, m["relay"].(map[string]any), "id"))
+	status, _, _ = e.do("PUT", "/api/v1/relays/"+itoa(ytID), e.aliceTok, map[string]any{"is_one_time": false})
+	if status != http.StatusBadRequest {
+		t.Fatalf("switch empty one-time to persistent: status %d, want 400", status)
+	}
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(ytID), e.aliceTok, map[string]any{"is_one_time": false, "stream_secret": "persist-9999"})
+	if status != http.StatusOK || m["relay"].(map[string]any)["is_one_time"] != false || m["relay"].(map[string]any)["stream_secret"] != "••••••••9999" {
+		t.Fatalf("switch with secret: status %d body %v", status, m)
+	}
+
+	// List exposes is_one_time and the masked/empty secret per relay.
+	status, m, _ = e.do("GET", relaysPath, e.aliceTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("list relays: status %d", status)
+	}
+	list := m["relays"].([]any)
+	if len(list) != 3 {
+		t.Fatalf("relays count = %d, want 3", len(list))
+	}
+	gotFB := list[0].(map[string]any)
+	gotOT := list[1].(map[string]any)
+	gotYT := list[2].(map[string]any)
+	if gotFB["is_one_time"] != false || gotFB["stream_secret"] != "••••••••1234" {
+		t.Fatalf("listed facebook relay = %v", gotFB)
+	}
+	if gotOT["is_one_time"] != true || gotOT["name"] != "FB Renamed" || gotOT["stream_secret"] != "••••••••5678" {
+		t.Fatalf("listed one-time relay = %v", gotOT)
+	}
+	if gotYT["is_one_time"] != false || gotYT["stream_secret"] != "••••••••9999" {
+		t.Fatalf("listed youtube relay = %v", gotYT)
+	}
+}
+
+func TestServerInfoReportsLiveRTMPSState(t *testing.T) {
+	e := newTestEnv(t)
+	var active atomic.Bool
+	rt := NewRouter(Options{
+		PublicDomain: "stream.test", RTMPEnabled: false, RTMPPort: 1935,
+		RTMPSEnabled: false, RTMPSPort: 1936, RTMPSActive: active.Load,
+	}, e.db, e.hub, e.relays, e.tokens)
+	defer rt.Close()
+	srv := httptest.NewServer(rt)
+	defer srv.Close()
+
+	get := func() map[string]any {
+		t.Helper()
+		req, err := http.NewRequest("GET", srv.URL+"/api/v1/server-info", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+e.aliceTok)
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("GET server-info: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("server-info status %d", resp.StatusCode)
+		}
+		var m map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+			t.Fatalf("decode server-info: %v", err)
+		}
+		return m
+	}
+	if m := get(); m["rtmp_enabled"] != false || m["rtmps_enabled"] != false {
+		t.Fatalf("server-info before RTMPS active = %v", m)
+	}
+	active.Store(true)
+	if m := get(); m["rtmps_enabled"] != true || m["rtmp_enabled"] != false {
+		t.Fatalf("server-info after RTMPS active = %v", m)
+	}
+}

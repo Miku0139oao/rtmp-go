@@ -38,6 +38,103 @@ invalidates tokens and kicks live streams / WebSocket sessions immediately.
 
 `role` is `"admin"` or `"user"`.
 
+## Passkeys (WebAuthn)
+
+Passkeys let a signed-in user register a discoverable WebAuthn credential
+(platform passkey such as Touch ID / Windows Hello / Android, or a security
+key) and later sign in with it instead of a password. All POST endpoints below
+require `Content-Type: application/json` from the same origin (same CSRF guard
+as login; cross-origin / non-JSON → `403`).
+
+The relying party ID is the hostname of `PUBLIC_DOMAIN` (the public origin is
+`https://<PUBLIC_DOMAIN>`) when `PUBLIC_DOMAIN` is configured; otherwise it is
+derived from the request `Host` and scheme (local dev: open
+`http://localhost:8080` — browsers refuse WebAuthn on non-localhost HTTP and
+IP-address RP IDs are not supported). WebAuthn also requires a secure context
+(HTTPS or localhost).
+
+`Passkey` (never contains key material):
+
+```json
+{
+  "id": 1,
+  "name": "MacBook Touch ID",
+  "created_at": "2026-12-22T10:00:00Z",
+  "last_used_at": null,
+  "backup_eligible": true,
+  "backup_state": true,
+  "transports": ["internal", "hybrid"],
+  "attachment": "platform"
+}
+```
+
+`last_used_at` is `null` until the passkey has been used to sign in.
+`backup_eligible` / `backup_state` mirror the WebAuthn BE/BS flags (a synced
+passkey has `backup_state: true`). `transports` is `[]` when the browser did
+not report any. `attachment` is `"platform"`, `"cross-platform"` or `""`.
+
+### Ceremony helpers (shared by the endpoints below)
+
+- Begin responses embed the standard WebAuthn JSON options verbatim:
+  - registration: `{ "session_id": "...", "publicKey": { "rp": { "id", "name" }, "user": { "id", "name", "displayName" }, "challenge", "pubKeyCredParams", "timeout", "excludeCredentials", "authenticatorSelection", "extensions", ... } }`
+  - login: `{ "session_id": "...", "publicKey": { "challenge", "timeout", "rpId", "allowCredentials"?, "userVerification" } }`
+- `challenge`, `user.id`, `excludeCredentials[].id` and `allowCredentials[].id`
+  are **base64url without padding** strings; the browser must decode them to
+  `ArrayBuffer` before calling `navigator.credentials.create()/get()`.
+- `session_id` is an opaque server-side ceremony handle (single-use, expires
+  after about 2 minutes, bound to the user for registration). It is passed back
+  unchanged to the matching `finish` call.
+- `credential` in every `finish` request is the browser's `PublicKeyCredential`
+  serialized as JSON with base64url fields:
+  - registration: `{ "id", "rawId", "type": "public-key", "response": { "clientDataJSON", "attestationObject", "transports"? }, "clientExtensionResults"?, "authenticatorAttachment"? }`
+  - login: `{ "id", "rawId", "type": "public-key", "response": { "clientDataJSON", "authenticatorData", "signature", "userHandle"? }, "clientExtensionResults"? }`
+
+### Login (unauthenticated)
+
+- `POST /api/v1/auth/passkey/login/begin` — request `{ "username"?: string }`.
+  With a `username` that has passkeys the options list them in
+  `allowCredentials`; otherwise (omitted, unknown user, or no passkeys) the
+  options are for a discoverable login (`allowCredentials` omitted/empty) so
+  the browser shows its passkey chooser.
+  - `200` → `{ "session_id", "publicKey": PublicKeyCredentialRequestOptions }`
+  - `400` invalid body / host; `429` rate limited (`Retry-After`).
+- `POST /api/v1/auth/passkey/login/finish` — request `{ "session_id", "credential" }`.
+  - `200` → `{ "token": "<jwt>", "user": User }` and sets the same session
+    cookie as password login.
+  - `401` passkey verification failed (unknown/foreign credential, bad
+    signature, wrong challenge/origin, expired or reused session — all
+    indistinguishable); `403` account disabled; `429` rate limited
+    (`Retry-After`, failures are counted per client IP like password login).
+  - Successful logins update the passkey's `last_used_at` and signature
+    counter; backup-state flags are kept in sync.
+
+### Management (any logged-in user; own passkeys only)
+
+- `GET /api/v1/auth/passkeys` → `200 { "passkeys": Passkey[] }` (newest last).
+- `POST /api/v1/auth/passkeys/register/begin` — request `{ "password": string }`
+  (current account password re-confirmation).
+  - `200` → `{ "session_id", "publicKey": PublicKeyCredentialCreationOptions }`.
+    The options request a discoverable credential (`residentKey: "required"`),
+    exclude the user's existing passkeys for this domain, and request the
+    `credProps` extension.
+  - `400` invalid body / host; `403` `{ "error": "invalid password" }` (wrong
+    password — deliberately not `401` so clients do not treat it as an expired
+    session); `409` passkey limit reached (20 per user); `429` rate limited
+    (wrong-password attempts count against the same per-IP / per-username
+    limiter as login).
+- `POST /api/v1/auth/passkeys/register/finish` — request
+  `{ "session_id", "name"?: string, "credential" }`. `name` is trimmed and
+  limited to 64 characters; empty defaults to `"Passkey"`.
+  - `201` → `{ "passkey": Passkey }`; `400` invalid/expired session or
+    credential; `409` this credential is already registered or the 20-per-user
+    limit was reached (re-checked atomically when saving).
+- `DELETE /api/v1/auth/passkeys/{id}` → `200 { "ok": true }`. `404` when the
+  passkey does not exist or belongs to another user.
+
+Passwords remain valid after registering passkeys; deleting a passkey only
+removes that passkey. Deleting or deactivating a user also invalidates their
+passkeys.
+
 ## Server info
 
 - `GET /api/v1/server-info` (any logged-in user) →
@@ -48,8 +145,13 @@ invalidates tokens and kicks live streams / WebSocket sessions immediately.
 
 OBS server URLs are `rtmp://<public_domain>:<rtmp_port>/<app_name>` (when
 `rtmp_enabled`) and `rtmps://<public_domain>:<rtmps_port>/<app_name>` (when
-`rtmps_enabled`). If `public_domain` is empty the frontend should fall back to
-`window.location.hostname`.
+`rtmps_enabled`). Both flags report the **live listener state**:
+`rtmp_enabled` is `false` when plaintext RTMP is auto-disabled because
+`RTMPS_ENABLED=true` (unless `RTMP_ALLOW_PLAINTEXT=true`), and `rtmps_enabled`
+may start as `false` and flip to `true` once the certificate files appear
+(the server retries every 15 s; the WebUI polls `server-info` while no ingest
+listener is active). If `public_domain` is empty the frontend should fall back
+to `window.location.hostname`.
 
 ## Stream Keys
 
@@ -83,33 +185,44 @@ manages all.
   "platform": "youtube", "name": "YouTube Main",
   "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
   "stream_secret": "••••••••abcd",
-  "is_enabled": true, "created_at": "2026-12-22T10:00:00Z",
+  "is_enabled": true, "is_one_time": false, "created_at": "2026-12-22T10:00:00Z",
   "state": "connected",
   "dropped_frames": 0, "reconnect_count": 1, "last_error": "",
   "bytes_sent": 123456, "bitrate_kbps": 5980.5, "queue_len": 0
 }
 ```
 
-- `platform`: one of `douyin`, `bilibili`, `youtube`, `twitch`, `custom`.
+- `platform`: one of `douyin`, `bilibili`, `youtube`, `twitch`, `facebook`, `custom`.
 - `rtmp_url`: must start with `rtmp://` or `rtmps://`. Unless the server is
   started with `RELAY_ALLOW_PRIVATE_NETWORKS=true`, loopback/private/link-local
   hosts are rejected with `400` on create/update and again after DNS resolution
   at dial time (`last_error` reports the refusal).
 - `stream_secret` is **masked** (last 4 characters visible) in every list /
   create / update / toggle response. The full value is only returned by
-  `GET /api/v1/relays/{id}/secret`.
-- `state`: `connected` | `connecting` | `reconnecting` | `error` | `disabled` | `offline`.
-  `offline` = enabled target but stream is not live; `disabled` = `is_enabled == false`.
+  `GET /api/v1/relays/{id}/secret`. When the stored secret is empty (a
+  one-time target waiting for its next key) the field is `""`.
+- `state`: `connected` | `connecting` | `reconnecting` | `error` | `disabled` | `offline` | `awaiting_secret`.
+  `offline` = enabled target but stream is not live; `disabled` = `is_enabled == false`;
+  `awaiting_secret` = enabled one-time target whose secret has not been set yet
+  (no worker is started until a secret is provided).
+- `is_one_time`: one-time stream mode for platforms that issue a new stream key
+  per broadcast (e.g. Facebook Live). For a one-time target `stream_secret` may
+  be omitted/empty on create; the target stays `awaiting_secret` until a secret
+  is set. When the source stream ends, the secret used for that broadcast is
+  cleared automatically (a new secret set during the stream while an older one
+  was already in use is kept for the next broadcast). Setting a secret on a
+  live stream starts the relay immediately (hot switch). Switching
+  `is_one_time` off requires a non-empty secret.
 
 Endpoints (ownership enforced: owner or admin):
 
 - `GET /api/v1/stream-keys/{id}/relays` → `{ "relays": [Relay] }`
 - `GET /api/v1/relays/{id}/secret` → `{ "id": 7, "stream_secret": "<full secret>" }`
-- `POST /api/v1/stream-keys/{id}/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool }` → `201 { "relay": Relay }`
-- `PUT /api/v1/relays/{id}` — body any subset of `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled" }`. An omitted or empty `stream_secret` keeps the existing secret (edit forms leave it blank to mean "unchanged"). → `200 { "relay": Relay }`
+- `POST /api/v1/stream-keys/{id}/relays` — body `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled"?: bool, "is_one_time"?: bool }` (`stream_secret` may be empty only when `is_one_time` is `true`) → `201 { "relay": Relay }`
+- `PUT /api/v1/relays/{id}` — body any subset of `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled", "is_one_time" }`. An omitted or empty `stream_secret` keeps the existing secret (edit forms leave it blank to mean "unchanged"); on a one-time target that is how a freshly cleared target is left waiting, and sending a non-empty `stream_secret` sets the key for the next broadcast. → `200 { "relay": Relay }`
 - `DELETE /api/v1/relays/{id}` → `200 { "ok": true }`
 - `POST /api/v1/relays/{id}/toggle` — body optional `{ "enabled"?: bool }`; omitted toggles. Works during a live stream (hot switch). → `200 { "relay": Relay }`
-- `POST /api/v1/relays/{id}/restart` — force reconnect. → `200 { "ok": true, "restarted": true|false }` (`false` when stream offline / target disabled).
+- `POST /api/v1/relays/{id}/restart` — force reconnect. → `200 { "ok": true, "restarted": true|false }` (`false` when stream offline / target disabled / one-time target still `awaiting_secret`).
 
 ## Active Streams
 
