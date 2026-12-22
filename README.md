@@ -94,3 +94,7 @@ RTMPS 憑證熱載入：每次 TLS 握手時比對憑證/私鑰檔的 mtime 與�
 ## API
 
 詳見 [`docs/API.md`](docs/API.md)。
+
+## License
+
+[MIT](LICENSE) © 2026 Miku0139oao
