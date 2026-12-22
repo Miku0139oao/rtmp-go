@@ -444,7 +444,7 @@
       keysRequestSeq += 1;
       keys = keys.map((k) => (k.id === res.stream_key.id ? res.stream_key : k));
       toast.success(
-        nextEnabled ? `已啟用推流金鑰「${item.title || item.stream_key}」` : `已停用推流金鑰「${item.title || item.stream_key}」`
+        nextEnabled ? `已啟用推流金鑰「${item.title || maskSecret(item.stream_key)}」` : `已停用推流金鑰「${item.title || maskSecret(item.stream_key)}」`
       );
       if (selectedKeyId === item.id) {
         await loadRelays(item.id);
@@ -470,7 +470,7 @@
       if (selectedKeyId === target.id) {
         selectedKeyId = keys[0]?.id ?? null;
       }
-      toast.success(`已刪除推流金鑰「${target.title || target.stream_key}」`);
+      toast.success(`已刪除推流金鑰「${target.title || maskSecret(target.stream_key)}」`);
       deleteKeyTarget = null;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '刪除推流金鑰失敗');
@@ -934,7 +934,7 @@
                 >
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="truncate text-sm font-semibold text-zinc-50">
-                      {item.title || item.stream_key}
+                      {item.title || maskSecret(item.stream_key)}
                     </span>
                     {#if isLive}
                       <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
@@ -956,7 +956,7 @@
                   size="sm"
                   checked={item.is_enabled}
                   loading={toggling}
-                  label={`啟用或停用金鑰「${item.title || item.stream_key}」`}
+                  label={`啟用或停用金鑰「${item.title || maskSecret(item.stream_key)}」`}
                   onchange={(next) => requestToggleKey(item, next)}
                 />
               </div>
@@ -999,7 +999,7 @@
                   <button
                     type="button"
                     onclick={() => openEditKeyModal(item)}
-                    aria-label={`編輯「${item.title || item.stream_key}」`}
+                    aria-label={`編輯「${item.title || maskSecret(item.stream_key)}」`}
                     class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:min-h-[36px]"
                   >
                     <Icon name="edit" size={13} />
@@ -1008,7 +1008,7 @@
                   <button
                     type="button"
                     onclick={() => (deleteKeyTarget = item)}
-                    aria-label={`刪除「${item.title || item.stream_key}」`}
+                    aria-label={`刪除「${item.title || maskSecret(item.stream_key)}」`}
                     class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 max-sm:min-h-[36px]"
                   >
                     <Icon name="trash" size={13} />
@@ -1029,7 +1029,7 @@
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 class="truncate text-base font-semibold tracking-tight text-zinc-50">
-                    {selectedKey.title || selectedKey.stream_key} 的轉推目標
+                    {selectedKey.title || maskSecret(selectedKey.stream_key)} 的轉推目標
                   </h2>
                   {#if selectedLiveStream}
                     <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
@@ -1701,7 +1701,7 @@
   open={deleteKeyTarget !== null}
   title="確認刪除推流金鑰"
   message={deleteKeyTarget
-    ? `確定要刪除「${deleteKeyTarget.title || deleteKeyTarget.stream_key}」嗎？此操作將立即中斷正在進行的推流，並永久移除其所有轉推目標。`
+    ? `確定要刪除「${deleteKeyTarget.title || maskSecret(deleteKeyTarget.stream_key)}」嗎？此操作將立即中斷正在進行的推流，並永久移除其所有轉推目標。`
     : ''}
   confirmLabel="確認刪除"
   busy={deletingKey}
@@ -1716,7 +1716,7 @@
   open={disableKeyTarget !== null}
   title="確認停用直播中的金鑰"
   message={disableKeyTarget
-    ? `「${disableKeyTarget.title || disableKeyTarget.stream_key}」目前正在直播中。停用後將立即踢出推流並中斷所有轉推，確定要繼續嗎？`
+    ? `「${disableKeyTarget.title || maskSecret(disableKeyTarget.stream_key)}」目前正在直播中。停用後將立即踢出推流並中斷所有轉推，確定要繼續嗎？`
     : ''}
   confirmLabel="停用並中斷"
   tone="warning"

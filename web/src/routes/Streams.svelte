@@ -2,7 +2,6 @@
   import { onMount } from 'svelte';
   import Card from '../lib/components/Card.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
-  import CopyButton from '../lib/components/CopyButton.svelte';
   import FlvPlayer from '../lib/components/FlvPlayer.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
@@ -14,6 +13,7 @@
     formatBitrate,
     formatBytes,
     formatUptime,
+    maskSecret,
     relayErrorHint
   } from '../lib/format';
   import { authStore } from '../lib/stores/auth.svelte';
@@ -60,7 +60,7 @@
       if (previewStream?.id === target.id) {
         previewStream = null;
       }
-      toast.success(`已踢出推流「${target.title || target.stream_key}」`);
+      toast.success(`已踢出推流「${target.title || maskSecret(target.stream_key)}」`);
       kickTarget = null;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '踢出推流失敗');
@@ -202,7 +202,7 @@
                   </span>
 
                   <h2 class="truncate text-lg font-semibold tracking-tight text-zinc-50">
-                    {stream.title || stream.stream_key}
+                    {stream.title || maskSecret(stream.stream_key)}
                   </h2>
 
                   {#if authStore.isAdmin}
@@ -216,14 +216,8 @@
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-zinc-400">
                   <div class="inline-flex max-w-full items-center gap-1 rounded-lg border border-white/10 bg-zinc-950/70 px-2.5 py-1">
                     <span class="font-mono-num truncate text-zinc-200">
-                      {stream.app}/{stream.stream_key}
+                      {stream.app}/{maskSecret(stream.stream_key)}
                     </span>
-                    <CopyButton
-                      value={stream.stream_key}
-                      label="複製推流金鑰"
-                      compact
-                      class="h-6! min-h-[24px]! w-6! min-w-[24px]! p-0!"
-                    />
                   </div>
 
                   <div class="flex flex-wrap items-center gap-1.5">
@@ -479,8 +473,8 @@
 <!-- Preview Modal -->
 <Modal
   open={previewStream !== null}
-  title={previewStream ? `即時預覽：${previewStream.title || previewStream.stream_key}` : '即時預覽'}
-  description={previewStream ? `${previewStream.app}/${previewStream.stream_key}` : undefined}
+  title={previewStream ? `即時預覽：${previewStream.title || maskSecret(previewStream.stream_key)}` : '即時預覽'}
+  description={previewStream ? `${previewStream.app}/${maskSecret(previewStream.stream_key)}` : undefined}
   size="xl"
   onclose={() => (previewStream = null)}
 >
@@ -498,7 +492,7 @@
   open={kickTarget !== null}
   title="確認踢出推流"
   message={kickTarget
-    ? `確定要踢出「${kickTarget.title || kickTarget.stream_key}」（${kickTarget.app}/${kickTarget.stream_key}）嗎？這會立即中斷 RTMP 來源連線與所有轉推工作。`
+    ? `確定要踢出「${kickTarget.title || maskSecret(kickTarget.stream_key)}」（${kickTarget.app}/${maskSecret(kickTarget.stream_key)}）嗎？這會立即中斷 RTMP 來源連線與所有轉推工作。`
     : ''}
   confirmLabel="踢出推流"
   busy={kicking}

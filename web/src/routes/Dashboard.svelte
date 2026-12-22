@@ -9,7 +9,8 @@
     formatBitrate,
     formatMbps,
     formatShortTime,
-    formatUptimeClock
+    formatUptimeClock,
+    maskSecret
   } from '../lib/format';
   import { authStore } from '../lib/stores/auth.svelte';
   import { router } from '../lib/stores/router.svelte';
@@ -293,14 +294,14 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2">
                         <span class="max-w-[240px] truncate font-medium text-zinc-100 group-hover:text-white">
-                          {stream.title || stream.stream_key}
+                          {stream.title || maskSecret(stream.stream_key)}
                         </span>
                         <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                           LIVE
                         </span>
                       </div>
                       <div class="font-mono-num mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-400">
-                        <span class="max-w-[260px] truncate">{stream.app}/{stream.stream_key}</span>
+                        <span class="max-w-[260px] truncate">{stream.app}/{maskSecret(stream.stream_key)}</span>
                         {#if authStore.isAdmin}
                           <span class="font-sans text-zinc-500">({stream.username})</span>
                         {/if}
@@ -394,14 +395,14 @@
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="truncate font-semibold text-zinc-100">
-                      {stream.title || stream.stream_key}
+                      {stream.title || maskSecret(stream.stream_key)}
                     </span>
                     <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                       LIVE
                     </span>
                   </div>
                   <div class="font-mono-num mt-0.5 break-all text-xs text-zinc-400">
-                    {stream.app}/{stream.stream_key}
+                    {stream.app}/{maskSecret(stream.stream_key)}
                     {#if authStore.isAdmin}
                       <span class="font-sans text-zinc-500"> ({stream.username})</span>
                     {/if}
