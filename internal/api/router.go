@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-webauthn/webauthn/webauthn"
+
 	"rtmp-relay/internal/auth"
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/flv"
@@ -35,9 +37,29 @@ type Options struct {
 	// RelayAllowPrivateNetworks lets relay targets point at loopback/private
 	// addresses (off by default to prevent SSRF by non-admin users).
 	RelayAllowPrivateNetworks bool
+	// StreamKeyLocker, when set, is shared with the ingest server so relay
+	// mutations and stream start/end cleanup for the same stream key are
+	// serialised against each other. When nil the router uses its own.
+	StreamKeyLocker *StreamKeyLocker
 }
 
 const streamKeyLockStripes = 64
+
+// StreamKeyLocker serialises relay target mutations and stream lifecycle
+// cleanup for one stream key across the API router and the ingest server.
+type StreamKeyLocker struct {
+	locks [streamKeyLockStripes]sync.Mutex
+}
+
+// NewStreamKeyLocker returns a ready-to-use StreamKeyLocker.
+func NewStreamKeyLocker() *StreamKeyLocker { return &StreamKeyLocker{} }
+
+// Lock acquires the stripe for stream key id and returns its unlock function.
+func (l *StreamKeyLocker) Lock(id int64) func() {
+	m := &l.locks[uint64(id)%streamKeyLockStripes]
+	m.Lock()
+	return m.Unlock
+}
 
 // Router wires the HTTP API, WebSocket, HTTP-FLV and embedded WebUI together.
 type Router struct {
@@ -52,9 +74,16 @@ type Router struct {
 	api    *http.ServeMux
 	static http.Handler
 
-	logins    *loginLimiter
-	bcryptSem chan struct{}
-	keyLocks  [streamKeyLockStripes]sync.Mutex
+	logins     *loginLimiter
+	pkBegins   *fixedWindowLimiter
+	ceremonies *ceremonyStore
+	webauthnMu sync.Mutex
+	webauthns  map[string]*webauthn.WebAuthn
+	// passkeyAuthMu serialises assertion verification + sign-count update so
+	// concurrent logins with one credential cannot lose a clone warning.
+	passkeyAuthMu sync.Mutex
+	bcryptSem     chan struct{}
+	keyLocks      *StreamKeyLocker
 
 	cancel    context.CancelFunc
 	statsDone chan struct{}
@@ -62,19 +91,26 @@ type Router struct {
 
 // NewRouter builds the router and starts the 1-second stats/WebSocket loop.
 func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayManager, tokens *auth.TokenManager) *Router {
+	keyLocker := opts.StreamKeyLocker
+	if keyLocker == nil {
+		keyLocker = NewStreamKeyLocker()
+	}
 	rt := &Router{
-		opts:      opts,
-		db:        database,
-		hub:       hub,
-		relays:    relays,
-		tokens:    tokens,
-		mw:        auth.NewMiddleware(tokens, database),
-		stats:     NewStatsEngine(hub, relays),
-		ws:        newWSHub(),
-		api:       http.NewServeMux(),
-		static:    newStaticHandler(),
-		logins:    newLoginLimiter(),
-		bcryptSem: make(chan struct{}, bcryptConcurrency),
+		opts:       opts,
+		db:         database,
+		hub:        hub,
+		relays:     relays,
+		tokens:     tokens,
+		mw:         auth.NewMiddleware(tokens, database),
+		stats:      NewStatsEngine(hub, relays),
+		ws:         newWSHub(),
+		api:        http.NewServeMux(),
+		static:     newStaticHandler(),
+		logins:     newLoginLimiter(),
+		pkBegins:   newFixedWindowLimiter(60, time.Minute),
+		ceremonies: newCeremonyStore(),
+		bcryptSem:  make(chan struct{}, bcryptConcurrency),
+		keyLocks:   keyLocker,
 	}
 	rt.routes()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -88,9 +124,7 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 // one stream key so concurrent requests cannot clobber each other or push a
 // stale relay target list onto live workers.
 func (rt *Router) lockStreamKey(id int64) func() {
-	m := &rt.keyLocks[uint64(id)%streamKeyLockStripes]
-	m.Lock()
-	return m.Unlock
+	return rt.keyLocks.Lock(id)
 }
 
 // Close stops the stats loop and closes WebSocket clients.
@@ -113,8 +147,14 @@ func (rt *Router) admin(h http.HandlerFunc) http.Handler {
 func (rt *Router) routes() {
 	m := rt.api
 	m.HandleFunc("POST /api/v1/auth/login", rt.handleLogin)
+	m.HandleFunc("POST /api/v1/auth/passkey/login/begin", rt.handlePasskeyLoginBegin)
+	m.HandleFunc("POST /api/v1/auth/passkey/login/finish", rt.handlePasskeyLoginFinish)
 	m.Handle("POST /api/v1/auth/logout", rt.mw.Authenticate(http.HandlerFunc(rt.handleLogout)))
 	m.Handle("GET /api/v1/auth/me", rt.protect(rt.handleMe))
+	m.Handle("GET /api/v1/auth/passkeys", rt.protect(rt.handleListPasskeys))
+	m.Handle("POST /api/v1/auth/passkeys/register/begin", rt.protect(rt.handlePasskeyRegisterBegin))
+	m.Handle("POST /api/v1/auth/passkeys/register/finish", rt.protect(rt.handlePasskeyRegisterFinish))
+	m.Handle("DELETE /api/v1/auth/passkeys/{id}", rt.protect(rt.handleDeletePasskey))
 	m.Handle("GET /api/v1/server-info", rt.protect(rt.handleServerInfo))
 
 	m.Handle("GET /api/v1/streams", rt.protect(rt.handleListStreams))

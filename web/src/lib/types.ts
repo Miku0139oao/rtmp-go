@@ -17,6 +17,83 @@ export interface MeResponse {
   user: User;
 }
 
+export interface Passkey {
+  id: number;
+  name: string;
+  created_at: string;
+  last_used_at: string | null;
+  backup_eligible: boolean;
+  backup_state: boolean;
+  transports: string[];
+  attachment: string;
+}
+
+export interface PasskeyCredentialDescriptorJSON {
+  type: PublicKeyCredentialType;
+  id: string;
+  transports?: string[];
+}
+
+export interface PublicKeyCredentialCreationOptionsJSON {
+  rp: PublicKeyCredentialRpEntity;
+  user: {
+    id: string;
+    name: string;
+    displayName: string;
+  };
+  challenge: string;
+  pubKeyCredParams: PublicKeyCredentialParameters[];
+  timeout?: number;
+  excludeCredentials?: PasskeyCredentialDescriptorJSON[];
+  authenticatorSelection?: AuthenticatorSelectionCriteria;
+  attestation?: AttestationConveyancePreference;
+  extensions?: AuthenticationExtensionsClientInputs;
+  [key: string]: unknown;
+}
+
+export interface PublicKeyCredentialRequestOptionsJSON {
+  challenge: string;
+  timeout?: number;
+  rpId?: string;
+  allowCredentials?: PasskeyCredentialDescriptorJSON[];
+  userVerification?: UserVerificationRequirement;
+  extensions?: AuthenticationExtensionsClientInputs;
+  [key: string]: unknown;
+}
+
+export interface PasskeyBeginResponse<
+  T = PublicKeyCredentialCreationOptionsJSON | PublicKeyCredentialRequestOptionsJSON
+> {
+  session_id: string;
+  publicKey: T;
+}
+
+export interface PasskeyRegistrationCredentialJSON {
+  id: string;
+  rawId: string;
+  type: string;
+  response: {
+    clientDataJSON: string;
+    attestationObject: string;
+    transports: string[];
+  };
+  clientExtensionResults: AuthenticationExtensionsClientOutputs;
+  authenticatorAttachment?: string;
+}
+
+export interface PasskeyAssertionCredentialJSON {
+  id: string;
+  rawId: string;
+  type: string;
+  response: {
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+    userHandle?: string;
+  };
+  clientExtensionResults: AuthenticationExtensionsClientOutputs;
+}
+
 export interface ServerInfo {
   public_domain: string;
   rtmp_enabled: boolean;
@@ -39,7 +116,7 @@ export interface StreamKey {
   enabled_relay_count: number;
 }
 
-export type Platform = 'douyin' | 'bilibili' | 'youtube' | 'twitch' | 'custom';
+export type Platform = 'douyin' | 'bilibili' | 'youtube' | 'twitch' | 'facebook' | 'custom';
 
 export type RelayState =
   | 'connected'
@@ -47,7 +124,8 @@ export type RelayState =
   | 'reconnecting'
   | 'error'
   | 'disabled'
-  | 'offline';
+  | 'offline'
+  | 'awaiting_secret';
 
 export interface Relay {
   id: number;
@@ -57,6 +135,7 @@ export interface Relay {
   rtmp_url: string;
   stream_secret: string;
   is_enabled: boolean;
+  is_one_time: boolean;
   created_at: string;
   state: RelayState;
   dropped_frames: number;
@@ -124,6 +203,7 @@ export interface CreateRelayInput {
   rtmp_url: string;
   stream_secret: string;
   is_enabled?: boolean;
+  is_one_time?: boolean;
 }
 
 export interface UpdateRelayInput {
@@ -132,6 +212,7 @@ export interface UpdateRelayInput {
   rtmp_url?: string;
   stream_secret?: string;
   is_enabled?: boolean;
+  is_one_time?: boolean;
 }
 
 export interface CreateUserInput {
@@ -185,6 +266,13 @@ export const PLATFORM_PRESETS: readonly PlatformPreset[] = [
     shortCode: 'TW'
   },
   {
+    id: 'facebook',
+    label: 'Facebook',
+    defaultName: 'Facebook Live',
+    defaultUrl: 'rtmps://live-api-s.facebook.com:443/rtmp/',
+    shortCode: 'FB'
+  },
+  {
     id: 'custom',
     label: '自訂',
     defaultName: '',
@@ -198,6 +286,7 @@ export const PLATFORM_LABEL_MAP: Record<Platform, string> = {
   bilibili: 'Bilibili',
   youtube: 'YouTube',
   twitch: 'Twitch',
+  facebook: 'Facebook',
   custom: '自訂'
 };
 
@@ -240,5 +329,11 @@ export const RELAY_STATE_META: Record<
     dotClass: 'bg-zinc-400',
     badgeClass: 'bg-zinc-800/60 text-zinc-300 border-white/10',
     description: '已啟用，等待來源開播'
+  },
+  awaiting_secret: {
+    label: '等待串流碼',
+    dotClass: 'bg-sky-400',
+    badgeClass: 'bg-sky-500/12 text-sky-300 border-sky-500/30',
+    description: '一次性串流：請設定本次串流碼'
   }
 };

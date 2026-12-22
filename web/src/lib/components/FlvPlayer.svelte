@@ -1,6 +1,6 @@
 <script lang="ts">
   import mpegts from 'mpegts.js';
-  import { buildFlvPreviewUrl } from '../format';
+  import { buildFlvPreviewUrl, maskSecret } from '../format';
   import Icon from './Icon.svelte';
 
   let {
@@ -19,6 +19,9 @@
   let retryCount = $state(0);
 
   const previewUrl = $derived(buildFlvPreviewUrl(app, streamKey));
+  const displayPreviewUrl = $derived(
+    `${typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''}/live/${encodeURIComponent(app)}/${maskSecret(streamKey)}.flv`
+  );
 
   function destroyPlayer(player: mpegts.Player | null, video: HTMLVideoElement | null) {
     if (player) {
@@ -165,7 +168,7 @@
       >
         <Icon name="spinner" size={26} class="text-emerald-400" />
         <p class="text-sm font-medium text-zinc-200">正在載入 HTTP-FLV 預覽串流…</p>
-        <p class="font-mono-num text-xs text-zinc-400">{app}/{streamKey}.flv</p>
+        <p class="font-mono-num text-xs text-zinc-400">{app}/{maskSecret(streamKey)}.flv</p>
       </div>
     {/if}
 
@@ -194,13 +197,13 @@
     {/if}
   </div>
 
-  <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
-    <div class="flex items-center gap-2">
-      <span class="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono-num text-[11px] text-zinc-300">
+  <div class="flex flex-col gap-1.5 text-xs text-zinc-400 sm:flex-row sm:items-center sm:justify-between">
+    <div class="flex min-w-0 items-start gap-2 sm:items-center">
+      <span class="shrink-0 rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono-num text-[11px] text-zinc-300">
         HTTP-FLV
       </span>
-      <span class="font-mono-num break-all text-zinc-300">{previewUrl}</span>
+      <span class="font-mono-num min-w-0 break-all text-zinc-300">{displayPreviewUrl}</span>
     </div>
-    <span>預設靜音自動播放，關閉視窗即自動釋放連線</span>
+    <span class="shrink-0 text-zinc-400">預設靜音自動播放，關閉視窗即自動釋放連線</span>
   </div>
 </div>

@@ -591,3 +591,34 @@ func TestStartStreamIgnoresReplacedPublisher(t *testing.T) {
 		t.Fatal("hub current stream mismatch")
 	}
 }
+
+func TestRelayManagerSkipsEnabledTargetWithoutSecret(t *testing.T) {
+	hub := NewHub()
+	mgr := NewRelayManager(hub, RelayManagerOptions{AllowPrivateNetworks: true})
+	const keyID int64 = 7
+	stream, err := hub.Register(PublishInfo{
+		StreamKeyID: keyID, UserID: 1, Username: "u", App: "live", StreamKey: "k", Title: "t",
+	}, func() {})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	defer hub.Unregister(stream)
+
+	mgr.StartStream(stream, func() []RelayTargetConfig {
+		return []RelayTargetConfig{{
+			ID: 1, StreamKeyID: keyID, Platform: "facebook", Name: "FB One-time",
+			RTMPURL: "rtmps://live-api-s.facebook.com:443/rtmp/", StreamSecret: "", Enabled: true,
+		}}
+	})
+	defer mgr.StopStream(stream)
+
+	if rt := mgr.Snapshot(keyID); len(rt) != 0 {
+		t.Fatalf("empty-secret target started a worker: %+v", rt)
+	}
+	if mgr.RestartWorker(keyID, 1) {
+		t.Fatal("restart succeeded for an empty-secret target")
+	}
+	if n := mgr.ActiveSessionCount(); n != 1 {
+		t.Fatalf("active sessions = %d, want 1", n)
+	}
+}

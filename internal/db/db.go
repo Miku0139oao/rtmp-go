@@ -17,6 +17,8 @@ var (
 	ErrNotFound = errors.New("not found")
 	// ErrConflict is returned on unique constraint violations.
 	ErrConflict = errors.New("conflict")
+	// ErrLimit is returned when an insert would exceed a per-owner limit.
+	ErrLimit = errors.New("limit reached")
 )
 
 // DB wraps the pure-Go SQLite database.
@@ -65,6 +67,39 @@ CREATE INDEX IF NOT EXISTS idx_relay_targets_stream_key_id ON relay_targets(stre
 	// previously issued JWTs.
 	`
 ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;
+`,
+	// v3: WebAuthn passkeys. Credential fields follow the storage layout
+	// recommended by go-webauthn so counters and flags can be audited and kept
+	// in sync after every assertion. Credential IDs are scoped by relying party.
+	`
+CREATE TABLE IF NOT EXISTS passkeys (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    rp_id              TEXT NOT NULL,
+    credential_id      BLOB NOT NULL,
+    public_key         BLOB NOT NULL,
+    attestation_type   TEXT NOT NULL DEFAULT '',
+    attestation_format TEXT NOT NULL DEFAULT '',
+    attestation_json   BLOB,
+    aaguid             BLOB,
+    sign_count         INTEGER NOT NULL DEFAULT 0,
+    clone_warning      BOOLEAN NOT NULL DEFAULT 0,
+    attachment         TEXT NOT NULL DEFAULT '',
+    flags              INTEGER NOT NULL DEFAULT 0,
+    transports         TEXT NOT NULL DEFAULT '[]',
+    extensions_json    BLOB,
+    name               TEXT NOT NULL DEFAULT '',
+    created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_used_at       DATETIME
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_passkeys_rp_credential ON passkeys(rp_id, credential_id);
+CREATE INDEX IF NOT EXISTS idx_passkeys_user_id ON passkeys(user_id);
+`,
+	// v4: one-time streams. A one-time relay target's secret is single-use for
+	// the current broadcast and is cleared when the source stream ends.
+	`
+ALTER TABLE relay_targets ADD COLUMN is_one_time BOOLEAN NOT NULL DEFAULT 0;
 `,
 }
 

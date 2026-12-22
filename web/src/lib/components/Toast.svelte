@@ -35,7 +35,7 @@
 <div
   aria-live="polite"
   aria-atomic="false"
-  class="pointer-events-none fixed right-4 bottom-4 z-60 flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2.5 sm:right-6 sm:bottom-6"
+  class="pointer-events-none fixed right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-60 flex w-[calc(100vw-2rem)] max-w-sm flex-col gap-2.5 sm:right-6 sm:bottom-6"
 >
   {#each toast.items as item (item.id)}
     {const style = $derived(toneStyle(item.tone))}
@@ -49,7 +49,7 @@
         type="button"
         onclick={() => toast.dismiss(item.id)}
         aria-label="關閉通知"
-        class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+        class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:h-8 max-sm:w-8"
       >
         <Icon name="close" size={14} />
       </button>

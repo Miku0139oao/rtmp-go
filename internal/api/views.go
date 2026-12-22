@@ -26,6 +26,7 @@ type RelayView struct {
 	RTMPURL        string    `json:"rtmp_url"`
 	StreamSecret   string    `json:"stream_secret"`
 	IsEnabled      bool      `json:"is_enabled"`
+	IsOneTime      bool      `json:"is_one_time"`
 	CreatedAt      time.Time `json:"created_at"`
 	State          string    `json:"state"`
 	DroppedFrames  uint64    `json:"dropped_frames"`
@@ -59,8 +60,13 @@ type StreamView struct {
 	Relays        []RelayView `json:"relays"`
 }
 
-// MaskSecret masks a secret, exposing only its last 4 characters.
+// MaskSecret masks a secret, exposing only its last 4 characters. An empty
+// secret (one-time target awaiting its next key) stays empty so callers can
+// tell it apart from a stored secret.
 func MaskSecret(secret string) string {
+	if secret == "" {
+		return ""
+	}
 	r := []rune(secret)
 	if len(r) <= 4 {
 		return "••••••••"
@@ -79,11 +85,14 @@ func (rt *Router) makeRelayView(t db.RelayTarget, runtime *rtmp.RelayRuntime, li
 		RTMPURL:      t.RTMPURL,
 		StreamSecret: MaskSecret(t.StreamSecret),
 		IsEnabled:    t.IsEnabled,
+		IsOneTime:    t.IsOneTime,
 		CreatedAt:    t.CreatedAt,
 	}
 	switch {
 	case !t.IsEnabled:
 		v.State = rtmp.RelayStateDisabled
+	case t.IsOneTime && t.StreamSecret == "":
+		v.State = rtmp.RelayStateAwaitingSecret
 	case runtime != nil:
 		v.State = runtime.State
 		v.DroppedFrames = runtime.DroppedFrames

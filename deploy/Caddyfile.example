@@ -4,9 +4,10 @@
 #   - DNS for stream.example.com must point at this VPS; ports 80/443 open.
 #   - The Go server listens on 127.0.0.1:8080 (HTTP_ADDR) and is never exposed
 #     directly.
-#   - RTMP (1935) and RTMPS (1936) are served by the Go server itself, not by
-#     Caddy. Caddy only obtains and renews the TLS certificate files; the Go
-#     server hot-reloads them from disk (TLS_CERT_FILE / TLS_KEY_FILE).
+#   - RTMPS (1936) is served by the Go server itself, not by Caddy. Caddy only
+#     obtains and renews the TLS certificate files; the Go server hot-reloads
+#     them from disk (TLS_CERT_FILE / TLS_KEY_FILE). Plaintext RTMP (1935) is
+#     auto-disabled while RTMPS_ENABLED=true unless RTMP_ALLOW_PLAINTEXT=true.
 #
 # Usage: sudo cp deploy/Caddyfile.example /etc/caddy/Caddyfile
 #        sudo systemctl reload caddy

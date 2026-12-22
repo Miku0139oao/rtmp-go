@@ -12,12 +12,13 @@ import (
 
 // Relay worker states surfaced to the API/UI.
 const (
-	RelayStateConnecting   = "connecting"
-	RelayStateConnected    = "connected"
-	RelayStateReconnecting = "reconnecting"
-	RelayStateError        = "error"
-	RelayStateDisabled     = "disabled"
-	RelayStateOffline      = "offline"
+	RelayStateConnecting     = "connecting"
+	RelayStateConnected      = "connected"
+	RelayStateReconnecting   = "reconnecting"
+	RelayStateError          = "error"
+	RelayStateDisabled       = "disabled"
+	RelayStateOffline        = "offline"
+	RelayStateAwaitingSecret = "awaiting_secret"
 )
 
 const (
@@ -143,12 +144,15 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 	if loadTargets != nil {
 		targets = loadTargets()
 	}
+	// Apply the loaded targets while still holding the manager lock so a
+	// concurrent SyncTargets (which needs the lock to find the session) cannot
+	// be overtaken by this older snapshot.
+	sess.syncWorkers(targets)
 	m.mu.Unlock()
 	if old != nil && old != sess {
 		old.stop()
 	}
 
-	sess.syncWorkers(targets)
 	go sess.dispatch()
 }
 
@@ -313,7 +317,10 @@ func (s *relaySession) stop() {
 func (s *relaySession) syncWorkers(targets []RelayTargetConfig) {
 	enabled := make(map[int64]RelayTargetConfig, len(targets))
 	for _, t := range targets {
-		if t.Enabled {
+		// An enabled target without a secret (a one-time target waiting for
+		// this broadcast's key) has nothing to publish to; no worker runs until
+		// a secret is set.
+		if t.Enabled && t.StreamSecret != "" {
 			enabled[t.ID] = t
 		}
 	}

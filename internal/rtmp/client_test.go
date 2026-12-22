@@ -10,6 +10,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -370,6 +372,70 @@ func TestPublishRefusesPrivateAddressByDefault(t *testing.T) {
 			t.Fatalf("Publish(%q) error = %v, want SSRF refusal", raw, err)
 		}
 	}
+}
+
+// TestPublishStartEOFError covers platforms (notably Facebook Live) that accept
+// the RTMP handshake and publish command and then close the socket with EOF
+// when the stream key is expired or rejected. The surfaced error must explain
+// that the platform closed the connection during publish start.
+func TestPublishStartEOFError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := ServerHandshake(conn); err != nil {
+			return
+		}
+		cr := NewChunkReader(conn)
+		cw := NewChunkWriter(conn)
+		for {
+			msg, err := cr.ReadMessage()
+			if err != nil {
+				return
+			}
+			if msg.TypeID != msgCommandAMF0 {
+				continue
+			}
+			vals, err := decodeCommand(msg)
+			if err != nil || len(vals) == 0 {
+				continue
+			}
+			name, _ := vals[0].(string)
+			switch name {
+			case "connect":
+				payload, _ := EncodeAMF0("_result", float64(1), nil, Object{})
+				_ = cw.WriteMessage(csidCommand, msgCommandAMF0, 0, 0, payload)
+			case "createStream":
+				payload, _ := EncodeAMF0("_result", float64(4), nil, float64(1))
+				_ = cw.WriteMessage(csidCommand, msgCommandAMF0, 0, 0, payload)
+			case "publish":
+				// Drop the connection without onStatus, mimicking an invalid key.
+				return
+			}
+		}
+	}()
+	raw := "rtmp://" + ln.Addr().String() + "/live/expired-key"
+	c, err := PublishWithOptions(context.Background(), raw, 2*time.Second, PublishOptions{AllowPrivateNetworks: true})
+	if err == nil {
+		c.Close()
+		t.Fatal("publish to a server that closes during publish start unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "during publish start") || !strings.Contains(err.Error(), "stream key") {
+		t.Fatalf("error = %v, want a publish-start stream-key explanation", err)
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("error %v does not wrap io.EOF", err)
+	}
+	<-done
 }
 
 func itoaPort(p int) string {

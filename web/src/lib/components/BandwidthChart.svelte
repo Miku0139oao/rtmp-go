@@ -192,6 +192,7 @@
     bind:this={containerEl}
     class="relative w-full select-none"
     onpointermove={handlePointerMove}
+    onpointerdown={handlePointerMove}
     onpointerleave={handlePointerLeave}
     role="img"
     aria-label="即時入站與出站頻寬趨勢圖（單位 Mbps）"
@@ -335,10 +336,15 @@
       </svg>
 
       {#if activePoint}
-        {const placeLeft = $derived(activePoint.x > width * 0.62)}
+        {const placeLeft = $derived(activePoint.x > width * 0.58)}
+        {const tipWidth = $derived(width < 420 ? 156 : 176)}
         <div
-          style={`top: 8px; ${placeLeft ? `right: ${Math.max(12, width - activePoint.x + 12)}px;` : `left: ${Math.min(width - 180, activePoint.x + 12)}px;`}`}
-          class="pointer-events-none absolute z-10 w-44 rounded-xl border border-white/14 bg-zinc-950/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md"
+          style={`top: 8px; width: ${tipWidth}px; ${
+            placeLeft
+              ? `left: ${Math.max(8, activePoint.x - tipWidth - 10)}px;`
+              : `left: ${Math.min(Math.max(8, width - tipWidth - 8), activePoint.x + 10)}px;`
+          }`}
+          class="pointer-events-none absolute z-10 rounded-xl border border-white/14 bg-zinc-950/95 px-3 py-2.5 text-xs shadow-xl backdrop-blur-md"
         >
           <div class="font-mono-num mb-1.5 border-b border-white/8 pb-1 text-zinc-400">
             {formatShortTime(activePoint.sample.timestamp)}

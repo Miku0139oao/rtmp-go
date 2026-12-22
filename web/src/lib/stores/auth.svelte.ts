@@ -1,5 +1,5 @@
 import { api, ApiError, setUnauthorizedHandler } from '../api';
-import type { User } from '../types';
+import type { LoginResponse, User } from '../types';
 import { router } from './router.svelte';
 
 class AuthStore {
@@ -44,13 +44,17 @@ class AuthStore {
     }
   }
 
-  async login(username: string, password: string): Promise<User> {
-    const res = await api.login(username, password);
+  completeLogin(res: LoginResponse): User {
     this.user = res.user;
     this.loading = false;
     this.initialized = true;
     this.initError = null;
     return res.user;
+  }
+
+  async login(username: string, password: string): Promise<User> {
+    const res = await api.login(username, password);
+    return this.completeLogin(res);
   }
 
   async logout(): Promise<void> {

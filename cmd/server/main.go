@@ -102,6 +102,10 @@ func main() {
 		AllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
 	})
 
+	// The stream key locker is shared between the API router (relay
+	// mutations) and the ingest lifecycle (one-time secret snapshot/cleanup).
+	keyLocker := api.NewStreamKeyLocker()
+	lifecycle := newRelayLifecycle(hub, database, relays, keyLocker)
 	ingest := rtmp.NewServer(hub)
 	ingest.Authorize = func(ctx context.Context, app, key string) (*rtmp.PublishCredentials, error) {
 		p, err := database.LookupPublish(ctx, app, key)
@@ -125,39 +129,14 @@ func main() {
 			Allowed:     true,
 		}, nil
 	}
-	ingest.OnPublishStart = func(s *rtmp.Stream) {
-		// Targets are loaded by the relay manager after the session is
-		// registered (under its lock), so a relay edit racing with stream start
-		// is never lost.
-		relays.StartStream(s, func() []rtmp.RelayTargetConfig {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			targets, err := database.ListRelayTargetsByStreamKey(ctx, s.Info.StreamKeyID)
-			if err != nil {
-				log.Printf("load relay targets for stream key %d: %v", s.Info.StreamKeyID, err)
-				return nil
-			}
-			cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
-			for _, t := range targets {
-				cfgs = append(cfgs, rtmp.RelayTargetConfig{
-					ID:           t.ID,
-					StreamKeyID:  t.StreamKeyID,
-					Platform:     t.Platform,
-					Name:         t.Name,
-					RTMPURL:      t.RTMPURL,
-					StreamSecret: t.StreamSecret,
-					Enabled:      t.IsEnabled,
-				})
-			}
-			return cfgs
-		})
-	}
-	ingest.OnPublishEnd = func(s *rtmp.Stream) {
-		relays.StopStream(s)
-	}
+	ingest.OnPublishStart = lifecycle.onPublishStart
+	ingest.OnPublishEnd = lifecycle.onPublishEnd
 
 	rtmpActive := false
-	if cfg.RTMPEnabled {
+	if cfg.RTMPEnabled && !cfg.PlaintextRTMPEnabled() {
+		log.Printf("plaintext RTMP disabled because RTMPS_ENABLED=true (set RTMP_ALLOW_PLAINTEXT=true to serve both)")
+	}
+	if cfg.PlaintextRTMPEnabled() {
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.RTMPPort))
 		if err != nil {
 			log.Fatalf("listen RTMP on :%d: %v", cfg.RTMPPort, err)
@@ -172,6 +151,14 @@ func main() {
 	}
 
 	var rtmpsActive atomic.Bool
+	// rtmpsFailureNote tells the operator what is (or is not) serving ingest
+	// while RTMPS is unavailable, matching the plaintext auto-disable rule.
+	rtmpsFailureNote := func() string {
+		if cfg.PlaintextRTMPEnabled() {
+			return "falling back to plain RTMP only"
+		}
+		return "plaintext RTMP is disabled (set RTMP_ALLOW_PLAINTEXT=true to serve both)"
+	}
 	tryStartRTMPS := func(logFailure bool) bool {
 		if sigCtx.Err() != nil {
 			return false
@@ -179,14 +166,14 @@ func main() {
 		reloader, err := rtmp.NewCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
 		if err != nil {
 			if logFailure {
-				log.Printf("WARNING: RTMPS disabled for now, failed to load certificate: %v (falling back to plain RTMP only)", err)
+				log.Printf("WARNING: RTMPS disabled for now, failed to load certificate: %v (%s)", err, rtmpsFailureNote())
 			}
 			return false
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.RTMPSPort))
 		if err != nil {
 			if logFailure {
-				log.Printf("WARNING: RTMPS disabled for now, cannot listen on :%d: %v (falling back to plain RTMP only)", cfg.RTMPSPort, err)
+				log.Printf("WARNING: RTMPS disabled for now, cannot listen on :%d: %v (%s)", cfg.RTMPSPort, err, rtmpsFailureNote())
 			}
 			return false
 		}
@@ -207,7 +194,11 @@ func main() {
 	if cfg.RTMPSEnabled {
 		switch {
 		case cfg.TLSCertFile == "" || cfg.TLSKeyFile == "":
-			log.Printf("WARNING: RTMPS_ENABLED=true but TLS_CERT_FILE/TLS_KEY_FILE are not set; RTMPS disabled, falling back to plain RTMP only")
+			if cfg.PlaintextRTMPEnabled() {
+				log.Printf("WARNING: RTMPS_ENABLED=true but TLS_CERT_FILE/TLS_KEY_FILE are not set; RTMPS disabled, falling back to plain RTMP only")
+			} else {
+				log.Printf("WARNING: RTMPS_ENABLED=true but TLS_CERT_FILE/TLS_KEY_FILE are not set; RTMPS disabled and plaintext RTMP is auto-disabled, so no ingest listener is active (set the TLS files or RTMP_ALLOW_PLAINTEXT=true)")
+			}
 		default:
 			if !tryStartRTMPS(true) {
 				// Caddy may still be obtaining the certificate (first boot,
@@ -232,7 +223,14 @@ func main() {
 		}
 	}
 	if !rtmpActive && !rtmpsActive.Load() {
-		log.Printf("WARNING: no ingest listener is active (RTMP_ENABLED=false and RTMPS unavailable)")
+		switch {
+		case cfg.RTMPSEnabled && cfg.TLSCertFile != "" && cfg.TLSKeyFile != "":
+			log.Printf("WARNING: no ingest listener is active yet; waiting for the RTMPS certificate (plaintext RTMP stays disabled)")
+		case cfg.RTMPSEnabled && cfg.RTMPEnabled:
+			log.Printf("WARNING: no ingest listener is active: RTMPS is misconfigured (TLS_CERT_FILE/TLS_KEY_FILE unset) and plaintext RTMP is auto-disabled")
+		default:
+			log.Printf("WARNING: no ingest listener is active (RTMP_ENABLED=false and RTMPS unavailable)")
+		}
 	}
 	if cfg.RTMPSEnabled && !rtmpsActive.Load() {
 		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
@@ -250,6 +248,7 @@ func main() {
 		RTMPSPort:                 cfg.RTMPSPort,
 		RTMPSActive:               rtmpsActive.Load,
 		RelayAllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
+		StreamKeyLocker:           keyLocker,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
@@ -269,6 +268,9 @@ func main() {
 	log.Printf("WebUI/API/HTTP-FLV listening on http://%s (public domain: %q)", cfg.HTTPAddr, cfg.PublicDomain)
 
 	<-sigCtx.Done()
+	// Shutdown-terminated streams must not consume their one-time secrets:
+	// the broadcast is only being interrupted by a restart, not ending.
+	lifecycle.shuttingDown.Store(true)
 	log.Printf("shutting down...")
 
 	router.Close()

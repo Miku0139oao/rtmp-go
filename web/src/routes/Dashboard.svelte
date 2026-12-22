@@ -9,7 +9,8 @@
     formatBitrate,
     formatMbps,
     formatShortTime,
-    formatUptimeClock
+    formatUptimeClock,
+    maskSecret
   } from '../lib/format';
   import { authStore } from '../lib/stores/auth.svelte';
   import { router } from '../lib/stores/router.svelte';
@@ -36,13 +37,13 @@
 
 <div class="space-y-6">
   <!-- Header -->
-  <div class="flex flex-wrap items-end justify-between gap-3">
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">總覽</h1>
       <p class="mt-1 text-sm text-zinc-400">即時監控 RTMP 推流狀態、頻寬與多平台轉推健康度。</p>
     </div>
 
-    <div class="flex items-center gap-2.5 text-xs text-zinc-400">
+    <div class="flex items-center justify-between gap-2.5 text-xs text-zinc-400 sm:justify-end">
       {#if statsStore.lastMessageAt}
         <span class="font-mono-num">
           最後更新 {formatShortTime(statsStore.lastMessageAt)}
@@ -52,7 +53,7 @@
         type="button"
         onclick={() => streamsStore.fetch()}
         disabled={streamsStore.loading}
-        class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[40px]"
+        class="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[40px]"
       >
         <Icon name={streamsStore.loading ? 'spinner' : 'refresh'} size={14} />
         <span>重新整理</span>
@@ -82,104 +83,104 @@
   {/if}
 
   <!-- KPI Grid -->
-  <section aria-label="關鍵指標" class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+  <section aria-label="關鍵指標" class="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
     <!-- Active Streams -->
-    <Card padding="p-5">
+    <Card padding="p-3.5 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-medium text-zinc-300">活躍推流數</span>
+        <span class="truncate text-xs font-medium text-zinc-300 sm:text-sm">活躍推流數</span>
         <div
-          class="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-400"
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-400 sm:h-8 sm:w-8"
         >
-          <Icon name="streams" size={16} />
+          <Icon name="streams" size={15} />
         </div>
       </div>
       {#if streamsStore.loading && !streamsStore.loaded}
-        <div class="mt-3 h-8 w-16 animate-pulse rounded-lg bg-zinc-800"></div>
+        <div class="mt-2.5 h-8 w-14 animate-pulse rounded-lg bg-zinc-800 sm:w-16"></div>
       {:else}
-        <div class="font-mono-num mt-2.5 text-3xl font-semibold tracking-tight text-zinc-50">
+        <div class="font-mono-num mt-2 text-2xl font-semibold tracking-tight text-zinc-50 sm:mt-2.5 sm:text-3xl">
           {activeStreams.length}
         </div>
       {/if}
-      <div class="mt-2 flex items-center gap-2 text-xs text-zinc-400">
-        <span class="font-mono-num">觀看人數總計 {statsStore.totalViewers}</span>
+      <div class="mt-1.5 flex items-center gap-2 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
+        <span class="font-mono-num truncate">觀看人數 {statsStore.totalViewers}</span>
       </div>
     </Card>
 
     <!-- Active Relays -->
-    <Card padding="p-5">
+    <Card padding="p-3.5 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-medium text-zinc-300">運行中轉推數</span>
+        <span class="truncate text-xs font-medium text-zinc-300 sm:text-sm">運行中轉推</span>
         <div
-          class="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-zinc-800/80 text-zinc-200"
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-800/80 text-zinc-200 sm:h-8 sm:w-8"
         >
-          <Icon name="share" size={16} />
+          <Icon name="share" size={15} />
         </div>
       </div>
       {#if streamsStore.loading && !streamsStore.loaded}
-        <div class="mt-3 h-8 w-20 animate-pulse rounded-lg bg-zinc-800"></div>
+        <div class="mt-2.5 h-8 w-16 animate-pulse rounded-lg bg-zinc-800 sm:w-20"></div>
       {:else}
-        <div class="font-mono-num mt-2.5 flex items-baseline gap-1.5 text-3xl font-semibold tracking-tight text-zinc-50">
+        <div class="font-mono-num mt-2 flex flex-wrap items-baseline gap-x-1.5 text-2xl font-semibold tracking-tight text-zinc-50 sm:mt-2.5 sm:text-3xl">
           <span>{statsStore.connectedRelayCount}</span>
-          <span class="text-sm font-normal text-zinc-400">/ {statsStore.configuredRelayCount}</span>
+          <span class="text-xs font-normal text-zinc-400 sm:text-sm">/ {statsStore.configuredRelayCount}</span>
         </div>
       {/if}
-      <div class="mt-2 flex flex-wrap items-center gap-x-2 text-xs text-zinc-400">
-        <span class="font-mono-num">已設定目標 {statsStore.configuredRelayCount}</span>
+      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
+        <span class="font-mono-num">已設 {statsStore.configuredRelayCount}</span>
         {#if statsStore.errorRelayCount > 0}
-          <span class="text-rose-300 font-mono-num">異常 {statsStore.errorRelayCount}</span>
+          <span class="font-mono-num text-rose-300">異常 {statsStore.errorRelayCount}</span>
         {/if}
       </div>
     </Card>
 
     <!-- Inbound Bandwidth -->
-    <Card padding="p-5">
+    <Card padding="p-3.5 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="flex items-center gap-2 text-sm font-medium text-zinc-300">
-          <span class="h-2 w-2 rounded-full bg-sky-400" aria-hidden="true"></span>
-          <span>入站頻寬</span>
+        <span class="flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-300 sm:gap-2 sm:text-sm">
+          <span class="h-2 w-2 shrink-0 rounded-full bg-sky-400" aria-hidden="true"></span>
+          <span class="truncate">入站頻寬</span>
         </span>
         <div
-          class="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-zinc-800/80 text-zinc-200"
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-500/20 bg-sky-500/10 text-sky-400 sm:h-8 sm:w-8"
         >
-          <Icon name="arrow-down" size={16} />
+          <Icon name="arrow-down" size={15} />
         </div>
       </div>
-      <div class="font-mono-num mt-2.5 flex items-baseline gap-1.5 text-3xl font-semibold tracking-tight text-zinc-50">
+      <div class="font-mono-num mt-2 flex flex-wrap items-baseline gap-x-1.5 text-2xl font-semibold tracking-tight text-zinc-50 sm:mt-2.5 sm:text-3xl">
         <span>{inboundMbpsText}</span>
-        <span class="text-sm font-normal text-zinc-400">Mbps</span>
+        <span class="text-xs font-normal text-zinc-400 sm:text-sm">Mbps</span>
       </div>
-      <div class="mt-2 text-xs text-zinc-400">
+      <div class="mt-1.5 truncate text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
         <span class="font-mono-num">{inboundKbps.toLocaleString('en-US')} kbps</span>
-        <span> 來源合計</span>
+        <span class="max-sm:hidden"> 來源合計</span>
       </div>
     </Card>
 
     <!-- Outbound Bandwidth -->
-    <Card padding="p-5">
+    <Card padding="p-3.5 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="flex items-center gap-2 text-sm font-medium text-zinc-300">
-          <span class="h-2 w-2 rounded-full bg-purple-400" aria-hidden="true"></span>
-          <span>出站總頻寬</span>
+        <span class="flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-300 sm:gap-2 sm:text-sm">
+          <span class="h-2 w-2 shrink-0 rounded-full bg-purple-400" aria-hidden="true"></span>
+          <span class="truncate">出站頻寬</span>
         </span>
         <div
-          class="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-zinc-800/80 text-zinc-200"
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-purple-500/20 bg-purple-500/10 text-purple-400 sm:h-8 sm:w-8"
         >
-          <Icon name="arrow-up" size={16} />
+          <Icon name="arrow-up" size={15} />
         </div>
       </div>
-      <div class="font-mono-num mt-2.5 flex items-baseline gap-1.5 text-3xl font-semibold tracking-tight text-zinc-50">
+      <div class="font-mono-num mt-2 flex flex-wrap items-baseline gap-x-1.5 text-2xl font-semibold tracking-tight text-zinc-50 sm:mt-2.5 sm:text-3xl">
         <span>{outboundMbpsText}</span>
-        <span class="text-sm font-normal text-zinc-400">Mbps</span>
+        <span class="text-xs font-normal text-zinc-400 sm:text-sm">Mbps</span>
       </div>
-      <div class="mt-2 flex items-center gap-2 text-xs text-zinc-400">
+      <div class="mt-1.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
         <span class="font-mono-num">
-          丟包總數
+          丟包
           <span class={statsStore.totalDroppedFrames > 0 ? 'text-amber-300' : 'text-zinc-300'}>
             {statsStore.totalDroppedFrames.toLocaleString('en-US')}
           </span>
         </span>
-        <span class="text-zinc-600">|</span>
-        <span class="font-mono-num">{outboundKbps.toLocaleString('en-US')} kbps</span>
+        <span class="text-zinc-600 max-sm:hidden">|</span>
+        <span class="font-mono-num max-sm:hidden">{outboundKbps.toLocaleString('en-US')} kbps</span>
       </div>
     </Card>
   </section>
@@ -219,6 +220,10 @@
           錯誤
         </span>
         <span class="flex items-center gap-1.5">
+          <span class="h-2 w-2 rounded-full bg-sky-400" aria-hidden="true"></span>
+          等待串流碼
+        </span>
+        <span class="flex items-center gap-1.5">
           <span class="h-2 w-2 rounded-full bg-zinc-500" aria-hidden="true"></span>
           停用/待機
         </span>
@@ -252,7 +257,8 @@
         </button>
       </div>
     {:else}
-      <div class="overflow-x-auto">
+      <!-- Desktop table -->
+      <div class="hidden overflow-x-auto md:block">
         <table class="w-full min-w-[780px] text-left text-sm">
           <thead>
             <tr class="border-b border-white/8 bg-zinc-950/40 text-xs font-medium text-zinc-400">
@@ -269,7 +275,7 @@
             {#each activeStreams as stream (stream.id)}
               {const uptime = $derived(computeUptimeSeconds(stream.started_at, nowMs, stream.uptime_seconds))}
               <tr
-                class="group cursor-pointer transition-colors hover:bg-white/4"
+                class="group cursor-pointer transition-colors hover:bg-white/4 focus-visible:bg-white/6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60"
                 onclick={() => router.navigate('/streams')}
                 tabindex="0"
                 onkeydown={(e) => {
@@ -287,15 +293,15 @@
                     </span>
                     <div class="min-w-0">
                       <div class="flex items-center gap-2">
-                        <span class="truncate font-medium text-zinc-100 group-hover:text-white">
-                          {stream.title || stream.stream_key}
+                        <span class="max-w-[240px] truncate font-medium text-zinc-100 group-hover:text-white">
+                          {stream.title || maskSecret(stream.stream_key)}
                         </span>
                         <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                           LIVE
                         </span>
                       </div>
                       <div class="font-mono-num mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-400">
-                        <span>{stream.app}/{stream.stream_key}</span>
+                        <span class="max-w-[260px] truncate">{stream.app}/{maskSecret(stream.stream_key)}</span>
                         {#if authStore.isAdmin}
                           <span class="font-sans text-zinc-500">({stream.username})</span>
                         {/if}
@@ -351,11 +357,15 @@
                         {const rmeta = $derived(RELAY_STATE_META[relay.state] ?? RELAY_STATE_META.offline)}
                         <span
                           title={`${relay.name}（${rmeta.label}）${relay.last_error ? ` — ${relay.last_error}` : ''}`}
-                          class="inline-flex items-center gap-1.5 rounded-lg border border-white/8 bg-zinc-900/90 px-2 py-1 text-[11px]"
+                          class={`inline-flex items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
+                            relay.state === 'awaiting_secret'
+                              ? 'border-sky-500/30 bg-sky-500/10'
+                              : 'border-white/8 bg-zinc-900/90'
+                          }`}
                         >
                           <PlatformBadge platform={relay.platform} compact />
-                          <span class={`h-2 w-2 rounded-full ${rmeta.dotClass}`} aria-hidden="true"></span>
-                          <span class="max-w-[90px] truncate text-zinc-300">{rmeta.label}</span>
+                          <span class={`h-1.5 w-1.5 shrink-0 rounded-full ${rmeta.dotClass}`} aria-hidden="true"></span>
+                          <span class={`max-w-[90px] truncate ${relay.state === 'awaiting_secret' ? 'text-sky-200' : 'text-zinc-300'}`}>{rmeta.label}</span>
                         </span>
                       {/each}
                     </div>
@@ -365,6 +375,110 @@
             {/each}
           </tbody>
         </table>
+      </div>
+
+      <!-- Mobile cards -->
+      <div class="divide-y divide-white/8 md:hidden">
+        {#each activeStreams as stream (stream.id)}
+          {const uptime = $derived(computeUptimeSeconds(stream.started_at, nowMs, stream.uptime_seconds))}
+          <button
+            type="button"
+            onclick={() => router.navigate('/streams')}
+            class="block w-full cursor-pointer space-y-3 p-4 text-left transition-colors hover:bg-white/4 focus-visible:bg-white/6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex min-w-0 items-start gap-2.5">
+                <span class="relative mt-1.5 inline-flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
+                  <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"></span>
+                  <span class="relative inline-flex h-2 w-2 rounded-full bg-emerald-400"></span>
+                </span>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="truncate font-semibold text-zinc-100">
+                      {stream.title || maskSecret(stream.stream_key)}
+                    </span>
+                    <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                      LIVE
+                    </span>
+                  </div>
+                  <div class="font-mono-num mt-0.5 break-all text-xs text-zinc-400">
+                    {stream.app}/{maskSecret(stream.stream_key)}
+                    {#if authStore.isAdmin}
+                      <span class="font-sans text-zinc-500"> ({stream.username})</span>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+              <Icon name="chevron-right" size={16} class="mt-0.5 shrink-0 text-zinc-500" />
+            </div>
+
+            <div class="grid grid-cols-4 gap-1.5 rounded-xl border border-white/6 bg-zinc-950/55 px-2.5 py-2 text-[11px]">
+              <div class="min-w-0">
+                <div class="text-zinc-400">碼率</div>
+                <div class="font-mono-num mt-0.5 truncate font-medium text-sky-300">
+                  {formatBitrate(stream.bitrate_kbps)}
+                </div>
+              </div>
+              <div class="min-w-0">
+                <div class="text-zinc-400">FPS</div>
+                <div class="font-mono-num mt-0.5 font-medium text-zinc-200">
+                  {stream.fps > 0 ? stream.fps.toFixed(1) : '—'}
+                </div>
+              </div>
+              <div class="min-w-0">
+                <div class="text-zinc-400">觀看</div>
+                <div class="font-mono-num mt-0.5 font-medium text-zinc-200">
+                  {stream.viewers}
+                </div>
+              </div>
+              <div class="min-w-0">
+                <div class="text-zinc-400">時長</div>
+                <div class="font-mono-num mt-0.5 truncate font-medium text-zinc-300">
+                  {formatUptimeClock(uptime)}
+                </div>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#if stream.video_codec}
+                <span class="font-mono-num rounded border border-white/10 bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                  {stream.video_codec}
+                </span>
+              {/if}
+              {#if stream.audio_codec}
+                <span class="font-mono-num rounded border border-white/10 bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                  {stream.audio_codec}
+                </span>
+              {/if}
+              {#if stream.width > 0 && stream.height > 0}
+                <span class="font-mono-num text-[11px] text-zinc-400">
+                  {stream.width}×{stream.height}
+                </span>
+              {/if}
+            </div>
+
+            {#if stream.relays.length === 0}
+              <div class="text-xs text-zinc-400">未設定轉推目標</div>
+            {:else}
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#each stream.relays as relay (relay.id)}
+                  {const rmeta = $derived(RELAY_STATE_META[relay.state] ?? RELAY_STATE_META.offline)}
+                  <span
+                    class={`inline-flex items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
+                      relay.state === 'awaiting_secret'
+                        ? 'border-sky-500/30 bg-sky-500/10'
+                        : 'border-white/8 bg-zinc-900/90'
+                    }`}
+                  >
+                    <PlatformBadge platform={relay.platform} compact />
+                    <span class={`h-1.5 w-1.5 shrink-0 rounded-full ${rmeta.dotClass}`} aria-hidden="true"></span>
+                    <span class={relay.state === 'awaiting_secret' ? 'text-sky-200' : 'text-zinc-300'}>{rmeta.label}</span>
+                  </span>
+                {/each}
+              </div>
+            {/if}
+          </button>
+        {/each}
       </div>
     {/if}
   </Card>

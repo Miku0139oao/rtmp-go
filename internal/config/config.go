@@ -11,15 +11,19 @@ import (
 
 // Config holds all runtime configuration, loaded from environment variables.
 type Config struct {
-	HTTPAddr     string
-	RTMPEnabled  bool
-	RTMPPort     int
-	RTMPSEnabled bool
-	RTMPSPort    int
-	TLSCertFile  string
-	TLSKeyFile   string
-	PublicDomain string
-	DBPath       string
+	HTTPAddr    string
+	RTMPEnabled bool
+	// RTMPAllowPlaintext permits serving plaintext RTMP alongside RTMPS. By
+	// default plaintext RTMP is disabled whenever RTMPS is enabled, so OBS
+	// stream keys and media are not exposed unencrypted once TLS is configured.
+	RTMPAllowPlaintext bool
+	RTMPPort           int
+	RTMPSEnabled       bool
+	RTMPSPort          int
+	TLSCertFile        string
+	TLSKeyFile         string
+	PublicDomain       string
+	DBPath             string
 
 	// RelayAllowPrivateNetworks permits relay targets on loopback/private
 	// addresses (disabled by default as SSRF protection for non-admin users).
@@ -37,15 +41,16 @@ type Config struct {
 // Load reads configuration from the environment, applying defaults.
 func Load() *Config {
 	cfg := &Config{
-		HTTPAddr:     env("HTTP_ADDR", "127.0.0.1:8080"),
-		RTMPEnabled:  envBool("RTMP_ENABLED", true),
-		RTMPPort:     envInt("RTMP_PORT", 1935),
-		RTMPSEnabled: envBool("RTMPS_ENABLED", false),
-		RTMPSPort:    envInt("RTMPS_PORT", 1936),
-		TLSCertFile:  strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
-		TLSKeyFile:   strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
-		PublicDomain: strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
-		DBPath:       env("DB_PATH", "./data/rtmp-relay.db"),
+		HTTPAddr:           env("HTTP_ADDR", "127.0.0.1:8080"),
+		RTMPEnabled:        envBool("RTMP_ENABLED", true),
+		RTMPAllowPlaintext: envBool("RTMP_ALLOW_PLAINTEXT", false),
+		RTMPPort:           envInt("RTMP_PORT", 1935),
+		RTMPSEnabled:       envBool("RTMPS_ENABLED", false),
+		RTMPSPort:          envInt("RTMPS_PORT", 1936),
+		TLSCertFile:        strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
+		TLSKeyFile:         strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
+		PublicDomain:       strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
+		DBPath:             env("DB_PATH", "./data/rtmp-relay.db"),
 
 		RelayAllowPrivateNetworks: envBool("RELAY_ALLOW_PRIVATE_NETWORKS", false),
 		JWTSecret:                 strings.TrimSpace(os.Getenv("JWT_SECRET")),
@@ -70,6 +75,13 @@ func Load() *Config {
 		cfg.AdminPasswordGenerated = true
 	}
 	return cfg
+}
+
+// PlaintextRTMPEnabled reports whether the plaintext RTMP listener should be
+// started. Once RTMPS is enabled (configured), plaintext RTMP is disabled
+// unless RTMP_ALLOW_PLAINTEXT=true explicitly allows serving both.
+func (c *Config) PlaintextRTMPEnabled() bool {
+	return c.RTMPEnabled && (!c.RTMPSEnabled || c.RTMPAllowPlaintext)
 }
 
 func isPlaceholderSecret(v string) bool {

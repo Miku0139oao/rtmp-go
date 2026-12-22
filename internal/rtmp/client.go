@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strings"
@@ -455,6 +456,13 @@ func (c *Client) negotiate() error {
 	for {
 		msg, err := c.cr.ReadMessage()
 		if err != nil {
+			// Platforms such as Facebook Live close the socket right after the
+			// publish command when the stream key is expired, revoked or already
+			// in use, often without an onStatus error. Make that distinguishable
+			// from a generic network failure.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("rtmp: platform closed the connection during publish start (stream key may be expired, invalid or already in use): %w", err)
+			}
 			return fmt.Errorf("rtmp: waiting for publish start: %w", err)
 		}
 		if handled, err := c.handleControl(msg); handled {

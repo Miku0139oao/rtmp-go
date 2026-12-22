@@ -18,12 +18,13 @@ var allowedPlatforms = map[string]bool{
 	"bilibili": true,
 	"youtube":  true,
 	"twitch":   true,
+	"facebook": true,
 	"custom":   true,
 }
 
-func (rt *Router) validateRelayTarget(platform, name, rtmpURL, secret string) string {
+func (rt *Router) validateRelayTarget(platform, name, rtmpURL, secret string, oneTime bool) string {
 	if !allowedPlatforms[platform] {
-		return "platform must be one of douyin, bilibili, youtube, twitch, custom"
+		return "platform must be one of douyin, bilibili, youtube, twitch, facebook, custom"
 	}
 	if n := utf8.RuneCountInString(name); n < 1 || n > 64 {
 		return "name must be 1-64 characters"
@@ -44,7 +45,11 @@ func (rt *Router) validateRelayTarget(platform, name, rtmpURL, secret string) st
 		}
 	}
 	if secret == "" {
-		return "stream_secret is required"
+		// One-time targets may be created waiting for the next broadcast's key.
+		if !oneTime {
+			return "stream_secret is required"
+		}
+		return ""
 	}
 	if len(secret) > 512 {
 		return "stream_secret must be at most 512 characters"
@@ -138,6 +143,7 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 		RTMPURL      string `json:"rtmp_url"`
 		StreamSecret string `json:"stream_secret"`
 		IsEnabled    *bool  `json:"is_enabled"`
+		IsOneTime    *bool  `json:"is_one_time"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -147,7 +153,11 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	urlStr := strings.TrimSpace(req.RTMPURL)
 	secret := strings.TrimSpace(req.StreamSecret)
-	if msg := rt.validateRelayTarget(platform, name, urlStr, secret); msg != "" {
+	oneTime := false
+	if req.IsOneTime != nil {
+		oneTime = *req.IsOneTime
+	}
+	if msg := rt.validateRelayTarget(platform, name, urlStr, secret, oneTime); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}
@@ -162,6 +172,7 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 		RTMPURL:      urlStr,
 		StreamSecret: secret,
 		IsEnabled:    enabled,
+		IsOneTime:    oneTime,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to create relay")
@@ -203,6 +214,7 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 		RTMPURL      *string `json:"rtmp_url"`
 		StreamSecret *string `json:"stream_secret"`
 		IsEnabled    *bool   `json:"is_enabled"`
+		IsOneTime    *bool   `json:"is_one_time"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -226,7 +238,10 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	if req.IsEnabled != nil {
 		t.IsEnabled = *req.IsEnabled
 	}
-	if msg := rt.validateRelayTarget(t.Platform, t.Name, t.RTMPURL, t.StreamSecret); msg != "" {
+	if req.IsOneTime != nil {
+		t.IsOneTime = *req.IsOneTime
+	}
+	if msg := rt.validateRelayTarget(t.Platform, t.Name, t.RTMPURL, t.StreamSecret, t.IsOneTime); msg != "" {
 		writeErr(w, http.StatusBadRequest, msg)
 		return
 	}

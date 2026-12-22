@@ -7,12 +7,14 @@
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import PlatformBadge from '../lib/components/PlatformBadge.svelte';
+  import PlatformIcon from '../lib/components/PlatformIcon.svelte';
   import StatusBadge from '../lib/components/StatusBadge.svelte';
   import Toggle from '../lib/components/Toggle.svelte';
   import {
     buildServerUrls,
     formatBitrate,
     maskSecret,
+    relayErrorHint,
     validateAppName,
     validateRtmpUrl
   } from '../lib/format';
@@ -86,10 +88,19 @@
   let relaySecret = $state('');
   let relayShowSecret = $state(false);
   let relayEnabled = $state(true);
+  let relayOneTime = $state(false);
+  let relayOneTimeTouched = $state(false);
   let relayNameTouched = $state(false);
   let relayFormError = $state<string | null>(null);
   let relayUrlError = $state<string | null>(null);
   let relaySubmitting = $state(false);
+
+  // Compact one-time secret modal state
+  let secretModalRelay = $state<Relay | null>(null);
+  let secretModalValue = $state('');
+  let secretModalShow = $state(false);
+  let secretModalError = $state<string | null>(null);
+  let secretModalSubmitting = $state(false);
 
   // Relay delete confirm
   let deleteRelayTarget = $state<Relay | null>(null);
@@ -136,6 +147,14 @@
     });
   });
 
+  const editingOneTimeWithoutSecret = $derived(
+    Boolean(editingRelay && editingRelay.is_one_time && editingRelay.stream_secret === '')
+  );
+
+  const relaySecretRequired = $derived(
+    (!editingRelay && !relayOneTime) || (editingOneTimeWithoutSecret && !relayOneTime)
+  );
+
   const obsUrls = $derived.by(() => {
     if (!serverInfo) return null;
     return buildServerUrls(serverInfo, selectedKey?.app_name || 'live');
@@ -167,9 +186,17 @@
       hideSecret(relay.id);
       return;
     }
+    if (relay.stream_secret === '') return;
     secretLoadingIds = { ...secretLoadingIds, [relay.id]: true };
     try {
       const fullSecret = await relaysStore.revealSecret(relay.id);
+      if (!fullSecret) {
+        // The secret was cleared meanwhile (e.g. the broadcast ended and a
+        // one-time secret was consumed): drop the stale reveal and refresh.
+        hideSecret(relay.id);
+        if (selectedKeyId !== null) await loadRelays(selectedKeyId);
+        return;
+      }
       revealedSecrets = { ...revealedSecrets, [relay.id]: fullSecret };
       const existing = secretTimers.get(relay.id);
       if (existing) clearTimeout(existing);
@@ -229,7 +256,11 @@
     try {
       const res = await api.listRelays(keyId);
       if (seq !== relaysRequestSeq || selectedKeyId !== keyId) return;
-      relays = Array.isArray(res.relays) ? res.relays : [];
+      const nextRelays = Array.isArray(res.relays) ? res.relays : [];
+      for (const r of nextRelays) {
+        if (r.stream_secret === '') hideSecret(r.id);
+      }
+      relays = nextRelays;
     } catch (err) {
       if (seq !== relaysRequestSeq) return;
       if (err instanceof ApiError && err.status === 401) return;
@@ -260,7 +291,18 @@
     loadKeys(true);
     loadUsersIfAdmin();
     streamsStore.fetch();
+    // RTMPS may come up later (background certificate retry); poll server-info
+    // while no ingest listener is active yet.
+    const serverInfoTimer = setInterval(() => {
+      if (
+        !serverInfoLoading &&
+        (serverInfo === null || (!serverInfo.rtmp_enabled && !serverInfo.rtmps_enabled))
+      ) {
+        loadServerInfo();
+      }
+    }, 15_000);
     return () => {
+      clearInterval(serverInfoTimer);
       clearAllRevealedSecrets();
     };
   });
@@ -275,6 +317,31 @@
       relaysLoading = false;
       relaysError = null;
       relays = [];
+    }
+  });
+
+  // When the selected stream goes offline or is replaced by a new stream
+  // (same key), reload its relays so server-side state changes at broadcast
+  // end (e.g. a one-time stream's secret being cleared back to
+  // awaiting_secret) appear without a manual refresh.
+  let lastLiveStreamKeyId: number | null = null;
+  let lastLiveStreamId: number | null = null;
+  $effect(() => {
+    const live = selectedLiveStream;
+    const liveKeyId = live?.stream_key_id ?? null;
+    const liveId = live?.id ?? null;
+    const prevKeyId = lastLiveStreamKeyId;
+    const prevId = lastLiveStreamId;
+    lastLiveStreamKeyId = liveKeyId;
+    lastLiveStreamId = liveId;
+    if (
+      prevId !== null &&
+      liveId !== prevId &&
+      selectedKeyId !== null &&
+      selectedKeyId === prevKeyId
+    ) {
+      clearAllRevealedSecrets();
+      loadRelays(selectedKeyId);
     }
   });
 
@@ -377,7 +444,7 @@
       keysRequestSeq += 1;
       keys = keys.map((k) => (k.id === res.stream_key.id ? res.stream_key : k));
       toast.success(
-        nextEnabled ? `已啟用推流金鑰「${item.title || item.stream_key}」` : `已停用推流金鑰「${item.title || item.stream_key}」`
+        nextEnabled ? `已啟用推流金鑰「${item.title || maskSecret(item.stream_key)}」` : `已停用推流金鑰「${item.title || maskSecret(item.stream_key)}」`
       );
       if (selectedKeyId === item.id) {
         await loadRelays(item.id);
@@ -403,7 +470,7 @@
       if (selectedKeyId === target.id) {
         selectedKeyId = keys[0]?.id ?? null;
       }
-      toast.success(`已刪除推流金鑰「${target.title || target.stream_key}」`);
+      toast.success(`已刪除推流金鑰「${target.title || maskSecret(target.stream_key)}」`);
       deleteKeyTarget = null;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '刪除推流金鑰失敗');
@@ -416,6 +483,11 @@
   function applyPreset(platform: Platform) {
     relayPlatform = platform;
     relayUrlError = null;
+    // Default one-time mode on for Facebook, but never override a choice the
+    // user made explicitly with the toggle.
+    if (!editingRelay && !relayOneTimeTouched) {
+      relayOneTime = platform === 'facebook';
+    }
     const preset = PLATFORM_PRESETS.find((p) => p.id === platform);
     if (!preset) return;
     if (platform === 'custom') {
@@ -441,6 +513,8 @@
     relaySecret = '';
     relayShowSecret = false;
     relayEnabled = true;
+    relayOneTime = false;
+    relayOneTimeTouched = false;
     relayNameTouched = false;
     relayFormError = null;
     relayUrlError = null;
@@ -455,10 +529,62 @@
     relaySecret = '';
     relayShowSecret = false;
     relayEnabled = relay.is_enabled;
+    relayOneTime = relay.is_one_time;
     relayNameTouched = true;
     relayFormError = null;
     relayUrlError = null;
     relayModalOpen = true;
+  }
+
+  function openSecretModal(relay: Relay) {
+    secretModalRelay = relay;
+    secretModalValue = '';
+    secretModalShow = false;
+    secretModalError = null;
+  }
+
+  function closeSecretModal() {
+    if (secretModalSubmitting) return;
+    secretModalRelay = null;
+    secretModalValue = '';
+    secretModalShow = false;
+    secretModalError = null;
+  }
+
+  async function submitSecretForm(event: SubmitEvent) {
+    event.preventDefault();
+    if (!secretModalRelay || !selectedKey) return;
+    secretModalError = null;
+
+    const trimmed = secretModalValue.trim();
+    if (!trimmed) {
+      secretModalError = '請輸入本次串流碼';
+      return;
+    }
+
+    const target = secretModalRelay;
+    const keyId = selectedKey.id;
+    secretModalSubmitting = true;
+    try {
+      const res = await api.updateRelay(target.id, { stream_secret: trimmed });
+      relaysRequestSeq += 1;
+      relays = relays.map((r) => (r.id === res.relay.id ? { ...r, ...res.relay } : r));
+      streamsStore.updateRelay(res.relay);
+      hideSecret(target.id);
+      toast.success(
+        selectedLiveStream && res.relay.is_enabled
+          ? `已設定「${target.name}」本次串流碼，正在啟動轉推`
+          : `已設定「${target.name}」本次串流碼`
+      );
+      secretModalRelay = null;
+      secretModalValue = '';
+      secretModalShow = false;
+      await Promise.all([loadRelays(keyId), loadKeys(true)]);
+    } catch (err) {
+      secretModalError = err instanceof Error ? err.message : '設定串流碼失敗';
+    } finally {
+      secretModalSubmitting = false;
+    }
   }
 
   async function submitRelayForm(event: SubmitEvent) {
@@ -479,8 +605,11 @@
       return;
     }
 
-    if (!editingRelay && !relaySecret.trim()) {
-      relayFormError = '請輸入平台推流碼（Stream Key / Secret）';
+    if (relaySecretRequired && !relaySecret.trim()) {
+      relayFormError =
+        editingOneTimeWithoutSecret && !relayOneTime
+          ? '關閉一次性串流前，請先輸入推流碼（Stream Key / Secret）'
+          : '請輸入平台推流碼（Stream Key / Secret）';
       return;
     }
 
@@ -492,17 +621,22 @@
           name: string;
           rtmp_url: string;
           is_enabled: boolean;
+          is_one_time: boolean;
           stream_secret?: string;
         } = {
           platform: relayPlatform,
           name: trimmedName,
           rtmp_url: relayUrl.trim(),
-          is_enabled: relayEnabled
+          is_enabled: relayEnabled,
+          is_one_time: relayOneTime
         };
         if (relaySecret.trim()) {
           payload.stream_secret = relaySecret.trim();
         }
-        await api.updateRelay(editingRelay.id, payload);
+        const res = await api.updateRelay(editingRelay.id, payload);
+        relaysRequestSeq += 1;
+        relays = relays.map((r) => (r.id === res.relay.id ? { ...r, ...res.relay } : r));
+        streamsStore.updateRelay(res.relay);
         hideSecret(editingRelay.id);
         toast.success(`已更新轉推目標「${trimmedName}」`);
       } else {
@@ -511,7 +645,8 @@
           name: trimmedName,
           rtmp_url: relayUrl.trim(),
           stream_secret: relaySecret.trim(),
-          is_enabled: relayEnabled
+          is_enabled: relayEnabled,
+          is_one_time: relayOneTime
         });
         toast.success(`已新增轉推目標「${trimmedName}」`);
       }
@@ -552,6 +687,24 @@
     }
   }
 
+  function platformIconWellClass(platform: Platform, selected: boolean): string {
+    const base = selected ? 'border-white/15 bg-zinc-950/85' : 'border-white/8 bg-zinc-950/60';
+    switch (platform) {
+      case 'douyin':
+        return selected ? 'border-cyan-400/35 bg-gradient-to-br from-cyan-500/15 to-rose-500/15' : base;
+      case 'bilibili':
+        return selected ? 'border-sky-400/35 bg-sky-500/15' : base;
+      case 'youtube':
+        return selected ? 'border-rose-500/35 bg-rose-500/15' : base;
+      case 'twitch':
+        return selected ? 'border-violet-400/35 bg-violet-500/15' : base;
+      case 'facebook':
+        return selected ? 'border-blue-400/35 bg-blue-500/15' : base;
+      default:
+        return base;
+    }
+  }
+
   async function confirmDeleteRelay() {
     if (!deleteRelayTarget || !selectedKey) return;
     const target = deleteRelayTarget;
@@ -573,7 +726,7 @@
 
 <div class="space-y-6">
   <!-- Header -->
-  <div class="flex flex-wrap items-end justify-between gap-3">
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">推流金鑰與轉推</h1>
       <p class="mt-1 text-sm text-zinc-400">
@@ -584,7 +737,7 @@
     <button
       type="button"
       onclick={openCreateKeyModal}
-      class="inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+      class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
     >
       <Icon name="plus" size={17} />
       <span>新增推流金鑰</span>
@@ -613,7 +766,7 @@
         <button
           type="button"
           onclick={loadServerInfo}
-          class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 text-xs text-rose-200 hover:bg-rose-500/20"
+          class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
         >
           <Icon name="refresh" size={13} />
           <span>重試讀取</span>
@@ -637,9 +790,9 @@
     {:else if serverInfo && obsUrls}
       <div class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-2">
         {#if obsUrls.rtmp}
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-zinc-950/70 px-4 py-3">
+          <div class="flex flex-col gap-3 rounded-xl border border-white/8 bg-zinc-950/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2 text-xs font-medium text-zinc-300">
+              <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-zinc-300">
                 <span>明文 RTMP</span>
                 <span class="font-mono-num rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
                   TCP {serverInfo.rtmp_port}
@@ -647,12 +800,12 @@
               </div>
               <div class="font-mono-num mt-1 break-all text-sm text-sky-300">{obsUrls.rtmp}</div>
             </div>
-            <CopyButton value={obsUrls.rtmp} label="複製" variant="subtle" />
+            <CopyButton value={obsUrls.rtmp} label="複製" variant="subtle" class="max-sm:w-full" />
           </div>
         {/if}
 
         {#if obsUrls.rtmps}
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-950/20 px-4 py-3">
+          <div class="flex flex-col gap-3 rounded-xl border border-emerald-500/20 bg-emerald-950/20 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-emerald-200">
                 <Icon name="lock" size={13} class="text-emerald-400" />
@@ -665,7 +818,7 @@
                 {obsUrls.rtmps}
               </div>
             </div>
-            <CopyButton value={obsUrls.rtmps} label="複製" variant="subtle" />
+            <CopyButton value={obsUrls.rtmps} label="複製" variant="subtle" class="max-sm:w-full" />
           </div>
         {/if}
 
@@ -701,7 +854,7 @@
       <button
         type="button"
         onclick={() => loadKeys(true)}
-        class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 hover:bg-rose-500/25"
+        class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
       >
         <Icon name="refresh" size={14} />
         <span>重試</span>
@@ -744,7 +897,7 @@
   {:else}
     <div class="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(320px,390px)_1fr] lg:items-start">
       <!-- Left: Stream Key List -->
-      <section aria-label="推流金鑰清單" class="space-y-3">
+      <section aria-label="推流金鑰清單" class="min-w-0 space-y-3">
         <div class="flex items-center justify-between px-1">
           <h2 class="text-sm font-semibold text-zinc-200">
             推流金鑰 <span class="font-mono-num text-zinc-400">({keys.length})</span>
@@ -752,7 +905,7 @@
           <button
             type="button"
             onclick={() => loadKeys(true)}
-            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-xs text-zinc-400 hover:bg-white/6 hover:text-zinc-100"
+            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-xs text-zinc-400 transition-colors hover:bg-white/6 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
           >
             <Icon name="refresh" size={13} />
             <span>更新</span>
@@ -781,7 +934,7 @@
                 >
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="truncate text-sm font-semibold text-zinc-50">
-                      {item.title || item.stream_key}
+                      {item.title || maskSecret(item.stream_key)}
                     </span>
                     {#if isLive}
                       <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
@@ -803,7 +956,7 @@
                   size="sm"
                   checked={item.is_enabled}
                   loading={toggling}
-                  label={`啟用或停用金鑰「${item.title || item.stream_key}」`}
+                  label={`啟用或停用金鑰「${item.title || maskSecret(item.stream_key)}」`}
                   onchange={(next) => requestToggleKey(item, next)}
                 />
               </div>
@@ -818,8 +971,9 @@
                   onclick={() =>
                     (revealedKeyIds = { ...revealedKeyIds, [item.id]: !revealedKeyIds[item.id] })}
                   aria-label={revealed ? '隱藏推流金鑰' : '顯示推流金鑰'}
+                  aria-pressed={revealed}
                   title={revealed ? '隱藏金鑰' : '顯示金鑰'}
-                  class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 hover:bg-white/8 hover:text-white max-sm:h-9 max-sm:w-9"
+                  class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:h-9 max-sm:w-9"
                 >
                   <Icon name={revealed ? 'eye-off' : 'eye'} size={14} />
                 </button>
@@ -836,7 +990,7 @@
                 <button
                   type="button"
                   onclick={() => (selectedKeyId = item.id)}
-                  class="font-mono-num cursor-pointer text-zinc-400 hover:text-zinc-200"
+                  class="font-mono-num cursor-pointer rounded px-1 py-0.5 text-zinc-400 transition-colors hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
                 >
                   轉推 {item.enabled_relay_count} 啟用 / {item.relay_count} 總計
                 </button>
@@ -845,8 +999,8 @@
                   <button
                     type="button"
                     onclick={() => openEditKeyModal(item)}
-                    aria-label={`編輯「${item.title || item.stream_key}」`}
-                    class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-zinc-300 hover:bg-white/8 hover:text-white max-sm:min-h-[36px]"
+                    aria-label={`編輯「${item.title || maskSecret(item.stream_key)}」`}
+                    class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:min-h-[36px]"
                   >
                     <Icon name="edit" size={13} />
                     <span>編輯</span>
@@ -854,8 +1008,8 @@
                   <button
                     type="button"
                     onclick={() => (deleteKeyTarget = item)}
-                    aria-label={`刪除「${item.title || item.stream_key}」`}
-                    class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-rose-300 hover:bg-rose-500/12 hover:text-rose-200 max-sm:min-h-[36px]"
+                    aria-label={`刪除「${item.title || maskSecret(item.stream_key)}」`}
+                    class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 max-sm:min-h-[36px]"
                   >
                     <Icon name="trash" size={13} />
                     <span>刪除</span>
@@ -875,7 +1029,7 @@
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                   <h2 class="truncate text-base font-semibold tracking-tight text-zinc-50">
-                    {selectedKey.title || selectedKey.stream_key} 的轉推目標
+                    {selectedKey.title || maskSecret(selectedKey.stream_key)} 的轉推目標
                   </h2>
                   {#if selectedLiveStream}
                     <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
@@ -892,7 +1046,7 @@
               <button
                 type="button"
                 onclick={openCreateRelayModal}
-                class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
               >
                 <Icon name="plus" size={15} />
                 <span>新增轉推目標</span>
@@ -909,7 +1063,7 @@
                   <button
                     type="button"
                     onclick={() => loadRelays(selectedKey.id)}
-                    class="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 text-xs hover:bg-rose-500/25"
+                    class="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 text-xs font-medium transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
                   >
                     <Icon name="refresh" size={12} />
                     <span>重試</span>
@@ -932,12 +1086,12 @@
                   </div>
                   <h3 class="text-sm font-semibold text-zinc-100">尚未設定轉推目標</h3>
                   <p class="mt-1.5 max-w-sm text-xs leading-relaxed text-zinc-400">
-                    新增抖音、Bilibili、YouTube、Twitch 或自訂 RTMP(S) 目標，開播後將自動原畫直通轉推。
+                    新增抖音、Bilibili、YouTube、Twitch、Facebook 或自訂 RTMP(S) 目標，開播後將自動原畫直通轉推。
                   </p>
                   <button
                     type="button"
                     onclick={openCreateRelayModal}
-                    class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
+                    class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
                   >
                     <Icon name="plus" size={14} />
                     <span>新增第一個轉推目標</span>
@@ -946,20 +1100,31 @@
               {:else}
                 <div class="space-y-3.5">
                   {#each displayRelays as relay (relay.id)}
-                    {const fullSecret = $derived(revealedSecrets[relay.id])}
+                    {const fullSecret = $derived(
+                      relay.stream_secret === '' ? undefined : revealedSecrets[relay.id]
+                    )}
                     {const secretLoading = $derived(Boolean(secretLoadingIds[relay.id]))}
                     {const toggling = $derived(relaysStore.isToggling(relay.id))}
                     {const restarting = $derived(relaysStore.isRestarting(relay.id))}
                     {const isLive = $derived(selectedLiveStream !== null)}
+                    {const isOneTimeMissingSecret = $derived(relay.is_one_time && relay.stream_secret === '')}
+                    {const needsOneTimeSecret = $derived(relay.is_one_time && (relay.stream_secret === '' || relay.state === 'awaiting_secret'))}
 
-                    <div class="rounded-xl border border-white/9 bg-zinc-950/60 p-4 sm:p-5">
-                      <div class="flex flex-wrap items-start justify-between gap-3">
-                        <div class="min-w-0 space-y-1.5">
+                    <div class="rounded-xl border border-white/9 bg-zinc-950/60 p-4 transition-colors hover:border-white/15 sm:p-5">
+                      <div class="flex items-start justify-between gap-3">
+                        <div class="min-w-0 flex-1 space-y-1.5">
                           <div class="flex flex-wrap items-center gap-2">
                             <PlatformBadge platform={relay.platform} />
                             <h3 class="truncate text-sm font-semibold text-zinc-100">
                               {relay.name}
                             </h3>
+                            {#if relay.is_one_time}
+                              <span
+                                class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
+                              >
+                                一次性
+                              </span>
+                            {/if}
                             <StatusBadge state={relay.state} />
                           </div>
                           <div class="font-mono-num break-all text-xs text-zinc-400">
@@ -967,7 +1132,7 @@
                           </div>
                         </div>
 
-                        <div class="flex items-center gap-2.5">
+                        <div class="flex shrink-0 items-center gap-2.5 pt-0.5">
                           <Toggle
                             size="sm"
                             checked={relay.is_enabled}
@@ -978,37 +1143,81 @@
                         </div>
                       </div>
 
-                      <!-- Secret Reveal Row -->
-                      <div class="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-white/8 bg-zinc-900/75 px-3 py-2">
-                        <span class="text-[11px] font-medium text-zinc-400">推流碼</span>
-                        <span class="font-mono-num min-w-0 flex-1 break-all text-xs text-zinc-200">
-                          {fullSecret !== undefined ? fullSecret : relay.stream_secret}
-                        </span>
-
-                        <div class="flex items-center gap-1">
+                      {#if relay.state === 'awaiting_secret'}
+                        <div
+                          class="mt-3 flex flex-col gap-2.5 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-200 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div class="flex min-w-0 items-start gap-2">
+                            <Icon name="info" size={14} class="mt-0.5 shrink-0 text-sky-400" />
+                            <span class="min-w-0">
+                              一次性串流：請先設定本次串流碼，開播後才會轉推；直播結束後會自動清除。
+                            </span>
+                          </div>
                           <button
                             type="button"
-                            disabled={secretLoading}
-                            onclick={() => toggleRevealSecret(relay)}
-                            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-zinc-800/80 px-2.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 max-sm:min-h-[36px]"
+                            onclick={() => openSecretModal(relay)}
+                            class="inline-flex min-h-[32px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/20 px-3 text-xs font-medium text-sky-100 transition-colors hover:bg-sky-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 max-sm:min-h-[38px] max-sm:w-full"
                           >
-                            <Icon
-                              name={secretLoading ? 'spinner' : fullSecret !== undefined ? 'eye-off' : 'eye'}
-                              size={12}
-                            />
-                            <span>{fullSecret !== undefined ? '隱藏' : '顯示'}</span>
+                            <Icon name="key" size={13} />
+                            <span>設定本次串流碼</span>
                           </button>
+                        </div>
+                      {/if}
 
-                          {#if fullSecret !== undefined}
-                            <CopyButton
-                              value={fullSecret}
-                              label="複製推流碼"
-                              compact
-                              variant="subtle"
-                              class="h-[30px]! min-h-[30px]! w-[30px]! min-w-[30px]! p-0! max-sm:h-9! max-sm:w-9!"
-                            />
+                      <!-- Secret Reveal Row -->
+                      <div class="mt-3 flex flex-col gap-2 rounded-xl border border-white/8 bg-zinc-900/75 px-3 py-2.5 sm:flex-row sm:items-center">
+                        <div class="flex min-w-0 flex-1 items-baseline gap-2 sm:items-center">
+                          <span class="shrink-0 text-[11px] font-medium text-zinc-400">推流碼</span>
+                          {#if isOneTimeMissingSecret && fullSecret === undefined}
+                            <span class="min-w-0 flex-1 text-xs text-sky-300/90">
+                              尚未設定本次串流碼
+                            </span>
+                          {:else}
+                            <span class="font-mono-num min-w-0 flex-1 break-all text-xs text-zinc-200">
+                              {fullSecret !== undefined ? fullSecret : relay.stream_secret}
+                            </span>
                           {/if}
                         </div>
+
+                        {#if relay.stream_secret !== '' || fullSecret !== undefined || (relay.is_one_time && relay.state !== 'awaiting_secret')}
+                          <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                            {#if !isOneTimeMissingSecret && relay.stream_secret !== ''}
+                              <button
+                                type="button"
+                                disabled={secretLoading}
+                                onclick={() => toggleRevealSecret(relay)}
+                                class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-zinc-800/80 px-2.5 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[36px]"
+                              >
+                                <Icon
+                                  name={secretLoading ? 'spinner' : fullSecret !== undefined ? 'eye-off' : 'eye'}
+                                  size={12}
+                                />
+                                <span>{fullSecret !== undefined ? '隱藏' : '顯示'}</span>
+                              </button>
+                            {/if}
+
+                            {#if fullSecret !== undefined}
+                              <CopyButton
+                                value={fullSecret}
+                                label="複製推流碼"
+                                compact
+                                variant="subtle"
+                                class="h-[30px]! min-h-[30px]! w-[30px]! min-w-[30px]! p-0! max-sm:h-9! max-sm:w-9!"
+                              />
+                            {/if}
+
+                            {#if relay.is_one_time && relay.state !== 'awaiting_secret'}
+                              <button
+                                type="button"
+                                onclick={() => openSecretModal(relay)}
+                                class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 text-[11px] font-medium text-sky-200 transition-colors hover:bg-sky-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 max-sm:min-h-[36px]"
+                              >
+                                <Icon name="key" size={12} />
+                                <span>{needsOneTimeSecret ? '設定本次串流碼' : '更換串流碼'}</span>
+                              </button>
+                            {/if}
+                          </div>
+                        {/if}
                       </div>
 
                       {#if fullSecret !== undefined}
@@ -1033,24 +1242,32 @@
                       {/if}
 
                       {#if relay.last_error}
+                        {const errorHint = $derived(relayErrorHint(relay.last_error))}
                         <div
                           title={relay.last_error}
                           class="mt-2.5 flex items-start gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
                         >
                           <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-rose-400" />
-                          <span class="min-w-0 flex-1 break-words">{relay.last_error}</span>
+                          <div class="min-w-0 flex-1">
+                            {#if errorHint}
+                              <p class="break-words font-medium leading-snug">{errorHint}</p>
+                              <p class="mt-1 break-words font-mono text-[11px] leading-snug text-rose-300/70">{relay.last_error}</p>
+                            {:else}
+                              <span class="block break-words">{relay.last_error}</span>
+                            {/if}
+                          </div>
                         </div>
                       {/if}
 
                       <!-- Footer actions -->
                       <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
                         <div class="flex items-center gap-2">
-                          {#if isLive}
+                          {#if isLive && relay.stream_secret !== '' && relay.state !== 'awaiting_secret'}
                             <button
                               type="button"
                               disabled={restarting || !relay.is_enabled}
                               onclick={() => handleRestartRelay(relay)}
-                              class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
+                              class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800 px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
                             >
                               <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
                               <span>強制重連</span>
@@ -1062,7 +1279,7 @@
                           <button
                             type="button"
                             onclick={() => openEditRelayModal(relay)}
-                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 hover:bg-white/8 hover:text-white max-sm:min-h-[40px]"
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:min-h-[40px]"
                           >
                             <Icon name="edit" size={13} />
                             <span>編輯</span>
@@ -1070,7 +1287,7 @@
                           <button
                             type="button"
                             onclick={() => (deleteRelayTarget = relay)}
-                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-500/12 hover:text-rose-200 max-sm:min-h-[40px]"
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 max-sm:min-h-[40px]"
                           >
                             <Icon name="trash" size={13} />
                             <span>刪除</span>
@@ -1185,7 +1402,7 @@
       type="button"
       disabled={keySubmitting}
       onclick={() => (keyModalOpen = false)}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
     >
       取消
     </button>
@@ -1193,7 +1410,7 @@
       type="submit"
       form="stream-key-form"
       disabled={keySubmitting}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
     >
       {#if keySubmitting}
         <Icon name="spinner" size={16} />
@@ -1228,21 +1445,33 @@
     <!-- Platform presets -->
     <div class="space-y-2">
       <span class="block text-sm font-medium text-zinc-200">平台預設</span>
-      <div class="flex flex-wrap gap-2" role="group" aria-label="選擇轉推平台">
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6" role="group" aria-label="選擇轉推平台">
         {#each PLATFORM_PRESETS as preset (preset.id)}
           {const selected = $derived(relayPlatform === preset.id)}
           <button
             type="button"
             onclick={() => applyPreset(preset.id)}
             aria-pressed={selected}
-            class={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 ${
+            class={`relative flex min-h-[48px] cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 sm:min-h-[78px] sm:flex-col sm:justify-center sm:gap-1.5 sm:px-2 sm:py-2.5 sm:text-center ${
               selected
-                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                : 'border-white/10 bg-zinc-900/80 text-zinc-300 hover:border-white/20 hover:text-white'
+                ? 'border-emerald-400/60 bg-emerald-500/12 text-zinc-50 ring-1 ring-emerald-400/25'
+                : 'border-white/10 bg-zinc-900/75 text-zinc-300 hover:border-white/22 hover:bg-zinc-900 hover:text-zinc-100'
             }`}
           >
-            <span class="font-mono-num text-[10px] opacity-80">{preset.shortCode}</span>
-            <span>{preset.label}</span>
+            <span
+              class={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors sm:h-9 sm:w-9 ${platformIconWellClass(preset.id, selected)}`}
+            >
+              <PlatformIcon platform={preset.id} size={20} colored />
+            </span>
+            <span class="min-w-0 truncate text-xs font-medium">{preset.label}</span>
+            {#if selected}
+              <span
+                aria-hidden="true"
+                class="ml-auto inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-zinc-950 sm:absolute sm:top-1.5 sm:right-1.5 sm:ml-0"
+              >
+                <Icon name="check" size={11} strokeWidth={2.5} />
+              </span>
+            {/if}
           </button>
         {/each}
       </div>
@@ -1287,6 +1516,11 @@
     <div class="space-y-1.5">
       <label for="relay-secret" class="block text-sm font-medium text-zinc-200">
         推流碼（Stream Secret）
+        {#if relayOneTime}
+          <span class="ml-1 text-xs font-normal text-sky-300">（選填）</span>
+        {:else if editingOneTimeWithoutSecret}
+          <span class="ml-1 text-xs font-normal text-amber-300">（必填）</span>
+        {/if}
       </label>
       <div class="relative">
         <input
@@ -1295,21 +1529,49 @@
           autocomplete="new-password"
           spellcheck="false"
           bind:value={relaySecret}
-          placeholder={editingRelay ? '留空表示不變更' : '貼上平台提供的推流金鑰 / 串流碼'}
+          placeholder={editingRelay
+            ? editingOneTimeWithoutSecret
+              ? relayOneTime
+                ? '目前尚未設定，可留空稍後再輸入'
+                : '關閉一次性串流前請輸入推流碼'
+              : '留空表示不變更'
+            : relayOneTime
+              ? '可留空，開播前再輸入本次串流碼'
+              : '貼上平台提供的推流金鑰 / 串流碼'}
           class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:font-sans placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
         />
         <button
           type="button"
           onclick={() => (relayShowSecret = !relayShowSecret)}
           aria-label={relayShowSecret ? '隱藏推流碼' : '顯示推流碼'}
-          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 hover:text-zinc-100"
+          aria-pressed={relayShowSecret}
+          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60"
         >
           <Icon name={relayShowSecret ? 'eye-off' : 'eye'} size={16} />
         </button>
       </div>
     </div>
 
-    <div class="flex items-center justify-between rounded-xl border border-white/8 bg-zinc-900/60 px-4 py-3">
+    <div class="flex items-start justify-between gap-4 rounded-xl border border-white/8 bg-zinc-900/60 px-4 py-3">
+      <div class="min-w-0">
+        <div class="text-sm font-medium text-zinc-200">一次性串流</div>
+        <div class="mt-0.5 text-xs leading-relaxed text-zinc-400">
+          適合每次開播都會產生新串流碼的平台（例如 Facebook）。直播結束後會自動清除本次串流碼，下次開播前再輸入即可。
+        </div>
+      </div>
+      <div class="pt-0.5">
+        <Toggle
+          checked={relayOneTime}
+          label="一次性串流"
+          onchange={(next) => {
+            relayOneTime = next;
+            relayOneTimeTouched = true;
+          }}
+        />
+      </div>
+    </div>
+
+    <div class="flex items-center justify-between gap-4 rounded-xl border border-white/8 bg-zinc-900/60 px-4 py-3">
       <div>
         <div class="text-sm font-medium text-zinc-200">啟用此轉推目標</div>
         <div class="text-xs text-zinc-400">直播中切換可即時啟停轉推，不中斷來源推流。</div>
@@ -1327,7 +1589,7 @@
       type="button"
       disabled={relaySubmitting}
       onclick={() => (relayModalOpen = false)}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
     >
       取消
     </button>
@@ -1335,7 +1597,7 @@
       type="submit"
       form="relay-form"
       disabled={relaySubmitting}
-      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:opacity-60"
     >
       {#if relaySubmitting}
         <Icon name="spinner" size={16} />
@@ -1345,12 +1607,101 @@
   {/snippet}
 </Modal>
 
+<!-- Set One-Time Relay Secret Modal -->
+<Modal
+  open={secretModalRelay !== null}
+  title="設定本次串流碼"
+  size="sm"
+  onclose={closeSecretModal}
+  dismissible={!secretModalSubmitting}
+>
+  {#if secretModalRelay}
+    <form id="relay-secret-form" onsubmit={submitSecretForm} class="space-y-4" novalidate>
+      <div class="flex flex-wrap items-center gap-2 rounded-xl border border-white/8 bg-zinc-900/65 px-3.5 py-2.5">
+        <PlatformBadge platform={secretModalRelay.platform} />
+        <span class="min-w-0 truncate text-sm font-semibold text-zinc-100">
+          {secretModalRelay.name}
+        </span>
+        <StatusBadge state={secretModalRelay.state} class="ml-auto" />
+      </div>
+
+      <p class="text-xs leading-relaxed text-zinc-400">
+        {#if secretModalRelay.is_enabled}
+          儲存後會立即套用{selectedLiveStream ? '（直播中會以新串流碼重新連線）' : ''}。直播結束時，本場使用的串流碼會自動清除；若你在直播中把它改成新的串流碼，新碼會保留給下一場。
+        {:else}
+          此轉推目標目前停用；儲存後需先啟用它才會開始轉推。直播結束時，本場使用的串流碼會自動清除。
+        {/if}
+      </p>
+
+      {#if secretModalError}
+        <div
+          role="alert"
+          class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+        >
+          <Icon name="alert" size={15} class="mt-0.5 shrink-0 text-rose-400" />
+          <span>{secretModalError}</span>
+        </div>
+      {/if}
+
+      <div class="space-y-1.5">
+        <label for="one-time-relay-secret" class="block text-sm font-medium text-zinc-200">
+          本次串流碼
+        </label>
+        <div class="relative">
+          <input
+            id="one-time-relay-secret"
+            type={secretModalShow ? 'text' : 'password'}
+            autocomplete="new-password"
+            spellcheck="false"
+            data-autofocus
+            bind:value={secretModalValue}
+            oninput={() => (secretModalError = null)}
+            placeholder="貼上本次開播產生的串流碼"
+            class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:font-sans placeholder:text-zinc-500 focus:border-sky-400/60 focus:outline-none focus:ring-2 focus:ring-sky-400/25"
+          />
+          <button
+            type="button"
+            onclick={() => (secretModalShow = !secretModalShow)}
+            aria-label={secretModalShow ? '隱藏串流碼' : '顯示串流碼'}
+            aria-pressed={secretModalShow}
+            class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+          >
+            <Icon name={secretModalShow ? 'eye-off' : 'eye'} size={16} />
+          </button>
+        </div>
+      </div>
+    </form>
+  {/if}
+
+  {#snippet footer()}
+    <button
+      type="button"
+      disabled={secretModalSubmitting}
+      onclick={closeSecretModal}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
+    >
+      取消
+    </button>
+    <button
+      type="submit"
+      form="relay-secret-form"
+      disabled={secretModalSubmitting}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 disabled:opacity-60"
+    >
+      {#if secretModalSubmitting}
+        <Icon name="spinner" size={16} />
+      {/if}
+      <span>儲存串流碼</span>
+    </button>
+  {/snippet}
+</Modal>
+
 <!-- Delete Stream Key Confirm -->
 <ConfirmDialog
   open={deleteKeyTarget !== null}
   title="確認刪除推流金鑰"
   message={deleteKeyTarget
-    ? `確定要刪除「${deleteKeyTarget.title || deleteKeyTarget.stream_key}」嗎？此操作將立即中斷正在進行的推流，並永久移除其所有轉推目標。`
+    ? `確定要刪除「${deleteKeyTarget.title || maskSecret(deleteKeyTarget.stream_key)}」嗎？此操作將立即中斷正在進行的推流，並永久移除其所有轉推目標。`
     : ''}
   confirmLabel="確認刪除"
   busy={deletingKey}
@@ -1365,7 +1716,7 @@
   open={disableKeyTarget !== null}
   title="確認停用直播中的金鑰"
   message={disableKeyTarget
-    ? `「${disableKeyTarget.title || disableKeyTarget.stream_key}」目前正在直播中。停用後將立即踢出推流並中斷所有轉推，確定要繼續嗎？`
+    ? `「${disableKeyTarget.title || maskSecret(disableKeyTarget.stream_key)}」目前正在直播中。停用後將立即踢出推流並中斷所有轉推，確定要繼續嗎？`
     : ''}
   confirmLabel="停用並中斷"
   tone="warning"
