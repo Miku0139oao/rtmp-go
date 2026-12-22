@@ -252,15 +252,35 @@ func (d *DB) UpdateRelayTarget(ctx context.Context, t *RelayTarget) (*RelayTarge
 // target. stream_secret is only written when newSecret is non-empty; otherwise
 // the stored secret is left untouched. This keeps a stale read-modify-write
 // from resurrecting a one-time secret that ClearOneTimeSecrets just cleared.
+// ErrRelaySecretRequired is returned when an update would leave a non-one-time
+// relay target without a stream secret, e.g. switching is_one_time off after a
+// concurrent one-time cleanup cleared the secret.
+var ErrRelaySecretRequired = errors.New("relay stream secret required")
+
+// UpdateRelayTargetFields applies a field-scoped update and returns the fresh
+// row. The UPDATE and read-back share one transaction so a request context
+// cancelled after the write cannot report failure and skip hot-sync; when the
+// final target is not one-time and no new secret is supplied, the UPDATE is
+// guarded so a secret cleared concurrently by a one-time cleanup can never
+// leave a non-one-time target with an empty secret.
 func (d *DB) UpdateRelayTargetFields(ctx context.Context, t *RelayTarget, newSecret string) (*RelayTarget, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var res sql.Result
-	var err error
+	requireSecret := !t.IsOneTime && newSecret == ""
 	if newSecret != "" {
-		res, err = d.sql.ExecContext(ctx,
+		res, err = tx.ExecContext(ctx,
 			`UPDATE relay_targets SET platform = ?, name = ?, rtmp_url = ?, is_enabled = ?, is_one_time = ?, stream_secret = ? WHERE id = ?`,
 			t.Platform, t.Name, t.RTMPURL, t.IsEnabled, t.IsOneTime, newSecret, t.ID)
+	} else if requireSecret {
+		res, err = tx.ExecContext(ctx,
+			`UPDATE relay_targets SET platform = ?, name = ?, rtmp_url = ?, is_enabled = ?, is_one_time = ? WHERE id = ? AND stream_secret <> ''`,
+			t.Platform, t.Name, t.RTMPURL, t.IsEnabled, t.IsOneTime, t.ID)
 	} else {
-		res, err = d.sql.ExecContext(ctx,
+		res, err = tx.ExecContext(ctx,
 			`UPDATE relay_targets SET platform = ?, name = ?, rtmp_url = ?, is_enabled = ?, is_one_time = ? WHERE id = ?`,
 			t.Platform, t.Name, t.RTMPURL, t.IsEnabled, t.IsOneTime, t.ID)
 	}
@@ -268,22 +288,56 @@ func (d *DB) UpdateRelayTargetFields(ctx context.Context, t *RelayTarget, newSec
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, ErrNotFound
+		if !requireSecret {
+			return nil, ErrNotFound
+		}
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM relay_targets WHERE id = ?`, t.ID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrRelaySecretRequired
 	}
-	return d.GetRelayTarget(ctx, t.ID)
+	updated, err := scanRelay(tx.QueryRowContext(ctx,
+		`SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, t.ID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // SetRelayEnabled toggles is_enabled without touching any other column, so a
-// target-level toggle cannot overwrite a concurrently cleared secret.
+// target-level toggle cannot overwrite a concurrently cleared secret. The
+// UPDATE and read-back share one transaction so cancellation after the write
+// cannot report failure and skip hot-sync.
 func (d *DB) SetRelayEnabled(ctx context.Context, id int64, enabled bool) (*RelayTarget, error) {
-	res, err := d.sql.ExecContext(ctx, `UPDATE relay_targets SET is_enabled = ? WHERE id = ?`, enabled, id)
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE relay_targets SET is_enabled = ? WHERE id = ?`, enabled, id)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, ErrNotFound
 	}
-	return d.GetRelayTarget(ctx, id)
+	updated, err := scanRelay(tx.QueryRowContext(ctx,
+		`SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // DeleteRelayTarget removes a relay target; its stream key bindings cascade.

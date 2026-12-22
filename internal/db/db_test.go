@@ -776,3 +776,76 @@ func TestVisibleRelayTargetsAndBindingHelpers(t *testing.T) {
 		t.Fatalf("ReplaceRelayBindings noop: %v", err)
 	}
 }
+
+func TestUpdateRelayTargetFieldsGuardsSecretInvariant(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-ot", "OT", true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey: %v", err)
+	}
+	tgt, err := d.CreateRelayTargetWithBindings(ctx, &RelayTarget{
+		UserID: u.ID, Platform: "facebook", Name: "OT",
+		RTMPURL:      "rtmps://live-api-s.facebook.com:443/rtmp/",
+		StreamSecret: "s1", IsEnabled: true, IsOneTime: true,
+	}, []int64{k.ID})
+	if err != nil {
+		t.Fatalf("CreateRelayTargetWithBindings: %v", err)
+	}
+	// Simulate end-of-broadcast cleanup clearing the secret while a caller
+	// still holds the older row snapshot (secret "s1", one-time).
+	cleared, err := d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{tgt.ID: "s1"}, nil)
+	if err != nil || cleared != 1 {
+		t.Fatalf("ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
+	}
+	stale := *tgt
+	stale.IsOneTime = false
+	stale.Name = "switched off"
+	if _, err := d.UpdateRelayTargetFields(ctx, &stale, ""); !errors.Is(err, ErrRelaySecretRequired) {
+		t.Fatalf("switch one_time off with cleared secret: err = %v, want ErrRelaySecretRequired", err)
+	}
+	got, err := d.GetRelayTarget(ctx, tgt.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if !got.IsOneTime || got.StreamSecret != "" || got.Name != "OT" {
+		t.Fatalf("row changed by rejected update: %+v", got)
+	}
+
+	// Renaming a one-time target that is waiting for a secret stays allowed.
+	waiting := *got
+	waiting.Name = "waiting renamed"
+	renamed, err := d.UpdateRelayTargetFields(ctx, &waiting, "")
+	if err != nil {
+		t.Fatalf("rename awaiting one-time target: %v", err)
+	}
+	if renamed.Name != "waiting renamed" || !renamed.IsOneTime || renamed.StreamSecret != "" {
+		t.Fatalf("renamed awaiting target = %+v", renamed)
+	}
+
+	// Switching one_time off is allowed when a new secret is supplied.
+	stale.Name = "switched off"
+	updated, err := d.UpdateRelayTargetFields(ctx, &stale, "s2")
+	if err != nil {
+		t.Fatalf("switch off with new secret: %v", err)
+	}
+	if updated.IsOneTime || updated.StreamSecret != "s2" || updated.Name != "switched off" {
+		t.Fatalf("updated target = %+v", updated)
+	}
+
+	// SetRelayEnabled returns the fresh row from the same transaction.
+	disabled, err := d.SetRelayEnabled(ctx, tgt.ID, false)
+	if err != nil {
+		t.Fatalf("SetRelayEnabled: %v", err)
+	}
+	if disabled.IsEnabled || disabled.StreamSecret != "s2" {
+		t.Fatalf("disabled target = %+v", disabled)
+	}
+	if _, err := d.SetRelayEnabled(ctx, 99999, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetRelayEnabled missing id err = %v, want ErrNotFound", err)
+	}
+}

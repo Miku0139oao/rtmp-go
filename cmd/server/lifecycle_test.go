@@ -361,3 +361,114 @@ func TestRelayLifecycleTrackIgnoresNonLiveStream(t *testing.T) {
 		t.Fatal("unexpected snapshot for non-live stream")
 	}
 }
+
+func TestRelayLifecycleReplacementMergesSnapshotAfterUnbind(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	first := registerTestStream(hub, keyID)
+	lc.onPublishStart(first)
+	// The target is unbound mid-broadcast after its secret was captured.
+	if err := database.UnbindRelayFromStreamKey(ctx, keyID, target.ID); err != nil {
+		t.Fatalf("UnbindRelayFromStreamKey: %v", err)
+	}
+
+	// The replacement starts before the old broadcast's end runs: the old
+	// snapshot must be merged into the replacement's snapshot.
+	replacement := registerTestStream(hub, keyID)
+	lc.onPublishStart(replacement)
+	hub.Unregister(first)
+	lc.onPublishEnd(first)
+
+	hub.Unregister(replacement)
+	lc.onPublishEnd(replacement)
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("unbound one-time secret after replacement end = %q, want empty", got.StreamSecret)
+	}
+}
+
+func TestRelayLifecycleReplacementMergesPendingSnapshotAtStart(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	first := registerTestStream(hub, keyID)
+	lc.onPublishStart(first)
+	if err := database.UnbindRelayFromStreamKey(ctx, keyID, target.ID); err != nil {
+		t.Fatalf("UnbindRelayFromStreamKey: %v", err)
+	}
+
+	// The old broadcast ends before the replacement starts: its snapshot is
+	// parked pending and must be carried into the replacement's snapshot.
+	hub.Unregister(first)
+	replacement := registerTestStream(hub, keyID)
+	lc.onPublishEnd(first)
+	if _, ok := lc.pendingSecrets.Load(keyID); !ok {
+		t.Fatal("old snapshot was not parked pending")
+	}
+	lc.onPublishStart(replacement)
+	if _, ok := lc.pendingSecrets.Load(keyID); ok {
+		t.Fatal("pending snapshot survived replacement start")
+	}
+	hub.Unregister(replacement)
+	lc.onPublishEnd(replacement)
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("pending one-time secret after replacement end = %q, want empty", got.StreamSecret)
+	}
+}
+
+func TestRelayLifecycleTrackMergesIntoPendingSnapshot(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	u, err := database.GetUserByID(ctx, 1)
+	if err != nil {
+		t.Fatalf("GetUserByID: %v", err)
+	}
+	late, err := database.CreateRelayTarget(ctx, &db.RelayTarget{
+		UserID: u.ID, Platform: "custom", Name: "Late mid-broadcast",
+		RTMPURL: "rtmp://127.0.0.1:1/live", StreamSecret: "late-secret",
+		IsEnabled: true, IsOneTime: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget: %v", err)
+	}
+
+	first := registerTestStream(hub, keyID)
+	lc.onPublishStart(first)
+	hub.Unregister(first)
+	replacement := registerTestStream(hub, keyID)
+	lc.onPublishEnd(first)
+	if _, ok := lc.pendingSecrets.Load(keyID); !ok {
+		t.Fatal("old snapshot was not parked pending")
+	}
+	// A target bound while the replacement is registered but not yet started
+	// is recorded in the pending snapshot and merged at replacement start.
+	lc.TrackLiveOneTimeSecret(keyID, late.ID, late.StreamSecret)
+	lc.onPublishStart(replacement)
+	hub.Unregister(replacement)
+	lc.onPublishEnd(replacement)
+
+	got, err := database.GetRelayTarget(ctx, late.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("late mid-broadcast secret after end = %q, want empty", got.StreamSecret)
+	}
+	// The original target's secret was in the pending snapshot too.
+	orig, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if orig.StreamSecret != "" {
+		t.Fatalf("original one-time secret after end = %q, want empty", orig.StreamSecret)
+	}
+}

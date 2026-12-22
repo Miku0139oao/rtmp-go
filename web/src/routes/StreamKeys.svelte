@@ -29,6 +29,7 @@
     RELAY_STATE_META,
     type Platform,
     type Relay,
+    type RelayState,
     type ServerInfo,
     type StreamKey,
     type User
@@ -88,6 +89,8 @@
   let bindingError = $state<string | null>(null);
   let bindingSubmitting = $state(false);
   let bindingConfirmRemoveLive = $state(false);
+  let bindingLoading = $state(false);
+  let bindingRequestSeq = 0;
 
   // One-time secret modal state
   let secretModalRelay = $state<Relay | null>(null);
@@ -251,6 +254,20 @@
     return map;
   });
 
+  // Chips on a key card show that key's own relay state: when a key is offline
+  // it is offline even if another bound key is relaying the same shared target.
+  function relayStateForKey(keyId: number, relay: Relay, keyLive: boolean): RelayState {
+    const live = liveStreamByKeyId.get(keyId);
+    if (live) {
+      const runtime = live.relays.find((lr) => lr.id === relay.id);
+      if (runtime) return runtime.state;
+    }
+    if (!relay.is_enabled) return 'disabled';
+    if (relay.is_one_time && relay.stream_secret === '') return 'awaiting_secret';
+    if (live || keyLive) return 'connecting';
+    return 'offline';
+  }
+
   // Create / Edit Relay derived flags
   const editingOneTimeWithoutSecret = $derived(
     Boolean(editingRelay && editingRelay.is_one_time && editingRelay.stream_secret === '')
@@ -274,17 +291,22 @@
     bindingTargetRelay ? canManageRelay(bindingTargetRelay) : false
   );
 
-  const bindingCandidateKeys = $derived.by(() => {
-    const target = bindingTargetRelay;
-    if (!target) return [] as StreamKey[];
+  // Keys a caller may toggle in the select-keys modal for one target.
+  function bindingCandidatesFor(target: Relay, keyList: StreamKey[]): StreamKey[] {
     const myId = authStore.user?.id ?? -1;
-    if (authStore.isAdmin) return keys;
+    if (authStore.isAdmin) return keyList;
     if (canManageRelay(target)) {
-      return keys.filter((k) => k.user_id === myId);
+      return keyList.filter((k) => k.user_id === myId);
     }
     // Foreign target: non-admin can only see & uncheck their own currently bound keys
     const boundSet = new Set(boundKeyIds(target));
-    return keys.filter((k) => k.user_id === myId && boundSet.has(k.id));
+    return keyList.filter((k) => k.user_id === myId && boundSet.has(k.id));
+  }
+
+  const bindingCandidateKeys = $derived.by(() => {
+    const target = bindingTargetRelay;
+    if (!target) return [] as StreamKey[];
+    return bindingCandidatesFor(target, keys);
   });
 
   const bindingCandidateKeyIds = $derived(new Set(bindingCandidateKeys.map((k) => k.id)));
@@ -420,13 +442,13 @@
     }
   }
 
-  async function loadRelays() {
+  async function loadRelays(): Promise<Relay[] | null> {
     const seq = ++relaysRequestSeq;
     if (relays.length === 0) relaysLoading = true;
     relaysError = null;
     try {
       const res = await api.listAllRelays();
-      if (seq !== relaysRequestSeq) return;
+      if (seq !== relaysRequestSeq) return null;
       const nextRelays = Array.isArray(res.relays) ? res.relays : [];
       for (const r of nextRelays) {
         if (r.stream_secret === '' || !canManageRelay(r)) {
@@ -439,10 +461,12 @@
         if (!nextIds.has(num)) hideSecret(num);
       }
       relays = nextRelays;
+      return nextRelays;
     } catch (err) {
-      if (seq !== relaysRequestSeq) return;
-      if (err instanceof ApiError && err.status === 401) return;
+      if (seq !== relaysRequestSeq) return null;
+      if (err instanceof ApiError && err.status === 401) return null;
       relaysError = err instanceof Error ? err.message : '無法載入轉推目標清單';
+      return null;
     } finally {
       if (seq === relaysRequestSeq) {
         relaysLoading = false;
@@ -450,13 +474,13 @@
     }
   }
 
-  async function loadKeys() {
+  async function loadKeys(): Promise<StreamKey[] | null> {
     const seq = ++keysRequestSeq;
     if (keys.length === 0) keysLoading = true;
     keysError = null;
     try {
       const res = await api.listStreamKeys();
-      if (seq !== keysRequestSeq) return;
+      if (seq !== keysRequestSeq) return null;
       const nextKeys = Array.isArray(res.stream_keys) ? res.stream_keys : [];
       const nextIds = new Set(nextKeys.map((k) => k.id));
       for (const id of Object.keys(revealedKeyIds)) {
@@ -464,10 +488,12 @@
         if (!nextIds.has(num)) hideKeySecret(num);
       }
       keys = nextKeys;
+      return nextKeys;
     } catch (err) {
-      if (seq !== keysRequestSeq) return;
-      if (err instanceof ApiError && err.status === 401) return;
+      if (seq !== keysRequestSeq) return null;
+      if (err instanceof ApiError && err.status === 401) return null;
       keysError = err instanceof Error ? err.message : '無法載入推流金鑰清單';
+      return null;
     } finally {
       if (seq === keysRequestSeq) {
         keysLoading = false;
@@ -787,22 +813,49 @@
   }
 
   // Select Stream Keys modal actions
-  function openBindingModal(relay: Relay) {
+  async function openBindingModal(relay: Relay) {
+    const seq = ++bindingRequestSeq;
     bindingTargetRelay = relay;
+    bindingSelectedKeyIds = [];
     bindingError = null;
     bindingConfirmRemoveLive = false;
-    const myId = authStore.user?.id ?? -1;
-    const boundSet = new Set(boundKeyIds(relay));
-    const candidates = authStore.isAdmin
-      ? keys
-      : canManageRelay(relay)
-        ? keys.filter((k) => k.user_id === myId)
-        : keys.filter((k) => k.user_id === myId && boundSet.has(k.id));
-    bindingSelectedKeyIds = candidates.filter((k) => boundSet.has(k.id)).map((k) => k.id);
+    bindingLoading = true;
+    try {
+      // The PUT replaces the whole selection, so never populate the modal from
+      // a stale list: refresh targets and keys first (e.g. another session may
+      // have created keys or bound them to this target).
+      const [freshRelays, freshKeys] = await Promise.all([loadRelays(), loadKeys()]);
+      if (seq !== bindingRequestSeq || !bindingTargetRelay || bindingTargetRelay.id !== relay.id) {
+        return;
+      }
+      if (!freshRelays || !freshKeys) {
+        bindingTargetRelay = null;
+        toast.error('無法載入最新的轉推目標與推流金鑰，請稍後再試');
+        return;
+      }
+      const freshRelay = freshRelays.find((r) => r.id === relay.id);
+      if (!freshRelay) {
+        bindingTargetRelay = null;
+        toast.error(`轉推目標「${relay.name}」已不存在或你已無權檢視`);
+        await Promise.all([loadKeys(), streamsStore.fetch()]);
+        return;
+      }
+      bindingTargetRelay = freshRelay;
+      const boundSet = new Set(boundKeyIds(freshRelay));
+      bindingSelectedKeyIds = bindingCandidatesFor(freshRelay, freshKeys)
+        .filter((k) => boundSet.has(k.id))
+        .map((k) => k.id);
+    } finally {
+      if (seq === bindingRequestSeq) {
+        bindingLoading = false;
+      }
+    }
   }
 
   function closeBindingModal() {
     if (bindingSubmitting || bindingConfirmRemoveLive) return;
+    bindingRequestSeq += 1;
+    bindingLoading = false;
     bindingTargetRelay = null;
     bindingSelectedKeyIds = [];
     bindingError = null;
@@ -819,7 +872,7 @@
 
   function requestSubmitBindings(event: SubmitEvent) {
     event.preventDefault();
-    if (!bindingTargetRelay || bindingSubmitting) return;
+    if (!bindingTargetRelay || bindingSubmitting || bindingLoading) return;
     bindingError = null;
     if (bindingRemovedLiveKeys.length > 0) {
       bindingConfirmRemoveLive = true;
@@ -829,7 +882,7 @@
   }
 
   async function executeSubmitBindings() {
-    if (!bindingTargetRelay || bindingSubmitting) return;
+    if (!bindingTargetRelay || bindingSubmitting || bindingLoading) return;
     const target = bindingTargetRelay;
     const canManage = canManageRelay(target);
     const submittedIds = [...new Set(bindingSelectedKeyIds)]
@@ -853,13 +906,18 @@
         streamsStore.updateRelay(updated);
       }
       bindingConfirmRemoveLive = false;
+      bindingRequestSeq += 1;
+      bindingLoading = false;
       bindingTargetRelay = null;
       bindingSelectedKeyIds = [];
 
+      const remainingBound = boundKeyIds(updated).length;
       if (submittedIds.length === 0) {
         toast.success(
           canManage
-            ? `已清除「${target.name}」套用的推流金鑰`
+            ? remainingBound === 0
+              ? `已清除「${target.name}」套用的推流金鑰`
+              : `已移除可管理的金鑰；「${target.name}」仍套用至其他使用者的 ${remainingBound} 把金鑰`
             : `已將你的推流金鑰從「${target.name}」移除`
         );
       } else {
@@ -1748,7 +1806,8 @@
               {:else}
                 <div class="flex flex-wrap gap-1.5">
                   {#each appliedRelays as r (r.id)}
-                    {const stateMeta = $derived(RELAY_STATE_META[r.state] ?? RELAY_STATE_META.offline)}
+                    {const keyRelayState = $derived(relayStateForKey(item.id, r, isLive))}
+                    {const stateMeta = $derived(RELAY_STATE_META[keyRelayState] ?? RELAY_STATE_META.offline)}
                     <span
                       class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900/90 px-2 py-1 text-xs text-zinc-200"
                     >
@@ -2097,21 +2156,29 @@
         </div>
       {/if}
 
-      {#if !bindingTargetCanManage}
+      {#if bindingLoading}
         <div
-          class="flex items-start gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-200"
+          class="flex items-center justify-center gap-2 rounded-xl border border-white/8 bg-zinc-950/45 px-4 py-8 text-xs text-zinc-400"
         >
-          <Icon name="info" size={15} class="mt-0.5 shrink-0 text-sky-400" />
-          <span>只有目標擁有者可以新增套用的金鑰；你可以取消勾選，將自己的金鑰從此目標移除。</span>
+          <Icon name="spinner" size={16} />
+          <span>正在載入最新的轉推目標與推流金鑰…</span>
         </div>
-      {:else if !authStore.isAdmin && bindingHiddenKeyCount > 0}
-        <div
-          class="flex items-start gap-2 rounded-xl border border-white/10 bg-zinc-900/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-300"
-        >
-          <Icon name="info" size={15} class="mt-0.5 shrink-0 text-zinc-400" />
-          <span>另有 {bindingHiddenKeyCount} 把由其他使用者擁有的金鑰套用此目標，儲存時會保留那些設定。</span>
-        </div>
-      {/if}
+      {:else}
+        {#if !bindingTargetCanManage}
+          <div
+            class="flex items-start gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-sky-200"
+          >
+            <Icon name="info" size={15} class="mt-0.5 shrink-0 text-sky-400" />
+            <span>只有目標擁有者可以新增套用的金鑰；你可以取消勾選，將自己的金鑰從此目標移除。</span>
+          </div>
+        {:else if !authStore.isAdmin && bindingHiddenKeyCount > 0}
+          <div
+            class="flex items-start gap-2 rounded-xl border border-white/10 bg-zinc-900/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-300"
+          >
+            <Icon name="info" size={15} class="mt-0.5 shrink-0 text-zinc-400" />
+            <span>另有 {bindingHiddenKeyCount} 把由其他使用者擁有的金鑰套用此目標，儲存時會保留那些設定。</span>
+          </div>
+        {/if}
 
       {#if keys.length === 0}
         <div
@@ -2197,6 +2264,7 @@
           </span>
         </div>
       {/if}
+      {/if}
     </form>
   {/if}
 
@@ -2209,7 +2277,7 @@
     >
       取消
     </button>
-    {#if bindingCandidateKeys.length > 0}
+    {#if !bindingLoading && bindingCandidateKeys.length > 0}
       <button
         type="submit"
         form="binding-form"

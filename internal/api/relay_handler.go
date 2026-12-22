@@ -742,6 +742,10 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := rt.db.UpdateRelayTargetFields(r.Context(), t, newSecret)
 	if err != nil {
+		if errors.Is(err, db.ErrRelaySecretRequired) {
+			writeErr(w, http.StatusBadRequest, "stream_secret is required")
+			return
+		}
 		if errors.Is(err, db.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "relay not found")
 			return
@@ -842,7 +846,7 @@ func (rt *Router) handleToggleRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	// Hot switch: starts or stops the worker immediately on every live bound key.
 	rt.syncRelaysForKeys(boundIDs)
-	view := rt.relayViewForTarget(r.Context(), updated)
+	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 
