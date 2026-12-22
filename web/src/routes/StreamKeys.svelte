@@ -50,6 +50,12 @@
   let relaysLoading = $state(false);
   let relaysError = $state<string | null>(null);
 
+  // Monotonic request counters: a response is only applied when no newer
+  // request or local mutation has been issued since it was started, so a slow
+  // earlier response can never revert newer state.
+  let keysRequestSeq = 0;
+  let relaysRequestSeq = 0;
+
   // Revealed relay secrets (auto-hide after 30s or key switch/unmount)
   let revealedSecrets = $state<Record<number, string>>({});
   let secretLoadingIds = $state<Record<number, boolean>>({});
@@ -104,7 +110,9 @@
     selectedKey ? liveStreamByKeyId.get(selectedKey.id) ?? null : null
   );
 
-  // Merge live WS relay runtime stats into displayed relay list
+  // Merge live WS relay runtime stats into displayed relay list. Only runtime
+  // fields come from the (possibly one tick older) WS snapshot; config fields
+  // always come from the freshly fetched REST row.
   const displayRelays = $derived.by(() => {
     const live = selectedLiveStream;
     if (!live) return relays;
@@ -114,7 +122,17 @@
     }
     return relays.map((r) => {
       const runtime = liveMap.get(r.id);
-      return runtime ? { ...r, ...runtime } : r;
+      if (!runtime) return r;
+      return {
+        ...r,
+        state: runtime.state,
+        dropped_frames: runtime.dropped_frames,
+        reconnect_count: runtime.reconnect_count,
+        last_error: runtime.last_error,
+        bytes_sent: runtime.bytes_sent,
+        bitrate_kbps: runtime.bitrate_kbps,
+        queue_len: runtime.queue_len
+      };
     });
   });
 
@@ -180,10 +198,12 @@
   }
 
   async function loadKeys(preserveSelection = true) {
+    const seq = ++keysRequestSeq;
     if (keys.length === 0) keysLoading = true;
     keysError = null;
     try {
       const res = await api.listStreamKeys();
+      if (seq !== keysRequestSeq) return;
       keys = Array.isArray(res.stream_keys) ? res.stream_keys : [];
       if (keys.length === 0) {
         selectedKeyId = null;
@@ -192,26 +212,31 @@
         selectedKeyId = keys[0].id;
       }
     } catch (err) {
+      if (seq !== keysRequestSeq) return;
       if (err instanceof ApiError && err.status === 401) return;
       keysError = err instanceof Error ? err.message : '無法載入推流金鑰清單';
     } finally {
-      keysLoading = false;
+      if (seq === keysRequestSeq) {
+        keysLoading = false;
+      }
     }
   }
 
   async function loadRelays(keyId: number) {
+    const seq = ++relaysRequestSeq;
     relaysLoading = true;
     relaysError = null;
     try {
       const res = await api.listRelays(keyId);
-      if (selectedKeyId !== keyId) return;
+      if (seq !== relaysRequestSeq || selectedKeyId !== keyId) return;
       relays = Array.isArray(res.relays) ? res.relays : [];
     } catch (err) {
+      if (seq !== relaysRequestSeq) return;
       if (err instanceof ApiError && err.status === 401) return;
       if (selectedKeyId !== keyId) return;
       relaysError = err instanceof Error ? err.message : '無法載入轉推目標清單';
     } finally {
-      if (selectedKeyId === keyId) {
+      if (seq === relaysRequestSeq && selectedKeyId === keyId) {
         relaysLoading = false;
       }
     }
@@ -246,6 +271,9 @@
     if (id !== null) {
       loadRelays(id);
     } else {
+      relaysRequestSeq += 1;
+      relaysLoading = false;
+      relaysError = null;
       relays = [];
     }
   });
@@ -292,6 +320,7 @@
           stream_key: keyCustomSecret.trim() || undefined,
           is_enabled: keyEnabled
         });
+        keysRequestSeq += 1;
         keys = keys.map((k) => (k.id === res.stream_key.id ? res.stream_key : k));
         toast.success('已儲存推流金鑰變更');
       } else {
@@ -316,6 +345,7 @@
           }
         }
         const res = await api.createStreamKey(payload);
+        keysRequestSeq += 1;
         keys = [res.stream_key, ...keys];
         selectedKeyId = res.stream_key.id;
         toast.success('已建立新的推流金鑰');
@@ -330,7 +360,9 @@
   }
 
   function requestToggleKey(item: StreamKey, nextEnabled: boolean) {
-    const isLive = liveStreamByKeyId.has(item.id) || item.is_live;
+    // A live badge only counts while the key is enabled; disabled keys are
+    // kicked by the server and must never look live even if a row is stale.
+    const isLive = item.is_enabled && (liveStreamByKeyId.has(item.id) || item.is_live);
     if (!nextEnabled && isLive) {
       disableKeyTarget = item;
       return;
@@ -342,6 +374,7 @@
     keyTogglePendingIds = { ...keyTogglePendingIds, [item.id]: true };
     try {
       const res = await api.updateStreamKey(item.id, { is_enabled: nextEnabled });
+      keysRequestSeq += 1;
       keys = keys.map((k) => (k.id === res.stream_key.id ? res.stream_key : k));
       toast.success(
         nextEnabled ? `已啟用推流金鑰「${item.title || item.stream_key}」` : `已停用推流金鑰「${item.title || item.stream_key}」`
@@ -365,6 +398,7 @@
     deletingKey = true;
     try {
       await api.deleteStreamKey(target.id);
+      keysRequestSeq += 1;
       keys = keys.filter((k) => k.id !== target.id);
       if (selectedKeyId === target.id) {
         selectedKeyId = keys[0]?.id ?? null;
@@ -494,6 +528,7 @@
     if (!selectedKey) return;
     try {
       const updated = await relaysStore.toggle(relay.id, nextEnabled);
+      relaysRequestSeq += 1;
       relays = relays.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
       toast.success(
         updated.is_enabled ? `已啟用轉推「${relay.name}」` : `已停用轉推「${relay.name}」`
@@ -523,6 +558,7 @@
     deletingRelay = true;
     try {
       await api.deleteRelay(target.id);
+      relaysRequestSeq += 1;
       hideSecret(target.id);
       toast.success(`已刪除轉推目標「${target.name}」`);
       deleteRelayTarget = null;
@@ -726,7 +762,7 @@
         <div class="space-y-2.5">
           {#each keys as item (item.id)}
             {const isSelected = $derived(selectedKeyId === item.id)}
-            {const isLive = $derived(liveStreamByKeyId.has(item.id) || item.is_live)}
+            {const isLive = $derived(item.is_enabled && (liveStreamByKeyId.has(item.id) || item.is_live))}
             {const revealed = $derived(Boolean(revealedKeyIds[item.id]))}
             {const toggling = $derived(Boolean(keyTogglePendingIds[item.id]))}
 

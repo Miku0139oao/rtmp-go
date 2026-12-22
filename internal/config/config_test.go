@@ -9,7 +9,7 @@ func clearEnv(t *testing.T) {
 	for _, k := range []string{
 		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
 		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
-		"ADMIN_USERNAME", "ADMIN_PASSWORD",
+		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -78,5 +78,32 @@ func TestLoadInvalidValuesFallBack(t *testing.T) {
 	}
 	if !cfg.RTMPEnabled || cfg.RTMPSEnabled {
 		t.Fatalf("bool parsing wrong: rtmp=%v rtmps=%v", cfg.RTMPEnabled, cfg.RTMPSEnabled)
+	}
+	if cfg.RelayAllowPrivateNetworks {
+		t.Fatal("RELAY_ALLOW_PRIVATE_NETWORKS should default to false")
+	}
+}
+
+func TestLoadPlaceholderSecrets(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("JWT_SECRET", "replace-with-a-long-random-secret")
+	t.Setenv("ADMIN_PASSWORD", "replace-with-a-strong-admin-password")
+	cfg := Load()
+	if cfg.JWTSecret == "replace-with-a-long-random-secret" || !cfg.JWTSecretGenerated || len(cfg.JWTSecret) != 64 {
+		t.Fatalf("placeholder JWT_SECRET was accepted: generated=%v len=%d", cfg.JWTSecretGenerated, len(cfg.JWTSecret))
+	}
+	if !cfg.AdminPasswordPlaceholder {
+		t.Fatal("placeholder ADMIN_PASSWORD was not flagged")
+	}
+	if cfg.AdminPasswordGenerated {
+		t.Fatal("placeholder ADMIN_PASSWORD must not be silently replaced")
+	}
+}
+
+func TestLoadRelayPrivateNetworksFlag(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("RELAY_ALLOW_PRIVATE_NETWORKS", "true")
+	if cfg := Load(); !cfg.RelayAllowPrivateNetworks {
+		t.Fatal("RELAY_ALLOW_PRIVATE_NETWORKS=true not applied")
 	}
 }

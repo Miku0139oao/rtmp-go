@@ -56,6 +56,15 @@ type TypedObject struct {
 // ErrAMF0Decode indicates malformed AMF0 data.
 var ErrAMF0Decode = errors.New("amf0: decode error")
 
+// Decoder safety limits. RTMP command/metadata payloads are tiny in practice;
+// these caps prevent hostile peers from turning a single message into deep
+// recursion (fatal stack overflow) or millions of decoded values (memory blowup).
+const (
+	maxAMFDepth    = 32
+	maxAMFValues   = 1 << 18 // 262,144 values per message
+	maxAMFPrealloc = 64      // initial capacity hint for strict arrays
+)
+
 // EncodeAMF0 encodes one or more values into a single AMF0 byte slice.
 func EncodeAMF0(values ...any) ([]byte, error) {
 	buf := make([]byte, 0, 128)
@@ -208,8 +217,10 @@ func DecodeAMF0(data []byte) (any, int, error) {
 }
 
 type amf0Decoder struct {
-	data []byte
-	pos  int
+	data   []byte
+	pos    int
+	depth  int
+	values int
 }
 
 func (d *amf0Decoder) need(n int) error {
@@ -273,6 +284,10 @@ func (d *amf0Decoder) str32() (string, error) {
 }
 
 func (d *amf0Decoder) value() (any, error) {
+	d.values++
+	if d.values > maxAMFValues {
+		return nil, fmt.Errorf("%w: too many values (limit %d)", ErrAMF0Decode, maxAMFValues)
+	}
 	marker, err := d.u8()
 	if err != nil {
 		return nil, err
@@ -318,18 +333,30 @@ func (d *amf0Decoder) value() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Guard against absurd counts before allocating.
+		// Guard against absurd counts before allocating, and never preallocate
+		// more than a small hint: the declared count may be up to one element
+		// per remaining input byte, so n could be millions.
 		if int64(n) > int64(len(d.data)-d.pos) {
 			return nil, fmt.Errorf("%w: array length %d exceeds input", ErrAMF0Decode, n)
 		}
-		arr := make(StrictArray, 0, n)
+		if d.depth >= maxAMFDepth {
+			return nil, fmt.Errorf("%w: nesting depth exceeds %d", ErrAMF0Decode, maxAMFDepth)
+		}
+		capHint := int(n)
+		if capHint > maxAMFPrealloc {
+			capHint = maxAMFPrealloc
+		}
+		arr := make(StrictArray, 0, capHint)
+		d.depth++
 		for i := uint32(0); i < n; i++ {
 			v, err := d.value()
 			if err != nil {
+				d.depth--
 				return nil, err
 			}
 			arr = append(arr, v)
 		}
+		d.depth--
 		return arr, nil
 	case amfDate:
 		if err := d.need(10); err != nil {
@@ -366,6 +393,11 @@ func (d *amf0Decoder) value() (any, error) {
 
 // properties reads key/value pairs until the 0x000009 object-end marker.
 func (d *amf0Decoder) properties() (Object, error) {
+	if d.depth >= maxAMFDepth {
+		return nil, fmt.Errorf("%w: nesting depth exceeds %d", ErrAMF0Decode, maxAMFDepth)
+	}
+	d.depth++
+	defer func() { d.depth-- }()
 	obj := Object{}
 	for {
 		if err := d.need(2); err != nil {

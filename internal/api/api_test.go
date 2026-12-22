@@ -53,18 +53,20 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	hub := rtmp.NewHub()
 	relays := rtmp.NewRelayManager(hub, rtmp.RelayManagerOptions{
-		BaseBackoff: 60 * time.Millisecond,
-		MaxBackoff:  150 * time.Millisecond,
-		DialTimeout: time.Second,
-		QueueSize:   32,
+		BaseBackoff:          60 * time.Millisecond,
+		MaxBackoff:           150 * time.Millisecond,
+		DialTimeout:          time.Second,
+		QueueSize:            32,
+		AllowPrivateNetworks: true, // tests relay to a mock server on 127.0.0.1
 	})
 	tokens := auth.NewTokenManager("api-test-secret", time.Hour)
 	router := NewRouter(Options{
-		PublicDomain: "stream.test",
-		RTMPEnabled:  true,
-		RTMPPort:     1935,
-		RTMPSEnabled: true,
-		RTMPSPort:    1936,
+		PublicDomain:              "stream.test",
+		RTMPEnabled:               true,
+		RTMPPort:                  1935,
+		RTMPSEnabled:              true,
+		RTMPSPort:                 1936,
+		RelayAllowPrivateNetworks: true,
 	}, database, hub, relays, tokens)
 	srv := httptest.NewServer(router)
 	jar, _ := cookiejar.New(nil)
@@ -355,16 +357,21 @@ func TestUsersAdminAndDeactivationKicksStreams(t *testing.T) {
 	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), daveTok, map[string]any{"role": "admin"}); status != http.StatusOK {
 		t.Fatalf("dave restores admin: status %d", status)
 	}
-	// Make dave the only active admin, then admin (as another admin token? admin is active too).
-	// Deactivate admin via dave, leaving dave as the only active admin.
+	// Make dave the only active admin, then verify dave cannot lock himself out by
+	// deactivating his own account (self-lockout guard; also would breach last-admin).
 	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), daveTok, map[string]any{"is_active": false}); status != http.StatusOK {
 		t.Fatalf("dave deactivates admin: status %d", status)
 	}
-	// Now another admin can't easily exist; dave self-guard and last-admin guard both reject deactivation.
 	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(daveID), daveTok, map[string]any{"is_active": false}); status != http.StatusBadRequest {
 		t.Fatalf("last admin self-deactivate: status %d, want 400", status)
 	}
-	// Deleting oneself is rejected; deleting a regular user works.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(daveID), daveTok, map[string]any{"role": "user"}); status != http.StatusBadRequest {
+		t.Fatalf("last admin self-demote: status %d, want 400", status)
+	}
+	// Deleting another regular user works; deleting oneself is rejected.
+	if status, _, _ := e.do("DELETE", "/api/v1/users/"+itoa(daveID), daveTok, nil); status != http.StatusBadRequest {
+		t.Fatalf("admin self-delete: status %d, want 400", status)
+	}
 	if status, _, _ := e.do("DELETE", "/api/v1/users/"+itoa(carolID), daveTok, nil); status != http.StatusOK {
 		t.Fatalf("delete carol: status %d, want 200", status)
 	}
@@ -651,9 +658,11 @@ func TestStreamsHotRelayControlsWebSocketAndFLV(t *testing.T) {
 	}
 
 	// Start the relay session exactly like main.OnPublishStart does.
-	e.relays.StartStream(stream, []rtmp.RelayTargetConfig{
-		{ID: relayAID, StreamKeyID: keyID, Platform: "youtube", Name: "Mock A", RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockA", Enabled: true},
-		{ID: relayBID, StreamKeyID: keyID, Platform: "twitch", Name: "Mock B", RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockB", Enabled: false},
+	e.relays.StartStream(stream, func() []rtmp.RelayTargetConfig {
+		return []rtmp.RelayTargetConfig{
+			{ID: relayAID, StreamKeyID: keyID, Platform: "youtube", Name: "Mock A", RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockA", Enabled: true},
+			{ID: relayBID, StreamKeyID: keyID, Platform: "twitch", Name: "Mock B", RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockB", Enabled: false},
+		}
 	})
 	defer e.relays.StopStream(stream)
 
@@ -909,4 +918,183 @@ func TestStreamsHotRelayControlsWebSocketAndFLV(t *testing.T) {
 func uitoa(n uint64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+func TestAuthCSRFAndTokenHardening(t *testing.T) {
+	e := newTestEnv(t)
+	hash, _ := auth.HashPassword("carolpass1")
+
+	// Query-string tokens are rejected on ordinary REST routes.
+	if status, _, _ := e.do("GET", "/api/v1/streams?token="+e.aliceTok, "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("query token on REST route: status %d, want 401", status)
+	}
+
+	// Login rejects cross-site form posts and non-JSON content types.
+	rawLogin := func(headers map[string]string, body string) int {
+		req, err := http.NewRequest("POST", e.srv.URL+"/api/v1/auth/login", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("login request: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	const goodLogin = `{"username":"alice","password":"password123"}`
+	csrfCases := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"text/plain form", map[string]string{"Content-Type": "text/plain"}, http.StatusForbidden},
+		{"missing content type", map[string]string{}, http.StatusForbidden},
+		{"cross origin", map[string]string{"Content-Type": "application/json", "Origin": "https://evil.example"}, http.StatusForbidden},
+		{"cross referer", map[string]string{"Content-Type": "application/json", "Referer": "https://evil.example/page"}, http.StatusForbidden},
+		{"cross site fetch", map[string]string{"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"same origin json", map[string]string{"Content-Type": "application/json", "Origin": e.srv.URL, "Sec-Fetch-Site": "same-origin"}, http.StatusOK},
+	}
+	for _, tc := range csrfCases {
+		if code := rawLogin(tc.headers, goodLogin); code != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, code, tc.want)
+		}
+	}
+
+	// Logout revokes previously issued tokens.
+	if status, _, _ := e.do("POST", "/api/v1/auth/logout", e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("logout: status %d, want 200", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", e.aliceTok, nil); status != http.StatusUnauthorized {
+		t.Fatalf("token after logout: status %d, want 401", status)
+	}
+
+	// Password reset revokes tokens issued before the reset.
+	carol := mustCreateUser(t, e.db, "carol", hash, db.RoleUser)
+	carolTok, _ := e.tokens.Generate(carol)
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", carolTok, nil); status != http.StatusOK {
+		t.Fatalf("carol token before reset: status %d, want 200", status)
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(carol.ID), e.adminTok, map[string]any{"password": "carolnewpass"}); status != http.StatusOK {
+		t.Fatalf("reset carol password: status %d, want 200", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", carolTok, nil); status != http.StatusUnauthorized {
+		t.Fatalf("carol token after password reset: status %d, want 401", status)
+	}
+}
+
+func TestLoginRateLimit(t *testing.T) {
+	e := newTestEnv(t)
+	login := func(username, password string) (int, http.Header) {
+		body, _ := json.Marshal(map[string]string{"username": username, "password": password})
+		resp, err := http.Post(e.srv.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("login request: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode, resp.Header
+	}
+	for i := 0; i < loginMaxFailures; i++ {
+		if code, _ := login("alice", "wrong-password"); code != http.StatusUnauthorized {
+			t.Fatalf("failed login #%d: status %d, want 401", i+1, code)
+		}
+	}
+	// Even the correct password is rejected while the lockout is active.
+	code, hdr := login("alice", "password123")
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("login during lockout: status %d, want 429", code)
+	}
+	if hdr.Get("Retry-After") == "" {
+		t.Fatal("429 response missing Retry-After header")
+	}
+	// The client IP is locked as well, so another username is blocked too.
+	if code, _ := login("bob", "password123"); code != http.StatusTooManyRequests {
+		t.Fatalf("other user from locked IP: status %d, want 429", code)
+	}
+}
+
+func TestAPIErrorsAndStrictJSON(t *testing.T) {
+	e := newTestEnv(t)
+
+	raw, resp := e.doRaw("GET", "/api/v1/does-not-exist", "", nil)
+	var body map[string]string
+	if resp.status != http.StatusNotFound || !strings.HasPrefix(resp.header.Get("Content-Type"), "application/json") ||
+		json.Unmarshal(raw, &body) != nil || body["error"] == "" {
+		t.Fatalf("unknown API route: status %d ct %q body %q", resp.status, resp.header.Get("Content-Type"), raw)
+	}
+	raw, resp = e.doRaw("GET", "/api/anything", "", nil)
+	body = nil
+	if resp.status != http.StatusNotFound || json.Unmarshal(raw, &body) != nil || body["error"] == "" {
+		t.Fatalf("/api prefix not JSON 404: status %d body %q", resp.status, raw)
+	}
+	raw, resp = e.doRaw("DELETE", "/api/v1/auth/login", "", nil)
+	body = nil
+	if resp.status != http.StatusMethodNotAllowed || json.Unmarshal(raw, &body) != nil || body["error"] == "" {
+		t.Fatalf("wrong method: status %d body %q", resp.status, raw)
+	}
+	if resp.header.Get("Allow") == "" {
+		t.Fatal("405 response missing Allow header")
+	}
+
+	// Unknown JSON fields and trailing data are rejected.
+	if status, _, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, map[string]any{"app_name": "live", "bogus": true}); status != http.StatusBadRequest {
+		t.Fatalf("unknown JSON field: status %d, want 400", status)
+	}
+	if status, _, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, `{"app_name":"live"}{"app_name":"two"}`); status != http.StatusBadRequest {
+		t.Fatalf("trailing JSON data: status %d, want 400", status)
+	}
+	if status, _, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, map[string]any{"app_name": "live", "title": "ok"}); status != http.StatusCreated {
+		t.Fatalf("valid create stream key: status %d, want 201", status)
+	}
+}
+
+func TestRelayTargetValidationRejectsPrivateHosts(t *testing.T) {
+	e := newTestEnv(t)
+	// A strict router (the production default) refuses private relay targets.
+	strict := NewRouter(Options{PublicDomain: "stream.test", RTMPEnabled: true, RTMPPort: 1935}, e.db, e.hub, e.relays, e.tokens)
+	defer strict.Close()
+	srv := httptest.NewServer(strict)
+	defer srv.Close()
+
+	post := func(path, token string, payload any) (int, map[string]any) {
+		data, _ := json.Marshal(payload)
+		req, err := http.NewRequest("POST", srv.URL+path, bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var m map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&m)
+		return resp.StatusCode, m
+	}
+
+	key := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "title": "ssrf"})
+	path := "/api/v1/stream-keys/" + itoa(int64(num(t, key, "id"))) + "/relays"
+	blocked := []string{
+		"rtmp://127.0.0.1/live/app",
+		"rtmp://localhost/live/app",
+		"rtmp://10.0.0.8/live/app",
+		"rtmp://192.168.1.20/live/app",
+		"rtmp://169.254.169.254/latest/meta-data",
+		"rtmp://[::1]/live/app",
+	}
+	for i, u := range blocked {
+		code, m := post(path, e.aliceTok, map[string]any{"platform": "custom", "name": "x", "rtmp_url": u, "stream_secret": "secret"})
+		if code != http.StatusBadRequest {
+			t.Errorf("private relay target #%d (%s): status %d body %v, want 400", i, u, code, m)
+		}
+	}
+	code, m := post(path, e.aliceTok, map[string]any{"platform": "youtube", "name": "YT", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "stream_secret": "abcd-1234"})
+	if code != http.StatusCreated {
+		t.Fatalf("public relay target: status %d body %v, want 201", code, m)
+	}
 }

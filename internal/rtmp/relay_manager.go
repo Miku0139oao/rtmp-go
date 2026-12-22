@@ -56,6 +56,9 @@ type RelayManagerOptions struct {
 	BaseBackoff time.Duration
 	MaxBackoff  time.Duration
 	DialTimeout time.Duration
+	// AllowPrivateNetworks permits relay targets on loopback/private/link-local
+	// addresses. Off by default so non-admin users cannot use relays for SSRF.
+	AllowPrivateNetworks bool
 }
 
 func (o RelayManagerOptions) withDefaults() RelayManagerOptions {
@@ -98,9 +101,12 @@ func NewRelayManager(hub *Hub, opts RelayManagerOptions) *RelayManager {
 	}
 }
 
-// StartStream attaches a relay session to a live stream. targets contains every
-// configured relay (enabled or not); only enabled targets get workers.
-func (m *RelayManager) StartStream(stream *Stream, targets []RelayTargetConfig) {
+// StartStream attaches a relay session to a live stream. loadTargets is called
+// once, under the manager lock after the session is registered, and returns
+// every configured relay (enabled or not); only enabled targets get workers.
+// Loading inside the lock guarantees a concurrent SyncTargets either observes
+// the new session or is reflected in the loaded list.
+func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTargetConfig) {
 	if stream == nil {
 		return
 	}
@@ -119,8 +125,24 @@ func (m *RelayManager) StartStream(stream *Stream, targets []RelayTargetConfig) 
 	}
 
 	m.mu.Lock()
+	// Ignore a late call from a publisher that has already been replaced or
+	// unregistered; installing its session would evict the newer stream's.
+	if cur := m.hub.Get(stream.Info.App, stream.Info.StreamKey); cur != stream {
+		m.mu.Unlock()
+		sub.Close()
+		return
+	}
 	old := m.sessions[keyID]
+	if old != nil && old.stream != stream && old.stream.ID > stream.ID {
+		m.mu.Unlock()
+		sub.Close()
+		return
+	}
 	m.sessions[keyID] = sess
+	var targets []RelayTargetConfig
+	if loadTargets != nil {
+		targets = loadTargets()
+	}
 	m.mu.Unlock()
 	if old != nil && old != sess {
 		old.stop()
@@ -309,7 +331,10 @@ func (s *relaySession) syncWorkers(targets []RelayTargetConfig) {
 	}
 	for id, cfg := range enabled {
 		if w, ok := s.workers[id]; ok {
-			if w.cfg == cfg {
+			if sameConnectionTarget(w.config(), cfg) {
+				// Display-only change (name/platform): update metadata without
+				// dropping the live publish connection.
+				w.setConfig(cfg)
 				continue
 			}
 			w.stop()
@@ -317,6 +342,13 @@ func (s *relaySession) syncWorkers(targets []RelayTargetConfig) {
 		}
 		s.startWorkerLocked(cfg)
 	}
+}
+
+// sameConnectionTarget reports whether two relay configs produce the same
+// outbound connection. Name and Platform are display-only metadata.
+func sameConnectionTarget(a, b RelayTargetConfig) bool {
+	return a.ID == b.ID && a.StreamKeyID == b.StreamKeyID &&
+		a.RTMPURL == b.RTMPURL && a.StreamSecret == b.StreamSecret && a.Enabled == b.Enabled
 }
 
 func (s *relaySession) startWorkerLocked(cfg RelayTargetConfig) {
@@ -336,7 +368,7 @@ func (s *relaySession) restartWorker(targetID int64) bool {
 	if !ok {
 		return false
 	}
-	cfg := w.cfg
+	cfg := w.config()
 	w.stop()
 	delete(s.workers, targetID)
 	s.startWorkerLocked(cfg)
@@ -365,8 +397,10 @@ func (e *permanentRelayError) Unwrap() error { return e.err }
 // relayWorker pumps packets from its queue to one outbound RTMP/RTMPS client.
 type relayWorker struct {
 	session *relaySession
-	cfg     RelayTargetConfig
 	opts    RelayManagerOptions
+
+	cfgMu sync.RWMutex
+	cfg   RelayTargetConfig
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -380,6 +414,10 @@ type relayWorker struct {
 	videoSeq *Packet
 	audioSeq *Packet
 
+	// awaitingKey is true until the worker has seen a video keyframe to start
+	// from. It is only touched by enqueue (the session's dispatch goroutine).
+	awaitingKey bool
+
 	stateMu   sync.RWMutex
 	state     string
 	lastError string
@@ -390,21 +428,43 @@ type relayWorker struct {
 	bytesSent      atomic.Uint64
 }
 
+func (w *relayWorker) config() RelayTargetConfig {
+	w.cfgMu.RLock()
+	defer w.cfgMu.RUnlock()
+	return w.cfg
+}
+
+func (w *relayWorker) setConfig(cfg RelayTargetConfig) {
+	w.cfgMu.Lock()
+	w.cfg = cfg
+	w.cfgMu.Unlock()
+}
+
 func newRelayWorker(sess *relaySession, cfg RelayTargetConfig, seed []Packet, opts RelayManagerOptions) *relayWorker {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &relayWorker{
-		session: sess,
-		cfg:     cfg,
-		opts:    opts,
-		ctx:     ctx,
-		cancel:  cancel,
-		stopCh:  make(chan struct{}),
-		queue:   make([]Packet, 0, opts.QueueSize),
-		notify:  make(chan struct{}, 1),
-		state:   RelayStateConnecting,
+		session:     sess,
+		cfg:         cfg,
+		opts:        opts,
+		ctx:         ctx,
+		cancel:      cancel,
+		stopCh:      make(chan struct{}),
+		queue:       make([]Packet, 0, opts.QueueSize),
+		notify:      make(chan struct{}, 1),
+		state:       RelayStateConnecting,
+		awaitingKey: true,
 	}
-	for _, pkt := range seed {
+	for i := range seed {
+		pkt := seed[i]
 		w.cachePacket(&pkt)
+		if pkt.IsVideo() && pkt.IsKeyFrame {
+			w.awaitingKey = false
+		}
+		// Cached metadata and sequence headers are sent once by sendHeaders;
+		// queueing them here as well would replay them a second time.
+		if pkt.IsData() || pkt.IsSeqHeader {
+			continue
+		}
 		if len(w.queue) < opts.QueueSize {
 			w.queue = append(w.queue, pkt)
 		}
@@ -435,7 +495,9 @@ func isCriticalPacket(p Packet) bool {
 func (w *relayWorker) cachePacket(pkt *Packet) {
 	switch {
 	case pkt.IsData():
-		if pkt.TypeID == msgDataAMF0 {
+		// Only onMetaData is worth caching as the script header; side-channel
+		// data such as |RtmpSampleAccess must not replace it.
+		if pkt.TypeID == msgDataAMF0 && isOnMetaDataPayload(pkt.Payload) {
 			cp := *pkt
 			w.meta = &cp
 		}
@@ -453,6 +515,14 @@ func (w *relayWorker) cachePacket(pkt *Packet) {
 // sequence header, metadata) evicts the oldest non-critical packet instead.
 // Every dropped packet increments dropped_frames.
 func (w *relayWorker) enqueue(pkt Packet) {
+	// A worker that joined mid-GOP (no complete cached GOP) must not forward
+	// video delta frames the platform cannot decode; wait for a keyframe.
+	if w.awaitingKey && pkt.IsVideo() && !pkt.IsSeqHeader {
+		if !pkt.IsKeyFrame {
+			return
+		}
+		w.awaitingKey = false
+	}
 	w.mu.Lock()
 	w.cachePacket(&pkt)
 	if len(w.queue) < w.opts.QueueSize {
@@ -571,11 +641,14 @@ func nextBackoff(cur, max time.Duration) time.Duration {
 }
 
 func (w *relayWorker) connect() (*Client, error) {
-	fullURL, err := BuildPublishURL(w.cfg.RTMPURL, w.cfg.StreamSecret)
+	cfg := w.config()
+	fullURL, err := BuildPublishURL(cfg.RTMPURL, cfg.StreamSecret)
 	if err != nil {
 		return nil, &permanentRelayError{err: err}
 	}
-	c, err := Publish(w.ctx, fullURL, w.opts.DialTimeout)
+	c, err := PublishWithOptions(w.ctx, fullURL, w.opts.DialTimeout, PublishOptions{
+		AllowPrivateNetworks: w.opts.AllowPrivateNetworks,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -589,6 +662,7 @@ func (w *relayWorker) run() {
 		if w.stopped() {
 			return
 		}
+		cfg := w.config()
 		if firstAttempt {
 			w.setState(RelayStateConnecting, "")
 		} else {
@@ -602,7 +676,7 @@ func (w *relayWorker) run() {
 			var perm *permanentRelayError
 			if errors.As(err, &perm) {
 				w.setState(RelayStateError, err.Error())
-				log.Printf("relay: target %d (%s): permanent error: %v", w.cfg.ID, w.cfg.Name, err)
+				log.Printf("relay: target %d (%s): permanent error: %v", cfg.ID, cfg.Name, err)
 				return
 			}
 			firstAttempt = false
@@ -613,6 +687,12 @@ func (w *relayWorker) run() {
 			}
 			backoff = nextBackoff(backoff, w.opts.MaxBackoff)
 			continue
+		}
+		// The worker may have been stopped (disabled, restarted or shutting
+		// down) while dialing; never publish or send headers after that.
+		if w.stopped() {
+			client.Close()
+			return
 		}
 		firstAttempt = false
 		backoff = w.opts.BaseBackoff
@@ -648,8 +728,7 @@ func (w *relayWorker) pump(client *Client) error {
 	if err := w.sendHeaders(client); err != nil {
 		return err
 	}
-	var tsOffset uint32
-	haveOffset := false
+	var rebaser TimestampRebaser
 	for {
 		if w.stopped() {
 			return nil
@@ -666,13 +745,11 @@ func (w *relayWorker) pump(client *Client) error {
 			}
 			return clientStopError(client)
 		}
+		// Rebase media timestamps per connection. Sequence headers stay at 0
+		// and must not anchor the offset; non-media data keeps timestamp 0.
 		var ts uint32
-		if pkt.IsMedia() {
-			if !haveOffset {
-				tsOffset = pkt.Timestamp
-				haveOffset = true
-			}
-			ts = pkt.Timestamp - tsOffset
+		if pkt.IsMedia() && !pkt.IsSeqHeader {
+			ts = rebaser.Map(pkt.Timestamp)
 		}
 		out := Packet{TypeID: pkt.TypeID, Timestamp: ts, Payload: pkt.Payload}
 		if err := client.WritePacket(out); err != nil {

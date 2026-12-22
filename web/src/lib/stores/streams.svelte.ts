@@ -8,25 +8,37 @@ class StreamsStore {
   error = $state<string | null>(null);
   lastUpdatedAt = $state<number | null>(null);
 
+  // Generation incremented on reset() so responses from a previous session are
+  // discarded instead of repopulating the store after logout or user switch.
+  private generation = 0;
+  // snapshotVersion is incremented whenever a WebSocket snapshot is applied.
+  // A REST fetch started before that snapshot carries older data and is dropped.
+  private snapshotVersion = 0;
+
   async fetch(): Promise<void> {
-    if (!this.loaded) {
-      this.loading = true;
-    }
+    const gen = this.generation;
+    const snapAtStart = this.snapshotVersion;
+    this.loading = true;
     this.error = null;
     try {
       const res = await api.listStreams();
+      if (gen !== this.generation || snapAtStart !== this.snapshotVersion) return;
       this.items = Array.isArray(res.streams) ? res.streams : [];
       this.loaded = true;
       this.lastUpdatedAt = Date.now();
     } catch (err) {
+      if (gen !== this.generation || snapAtStart !== this.snapshotVersion) return;
       if (err instanceof ApiError && err.status === 401) return;
       this.error = err instanceof Error ? err.message : '無法載入串流狀態';
     } finally {
-      this.loading = false;
+      if (gen === this.generation) {
+        this.loading = false;
+      }
     }
   }
 
   applySnapshot(streams: Stream[]): void {
+    this.snapshotVersion += 1;
     this.items = Array.isArray(streams) ? streams : [];
     this.loaded = true;
     this.loading = false;
@@ -52,6 +64,8 @@ class StreamsStore {
   }
 
   reset(): void {
+    this.generation += 1;
+    this.snapshotVersion += 1;
     this.items = [];
     this.loading = false;
     this.loaded = false;

@@ -2,7 +2,9 @@
 
 All API routes are under `/api/v1`. Request and response bodies are JSON
 (`Content-Type: application/json`) unless noted. Errors use a non-2xx status with
-body `{ "error": "message" }`.
+body `{ "error": "message" }` (unknown API routes return `404` and wrong methods
+return `405` with an `Allow` header, both as JSON). Request bodies are decoded
+strictly: unknown fields and trailing data are rejected with `400`.
 
 ## Authentication
 
@@ -10,12 +12,23 @@ body `{ "error": "message" }`.
   - `200` → `{ "token": "<jwt>", "user": User }`
   - Also sets cookie `rtmp_relay_token` (HttpOnly, SameSite=Lax, Path=/, 24h).
   - `401` invalid credentials, `403` account disabled.
-- `POST /api/v1/auth/logout` → `200 { "ok": true }` (clears cookie).
+  - `429` too many failed login attempts (`Retry-After` header, seconds); the
+    limit applies per client IP and per username.
+  - Must be sent as `Content-Type: application/json` from the same origin;
+    cross-origin / non-JSON requests are rejected with `403` (CSRF guard).
+- `POST /api/v1/auth/logout` → `200 { "ok": true }` (clears cookie and revokes
+  every JWT previously issued to the authenticated user).
 - `GET /api/v1/auth/me` → `200 { "user": User }`.
 
 Every other `/api/v1/*` route requires either the `rtmp_relay_token` cookie or
 `Authorization: Bearer <jwt>`. The frontend should send cookies
 (`credentials: "include"` / `"same-origin"`). Unauthenticated → `401`.
+`?token=<jwt>` is accepted **only** on the WebSocket (`/api/v1/ws`) and
+HTTP-FLV (`/live/...`) endpoints, never on REST routes.
+
+Tokens are versioned: logging out or resetting the user's password invalidates
+all previously issued tokens for that account. Deactivating or deleting a user
+invalidates tokens and kicks live streams / WebSocket sessions immediately.
 
 `User`:
 
@@ -78,7 +91,10 @@ manages all.
 ```
 
 - `platform`: one of `douyin`, `bilibili`, `youtube`, `twitch`, `custom`.
-- `rtmp_url`: must start with `rtmp://` or `rtmps://`.
+- `rtmp_url`: must start with `rtmp://` or `rtmps://`. Unless the server is
+  started with `RELAY_ALLOW_PRIVATE_NETWORKS=true`, loopback/private/link-local
+  hosts are rejected with `400` on create/update and again after DNS resolution
+  at dial time (`last_error` reports the refusal).
 - `stream_secret` is **masked** (last 4 characters visible) in every list /
   create / update / toggle response. The full value is only returned by
   `GET /api/v1/relays/{id}/secret`.
@@ -112,7 +128,8 @@ Endpoints (ownership enforced: owner or admin):
 }
 ```
 
-`video_codec` is `"H.264"`, `"H.265"` or `""`; `audio_codec` is `"AAC"` or `""`;
+`video_codec` is `"H.264"`, `"H.265"`, `"AV1"`, `"VP9"` or `""`; `audio_codec` is
+`"AAC"`, `"MP3"`, `"Opus"` or `""`;
 `width` / `height` are `0` until known. `viewers` = HTTP-FLV preview clients.
 `relays` lists **all** relay targets configured for the stream's key, with
 runtime state merged in.

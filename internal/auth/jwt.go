@@ -18,6 +18,9 @@ const CookieName = "rtmp_relay_token"
 type Claims struct {
 	Username string `json:"username"`
 	Role     string `json:"role"`
+	// TokenVersion must match users.token_version; bumping the column revokes
+	// every outstanding token (password reset, logout).
+	TokenVersion int64 `json:"ver,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -45,8 +48,9 @@ func (m *TokenManager) Generate(u *db.User) (string, error) {
 	}
 	now := time.Now()
 	claims := Claims{
-		Username: u.Username,
-		Role:     u.Role,
+		Username:     u.Username,
+		Role:         u.Role,
+		TokenVersion: u.TokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   strconv.FormatInt(u.ID, 10),
 			IssuedAt:  jwt.NewNumericDate(now),

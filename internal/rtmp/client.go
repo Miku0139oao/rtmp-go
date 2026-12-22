@@ -62,17 +62,32 @@ func BuildPublishURL(base, secret string) (string, error) {
 		return "", errors.New("stream_secret contains invalid characters")
 	}
 	u, _ := url.Parse(base)
-	root := strings.ToLower(u.Scheme) + "://" + u.Host + strings.TrimSuffix(u.Path, "/") + "/"
+	root := strings.ToLower(u.Scheme) + "://" + u.Host + strings.TrimSuffix(u.EscapedPath(), "/") + "/"
 	var full string
 	switch {
 	case strings.HasPrefix(secret, "?"):
 		full = root + secret
 	case strings.HasPrefix(secret, "&"):
 		full = root + "?" + secret[1:]
-	case u.RawQuery != "":
-		full = root + strings.TrimPrefix(secret, "/") + "?" + u.RawQuery
 	default:
-		full = root + strings.TrimPrefix(secret, "/")
+		// Ordinary secrets become the stream-name path segment and may carry
+		// their own "?query". Escape the name so '#', '%', '/' and '?' inside
+		// it survive the round trip through url.Parse verbatim.
+		namePart, queryPart, hasQuery := strings.Cut(strings.TrimPrefix(secret, "/"), "?")
+		if namePart == "" {
+			return "", errors.New("stream_secret contains no stream name")
+		}
+		full = root + url.PathEscape(namePart)
+		if hasQuery {
+			full += "?" + queryPart
+		}
+		if u.RawQuery != "" {
+			if hasQuery {
+				full += "&" + u.RawQuery
+			} else {
+				full += "?" + u.RawQuery
+			}
+		}
 	}
 	if _, err := parsePublishURL(full); err != nil {
 		return "", fmt.Errorf("invalid relay URL: %w", err)
@@ -112,12 +127,22 @@ func parsePublishURL(raw string) (*publishTarget, error) {
 			port = "1935"
 		}
 	}
-	path := strings.TrimPrefix(u.Path, "/")
-	app := path
-	streamName := ""
-	if i := strings.IndexByte(path, '/'); i >= 0 {
-		app = path[:i]
-		streamName = path[i+1:]
+	// Split the escaped path so percent-encoded secrets (for example "#" as
+	// %23 or "%" as %25) are decoded exactly once into the stream name.
+	escapedPath := strings.TrimPrefix(u.EscapedPath(), "/")
+	appEsc := escapedPath
+	streamEsc := ""
+	if i := strings.IndexByte(escapedPath, '/'); i >= 0 {
+		appEsc = escapedPath[:i]
+		streamEsc = escapedPath[i+1:]
+	}
+	app, err := url.PathUnescape(appEsc)
+	if err != nil {
+		return nil, fmt.Errorf("invalid application name: %w", err)
+	}
+	streamName, err := url.PathUnescape(streamEsc)
+	if err != nil {
+		return nil, fmt.Errorf("invalid stream name: %w", err)
 	}
 	if u.RawQuery != "" {
 		if streamName == "" {
@@ -158,17 +183,33 @@ type Client struct {
 	err   error
 }
 
+// PublishOptions tunes an outbound publish.
+type PublishOptions struct {
+	// TLSConfig overrides the base TLS configuration for rtmps:// targets.
+	TLSConfig *tls.Config
+	// AllowPrivateNetworks disables the SSRF guard that otherwise refuses to
+	// dial loopback, private, link-local, CGNAT and similar addresses.
+	AllowPrivateNetworks bool
+}
+
 // Publish dials the given rtmp:// or rtmps:// URL, performs the publish
 // handshake (connect → releaseStream → FCPublish → createStream → publish) and
 // returns a Client ready to send media packets. timeout <= 0 defaults to 10s.
+// Loopback/private/link-local targets are refused; use PublishWithOptions to
+// opt in.
 func Publish(ctx context.Context, rawURL string, timeout time.Duration) (*Client, error) {
-	return PublishWithTLS(ctx, rawURL, timeout, nil)
+	return PublishWithOptions(ctx, rawURL, timeout, PublishOptions{})
 }
 
 // PublishWithTLS is like Publish but uses a caller-supplied base TLS config for
 // rtmps:// targets (for example a private RootCAs pool). ServerName defaults to
 // the target host and MinVersion defaults to TLS 1.2 when left unset.
 func PublishWithTLS(ctx context.Context, rawURL string, timeout time.Duration, tlsConfig *tls.Config) (*Client, error) {
+	return PublishWithOptions(ctx, rawURL, timeout, PublishOptions{TLSConfig: tlsConfig})
+}
+
+// PublishWithOptions is like Publish with explicit dial/TLS options.
+func PublishWithOptions(ctx context.Context, rawURL string, timeout time.Duration, opts PublishOptions) (*Client, error) {
 	if timeout <= 0 {
 		timeout = defaultDialTimeout
 	}
@@ -181,21 +222,10 @@ func PublishWithTLS(ctx context.Context, rawURL string, timeout time.Duration, t
 	}
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	var conn net.Conn
-	if target.scheme == "rtmps" {
-		// Spec: use tls.DialWithDialer with SNI and certificate verification.
-		cfg := &tls.Config{ServerName: target.host, MinVersion: tls.VersionTLS12}
-		if tlsConfig != nil {
-			cfg = tlsConfig.Clone()
-			if cfg.ServerName == "" {
-				cfg.ServerName = target.host
-			}
-			if cfg.MinVersion == 0 {
-				cfg.MinVersion = tls.VersionTLS12
-			}
-		}
-		conn, err = tls.DialWithDialer(dialer, "tcp", target.addr, cfg)
-	} else {
+	if opts.AllowPrivateNetworks {
 		conn, err = dialer.DialContext(ctx, "tcp", target.addr)
+	} else {
+		conn, err = dialResolved(ctx, dialer, target)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("rtmp: dial %s: %w", target.addr, err)
@@ -204,6 +234,27 @@ func PublishWithTLS(ctx context.Context, rawURL string, timeout time.Duration, t
 		tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
+	if target.scheme == "rtmps" {
+		cfg := &tls.Config{ServerName: target.host, MinVersion: tls.VersionTLS12}
+		if opts.TLSConfig != nil {
+			cfg = opts.TLSConfig.Clone()
+			if cfg.ServerName == "" {
+				cfg.ServerName = target.host
+			}
+			if cfg.MinVersion == 0 {
+				cfg.MinVersion = tls.VersionTLS12
+			}
+		}
+		tlsConn := tls.Client(conn, cfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("rtmp: tls handshake with %s: %w", target.addr, err)
+		}
+		conn = tlsConn
 	}
 
 	c := &Client{
@@ -214,15 +265,134 @@ func PublishWithTLS(ctx context.Context, rawURL string, timeout time.Duration, t
 		publishURL: rawURL,
 		done:       make(chan struct{}),
 	}
-	// Bound the whole handshake/negotiation phase.
+	// Bound the whole handshake/negotiation phase, and abort it promptly if the
+	// caller cancels ctx (for example when a relay worker is stopped mid-dial).
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	if err := c.negotiate(); err != nil {
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	nerr := c.negotiate()
+	canceled := !stopCancel()
+	if nerr != nil || canceled {
 		conn.Close()
-		return nil, err
+		if nerr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, nerr
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("rtmp: operation canceled")
 	}
 	_ = conn.SetDeadline(time.Time{})
 	go c.readLoop()
 	return c, nil
+}
+
+// dialResolved resolves the target host, refuses non-public addresses and dials
+// one of the vetted IPs directly so DNS cannot be rebound between check and use.
+func dialResolved(ctx context.Context, dialer *net.Dialer, target *publishTarget) (net.Conn, error) {
+	ips, err := resolveTargetIPs(ctx, target.host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, derr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), target.port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no usable address")
+	}
+	return nil, lastErr
+}
+
+func resolveTargetIPs(ctx context.Context, host string) ([]net.IP, error) {
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		if IsBlockedRelayIP(ip) {
+			return nil, fmt.Errorf("refusing to connect to private or loopback address %s", host)
+		}
+		return []net.IP{ip}, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", host, err)
+	}
+	out := make([]net.IP, 0, len(addrs))
+	blocked := false
+	for _, a := range addrs {
+		if IsBlockedRelayIP(a.IP) {
+			blocked = true
+			continue
+		}
+		out = append(out, a.IP)
+	}
+	if len(out) == 0 {
+		if blocked {
+			return nil, fmt.Errorf("host %s resolves only to private or loopback addresses", host)
+		}
+		return nil, fmt.Errorf("host %s has no usable address", host)
+	}
+	return out, nil
+}
+
+// IsBlockedRelayIP reports whether ip is a loopback, private, link-local,
+// CGNAT, multicast, unspecified or broadcast address that relay dialing must
+// refuse (SSRF protection).
+func IsBlockedRelayIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() ||
+			v4.IsMulticast() || v4.IsUnspecified() || v4.Equal(net.IPv4bcast) || v4[0] == 0 {
+			return true
+		}
+		// 100.64.0.0/10 carrier-grade NAT.
+		if v4[0] == 100 && v4[1]&0xc0 == 64 {
+			return true
+		}
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if len(ip) == net.IPv6len {
+		// NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address.
+		if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b &&
+			ip[4]|ip[5]|ip[6]|ip[7]|ip[8]|ip[9]|ip[10]|ip[11] == 0 {
+			return IsBlockedRelayIP(ip[12:16])
+		}
+		// 6to4 2002::/16 embeds an IPv4 address in bytes 2-5.
+		if ip[0] == 0x20 && ip[1] == 0x02 {
+			return IsBlockedRelayIP(net.IP(ip[2:6]))
+		}
+	}
+	return false
+}
+
+// ValidateRelayHost rejects literal loopback/private hosts so obvious SSRF
+// targets fail at relay create/update time. Hostnames are checked at dial time.
+func ValidateRelayHost(host string) error {
+	h := strings.Trim(host, "[]")
+	if h == "" {
+		return errors.New("rtmp_url must include a host")
+	}
+	lower := strings.ToLower(h)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return errors.New("rtmp_url host must not be a loopback address")
+	}
+	if ip := net.ParseIP(h); ip != nil && IsBlockedRelayIP(ip) {
+		return errors.New("rtmp_url host must not be a private or loopback address")
+	}
+	return nil
 }
 
 func (c *Client) negotiate() error {
@@ -366,7 +536,9 @@ func (c *Client) handleControl(msg *Message) (handled bool, err error) {
 		event := binary.BigEndian.Uint16(p[:2])
 		if event == ucPingRequest {
 			ts := binary.BigEndian.Uint32(p[2:6])
-			if err := c.cw.WriteMessage(csidControl, msgUserControl, 0, 0, userControlPayload(ucPingResponse, ts)); err != nil {
+			// Route through writeMessage so the ping reply gets a fresh write
+			// deadline instead of inheriting a stale, already-expired one.
+			if err := c.writeMessage(csidControl, msgUserControl, 0, 0, userControlPayload(ucPingResponse, ts)); err != nil {
 				return true, err
 			}
 		}
@@ -473,7 +645,9 @@ func (c *Client) Err() error {
 	return c.err
 }
 
-func (c *Client) write(csid uint32, typeID uint8, timestamp uint32, payload []byte) error {
+// writeMessage writes one message with a fresh write deadline, shutting the
+// client down on failure.
+func (c *Client) writeMessage(csid uint32, typeID uint8, msgStreamID, timestamp uint32, payload []byte) error {
 	select {
 	case <-c.done:
 		if err := c.Err(); err != nil {
@@ -483,12 +657,16 @@ func (c *Client) write(csid uint32, typeID uint8, timestamp uint32, payload []by
 	default:
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
-	if err := c.cw.WriteMessage(csid, typeID, c.streamID, timestamp, payload); err != nil {
+	if err := c.cw.WriteMessage(csid, typeID, msgStreamID, timestamp, payload); err != nil {
 		werr := fmt.Errorf("rtmp: write: %w", err)
 		c.shutdown(werr)
 		return werr
 	}
 	return nil
+}
+
+func (c *Client) write(csid uint32, typeID uint8, timestamp uint32, payload []byte) error {
+	return c.writeMessage(csid, typeID, c.streamID, timestamp, payload)
 }
 
 // WriteAudio sends an audio message.

@@ -35,11 +35,14 @@ docs/API.md            API 契約
 | `TLS_KEY_FILE` | `""` | Caddy 私鑰檔路徑（.key） |
 | `PUBLIC_DOMAIN` | `""` | WebUI 顯示 OBS 推流網址用的主機名稱／網域 |
 | `DB_PATH` | `./data/rtmp-relay.db` | SQLite 資料庫檔案路徑 |
-| `JWT_SECRET` | （啟動時隨機生成） | JWT 簽名密鑰；生產環境請固定，否則重啟後登入狀態失效 |
+| `JWT_SECRET` | （啟動時隨機生成） | JWT 簽名密鑰；生產環境請固定，否則重啟後登入狀態失效。`replace-with...` 佔位值會被忽略並改用隨機密鑰 |
 | `ADMIN_USERNAME` | `admin` | 初始管理員帳號（僅在資料庫沒有使用者時建立） |
-| `ADMIN_PASSWORD` | （隨機生成並印出） | 初始管理員密碼 |
+| `ADMIN_PASSWORD` | （隨機生成並印出） | 初始管理員密碼（8–72 bytes；`replace-with...` 佔位值會在啟動時被拒絕） |
+| `RELAY_ALLOW_PRIVATE_NETWORKS` | `false` | 允許轉推目標指向 loopback／私有／link-local 位址；僅供本機 mock 平台測試，生產環境請保持 `false`（防 SSRF） |
 
-> 若 `RTMPS_ENABLED=true` 但憑證檔缺失、損壞或連接埠無法監聽，伺服器會記錄 Warning 並回退為僅啟用明文 RTMP，不會崩潰；此時 WebUI 也會隱藏 RTMPS 網址。
+> 若 `RTMPS_ENABLED=true` 但啟動時憑證檔缺失、損壞或連接埠無法監聽，伺服器會記錄 Warning 並先以明文 RTMP 運行，不會崩潰；背景每 15 秒重試憑證載入與監聽，成功後自動啟用 RTMPS（無需重啟），WebUI 的 RTMPS 網址也隨實際狀態顯示／隱藏。
+>
+> 安全性：登入失敗過多會暫時鎖定（429 + `Retry-After`，bcrypt 併發有上限）；登出或管理員重設密碼會立即使該使用者先前簽發的 JWT 失效；`?token=` 僅允許用於 WebSocket 與 HTTP-FLV，REST API 只接受 Cookie 或 `Authorization` 標頭。
 
 ## 建置
 
@@ -71,7 +74,7 @@ ADMIN_PASSWORD=admin12345 JWT_SECRET=dev-secret PUBLIC_DOMAIN=localhost \
 
 1. `make build-linux`，把 `bin/rtmp-relay-linux-amd64` 放到 `/opt/rtmp-relay/rtmp-relay`。
 2. 參考 `deploy/env.example` 建立 `/etc/rtmp-relay/env`（`chmod 600`），設定 `PUBLIC_DOMAIN`、`JWT_SECRET`、`ADMIN_PASSWORD`、Caddy 憑證路徑等。
-3. 參考 `deploy/Caddyfile.example` 設定 Caddy（`/live/*.flv` 關閉 buffering：`flush_interval -1`），重新載入 Caddy。
+3. 參考 `deploy/Caddyfile.example` 設定 Caddy（`/live/*` 關閉 buffering：`flush_interval -1`；Caddy 不支援路徑中段萬用字元，所以用 `/live/*` 前綴而非 `/live/*.flv`），重新載入 Caddy。
 4. 參考 `deploy/rtmp-relay.service` 安裝 systemd 服務。Caddy 憑證檔為 `caddy` 使用者 0600，最簡便是讓服務同以 `caddy` 使用者執行（`chown -R caddy:caddy /var/lib/rtmp-relay`），詳見 service 檔註解。
 5. 防火牆放行 tcp/80、443（Caddy）、1935（RTMP）、1936（RTMPS）；`HTTP_ADDR` 保持在 loopback。
 

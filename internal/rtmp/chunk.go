@@ -51,6 +51,17 @@ const (
 	maxChunkSize      uint32 = 1 << 24  // 16 MiB, plenty for any encoder
 	maxRTMPMessageLen        = 0xFFFFFF // 24-bit length field
 	maxChunkStreamID  uint32 = 65599
+
+	// maxInboundMessageSize sits below the 24-bit length-field ceiling so an
+	// oversized declared length is actually rejected before any payload arrives.
+	maxInboundMessageSize uint32 = 8 << 20
+	// maxChunkStreams bounds the per-connection chunk-stream state table.
+	maxChunkStreams = 64
+	// maxChunkAllocStep bounds how many bytes a single read step may add to a
+	// reassembly buffer, so declared lengths never cause eager large allocations.
+	maxChunkAllocStep uint32 = 64 * 1024
+	// chunkReadBufferSize is the buffered-reader size per connection.
+	chunkReadBufferSize = 8 * 1024
 )
 
 // Chunk stream IDs we use for outgoing messages.
@@ -96,10 +107,10 @@ type ChunkReader struct {
 // NewChunkReader creates a ChunkReader with the RTMP default chunk size (128).
 func NewChunkReader(r io.Reader) *ChunkReader {
 	return &ChunkReader{
-		r:              bufio.NewReaderSize(r, 64*1024),
+		r:              bufio.NewReaderSize(r, chunkReadBufferSize),
 		chunkSize:      defaultChunkSize,
 		streams:        make(map[uint32]*chunkStreamState),
-		maxMessageSize: 16 << 20,
+		maxMessageSize: maxInboundMessageSize,
 	}
 }
 
@@ -156,6 +167,9 @@ func (cr *ChunkReader) readChunk() (*Message, error) {
 	}
 	st := cr.streams[csid]
 	if st == nil {
+		if len(cr.streams) >= maxChunkStreams {
+			return nil, fmt.Errorf("rtmp: too many chunk streams (limit %d)", maxChunkStreams)
+		}
 		st = &chunkStreamState{}
 		cr.streams[csid] = st
 	}
@@ -186,7 +200,7 @@ func (cr *ChunkReader) readChunk() (*Message, error) {
 		st.length = length
 		st.typeID = h[6]
 		st.msgStreamID = binary.LittleEndian.Uint32(h[7:11])
-		st.buf = make([]byte, length)
+		st.buf = nil
 		st.got = 0
 		st.active = true
 		st.initialized = true
@@ -218,7 +232,7 @@ func (cr *ChunkReader) readChunk() (*Message, error) {
 		st.lastFmt = 1
 		st.length = length
 		st.typeID = h[6]
-		st.buf = make([]byte, length)
+		st.buf = nil
 		st.got = 0
 		st.active = true
 
@@ -243,7 +257,7 @@ func (cr *ChunkReader) readChunk() (*Message, error) {
 		st.timestamp += delta
 		st.extended = ext
 		st.lastFmt = 2
-		st.buf = make([]byte, st.length)
+		st.buf = nil
 		st.got = 0
 		st.active = true
 
@@ -276,7 +290,7 @@ func (cr *ChunkReader) readChunk() (*Message, error) {
 			} else {
 				st.timestamp += st.timestampDelta
 			}
-			st.buf = make([]byte, st.length)
+			st.buf = nil
 			st.got = 0
 			st.active = true
 		}
@@ -287,11 +301,34 @@ func (cr *ChunkReader) readChunk() (*Message, error) {
 	if chunkLen > remaining {
 		chunkLen = remaining
 	}
-	if chunkLen > 0 {
-		if _, err := io.ReadFull(cr.r, st.buf[st.got:st.got+chunkLen]); err != nil {
+	// Read the chunk payload in bounded steps, growing the reassembly buffer
+	// only as bytes actually arrive. A declared length therefore never pins
+	// memory before the peer has sent the data.
+	for readLeft := chunkLen; readLeft > 0; {
+		step := readLeft
+		if step > maxChunkAllocStep {
+			step = maxChunkAllocStep
+		}
+		need := st.got + step
+		if uint32(cap(st.buf)) < need {
+			newCap := uint32(cap(st.buf)) * 2
+			if newCap < need {
+				newCap = need
+			}
+			if newCap > st.length {
+				newCap = st.length
+			}
+			nb := make([]byte, need, newCap)
+			copy(nb, st.buf[:st.got])
+			st.buf = nb
+		} else {
+			st.buf = st.buf[:need]
+		}
+		if _, err := io.ReadFull(cr.r, st.buf[st.got:need]); err != nil {
 			return nil, err
 		}
-		st.got += chunkLen
+		st.got = need
+		readLeft -= step
 	}
 	if st.got < st.length {
 		return nil, nil // need more chunks

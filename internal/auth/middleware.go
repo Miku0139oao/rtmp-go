@@ -29,9 +29,22 @@ func NewMiddleware(tokens *TokenManager, users UserProvider) *Middleware {
 	return &Middleware{Tokens: tokens, Users: users}
 }
 
-// TokenFromRequest extracts a JWT from the Authorization header, the session
-// cookie, or the "token" query parameter (used by HTTP-FLV / WebSocket).
+// TokenFromRequest extracts a JWT from the Authorization header or the session
+// cookie. Query-string tokens (?token=) are deliberately NOT accepted here;
+// use TokenFromRequestAllowQuery on the WebSocket and HTTP-FLV endpoints only.
 func TokenFromRequest(r *http.Request) string {
+	return tokenFromRequest(r, false)
+}
+
+// TokenFromRequestAllowQuery is like TokenFromRequest but also accepts the
+// "token" query parameter, for endpoints where the browser cannot attach a
+// header. Do not use it on ordinary REST routes: URLs end up in access logs,
+// browser history and Referer headers.
+func TokenFromRequestAllowQuery(r *http.Request) string {
+	return tokenFromRequest(r, true)
+}
+
+func tokenFromRequest(r *http.Request, allowQuery bool) string {
 	if h := r.Header.Get("Authorization"); h != "" {
 		if parts := strings.SplitN(h, " ", 2); len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
 			if t := strings.TrimSpace(parts[1]); t != "" {
@@ -42,15 +55,23 @@ func TokenFromRequest(r *http.Request) string {
 	if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
 		return c.Value
 	}
-	if t := r.URL.Query().Get("token"); t != "" {
-		return t
+	if allowQuery {
+		if t := r.URL.Query().Get("token"); t != "" {
+			return t
+		}
 	}
 	return ""
 }
 
-// ResolveUser validates the request's token and returns the active user, or nil.
+// ResolveUser validates the request's token (header or cookie only) and
+// returns the active user, or nil.
 func (m *Middleware) ResolveUser(r *http.Request) *db.User {
-	token := TokenFromRequest(r)
+	return m.ResolveUserAllowQuery(r, false)
+}
+
+// ResolveUserAllowQuery is like ResolveUser but optionally accepts ?token=.
+func (m *Middleware) ResolveUserAllowQuery(r *http.Request, allowQuery bool) *db.User {
+	token := tokenFromRequest(r, allowQuery)
 	if token == "" {
 		return nil
 	}
@@ -66,14 +87,25 @@ func (m *Middleware) ResolveUser(r *http.Request) *db.User {
 	if err != nil || u == nil || !u.IsActive {
 		return nil
 	}
+	if claims.TokenVersion != u.TokenVersion {
+		return nil
+	}
 	return u
+}
+
+// queryTokenAllowed reports whether a route may authenticate via ?token=.
+// Only the WebSocket endpoint and HTTP-FLV streaming paths may; regular REST
+// routes must use the cookie or Authorization header.
+func queryTokenAllowed(r *http.Request) bool {
+	p := r.URL.Path
+	return p == "/api/v1/ws" || strings.HasPrefix(p, "/live/")
 }
 
 // Authenticate populates the request context with the user when a valid token
 // is present. It never rejects the request on its own.
 func (m *Middleware) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if u := m.ResolveUser(r); u != nil {
+		if u := m.ResolveUserAllowQuery(r, queryTokenAllowed(r)); u != nil {
 			r = r.WithContext(WithUser(r.Context(), u))
 		}
 		next.ServeHTTP(w, r)

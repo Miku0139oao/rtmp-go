@@ -74,9 +74,18 @@
       }
     };
 
+    // Fired when the live stream ends (publisher stops or the server closes
+    // the HTTP-FLV response); surface it instead of hanging in "loading".
+    const handleEnded = () => {
+      if (disposed || status === 'error') return;
+      status = 'error';
+      errorMessage = '直播已結束或串流已中斷，請稍後重新連線。';
+    };
+
     el.addEventListener('playing', handlePlaying);
     el.addEventListener('canplay', handlePlaying);
     el.addEventListener('waiting', handleWaiting);
+    el.addEventListener('ended', handleEnded);
 
     try {
       player = mpegts.createPlayer(
@@ -107,6 +116,8 @@
         }
       });
 
+      player.on(mpegts.Events.LOADING_COMPLETE, handleEnded);
+
       player.attachMediaElement(el);
       player.load();
       const playPromise = player.play();
@@ -125,6 +136,7 @@
       el.removeEventListener('playing', handlePlaying);
       el.removeEventListener('canplay', handlePlaying);
       el.removeEventListener('waiting', handleWaiting);
+      el.removeEventListener('ended', handleEnded);
       destroyPlayer(player, el);
       player = null;
     };

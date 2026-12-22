@@ -13,8 +13,10 @@
 
 stream.example.com {
 	# HTTP-FLV preview: disable response buffering/compression so FLV tags are
-	# flushed to the player the moment they arrive.
-	handle /live/*.flv {
+	# flushed to the player the moment they arrive. Caddy only supports a
+	# wildcard at the end of a path, so match the whole /live/ prefix (the Go
+	# server's /live/ handler only serves {app}/{stream_key}.flv anyway).
+	handle /live/* {
 		reverse_proxy 127.0.0.1:8080 {
 			flush_interval -1
 		}
@@ -43,7 +45,13 @@ stream.example.com {
 #   /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/stream.example.com/stream.example.com.crt
 #   /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/stream.example.com/stream.example.com.key
 #
-# Run `sudo caddy environ | grep XDG_DATA_HOME` or `caddy list-certificates`
-# (as the caddy user) to confirm the exact path on your machine. Caddy writes
-# these files with mode 0600 owned by "caddy"; see deploy/rtmp-relay.service for
-# how the Go server is granted read access and hot-reloads renewals.
+# To confirm the exact path on your machine, inspect the environment of the
+# running caddy service and list its storage directories:
+#
+#   sudo systemctl show caddy -p Environment
+#   sudo -u caddy caddy environ | grep -E 'XDG_(DATA|CONFIG)_HOME'
+#   sudo ls /var/lib/caddy/.local/share/caddy/certificates/*/stream.example.com/
+#
+# (Caddy writes these files with mode 0600 owned by "caddy"; see
+# deploy/rtmp-relay.service for how the Go server is granted read access and
+# hot-reloads renewals.)

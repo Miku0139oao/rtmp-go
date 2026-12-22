@@ -50,7 +50,7 @@ func (rt *Router) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Role     string `json:"role"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -70,7 +70,12 @@ func (rt *Router) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "role must be 'admin' or 'user'")
 		return
 	}
+	if !rt.acquireBcrypt(r.Context()) {
+		writeErr(w, http.StatusServiceUnavailable, "server busy, try again")
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
+	rt.releaseBcrypt()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to hash password")
 		return
@@ -100,86 +105,71 @@ func (rt *Router) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Role     *string `json:"role"`
 		IsActive *bool   `json:"is_active"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	u, err := rt.db.GetUserByID(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "user not found")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "failed to load user")
-		return
-	}
-	wasActiveAdmin := u.Role == db.RoleAdmin && u.IsActive
 
+	// Validate and hash before touching the database: bcrypt is deliberately
+	// slow and must not run while holding a transaction or a stale row copy.
+	patch := db.UserPatch{IsActive: req.IsActive}
 	if req.Username != nil {
 		name := strings.TrimSpace(*req.Username)
 		if msg := validateUsername(name); msg != "" {
 			writeErr(w, http.StatusBadRequest, msg)
 			return
 		}
-		u.Username = name
+		patch.Username = &name
 	}
 	if req.Role != nil {
 		if !validRole(*req.Role) {
 			writeErr(w, http.StatusBadRequest, "role must be 'admin' or 'user'")
 			return
 		}
-		u.Role = *req.Role
-	}
-	if req.IsActive != nil {
-		u.IsActive = *req.IsActive
+		patch.Role = req.Role
 	}
 	if req.Password != nil {
 		if msg := validatePassword(*req.Password); msg != "" {
 			writeErr(w, http.StatusBadRequest, msg)
 			return
 		}
+		if !rt.acquireBcrypt(r.Context()) {
+			writeErr(w, http.StatusServiceUnavailable, "server busy, try again")
+			return
+		}
 		hash, err := auth.HashPassword(*req.Password)
+		rt.releaseBcrypt()
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "failed to hash password")
 			return
 		}
-		u.PasswordHash = hash
+		patch.PasswordHash = &hash
 	}
 
-	// Self-protection: an admin must not lock themselves out.
-	if u.ID == caller.ID && (u.Role != db.RoleAdmin || !u.IsActive) {
-		writeErr(w, http.StatusBadRequest, "you cannot deactivate or demote your own account")
-		return
-	}
-	// Never allow the system to end up without an active admin.
-	if wasActiveAdmin && (u.Role != db.RoleAdmin || !u.IsActive) {
-		n, err := rt.db.CountActiveAdmins(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to check admins")
-			return
-		}
-		if n <= 1 {
-			writeErr(w, http.StatusBadRequest, "cannot remove the last active admin")
-			return
-		}
-	}
-
-	updated, err := rt.db.UpdateUser(r.Context(), u)
+	updated, err := rt.db.UpdateUserAtomic(r.Context(), id, caller.ID, patch)
 	if err != nil {
-		if errors.Is(err, db.ErrConflict) {
-			writeErr(w, http.StatusConflict, "username already exists")
-			return
-		}
-		if errors.Is(err, db.ErrNotFound) {
+		switch {
+		case errors.Is(err, db.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "user not found")
-			return
+		case errors.Is(err, db.ErrConflict):
+			writeErr(w, http.StatusConflict, "username already exists")
+		case errors.Is(err, db.ErrSelfLockout):
+			writeErr(w, http.StatusBadRequest, "you cannot deactivate or demote your own account")
+		case errors.Is(err, db.ErrLastAdmin):
+			writeErr(w, http.StatusBadRequest, "cannot remove the last active admin")
+		default:
+			writeErr(w, http.StatusInternalServerError, "failed to update user")
 		}
-		writeErr(w, http.StatusInternalServerError, "failed to update user")
 		return
 	}
-	if req.IsActive != nil && !*req.IsActive {
-		// Disabling an account synchronously cuts its live streams and relays.
-		rt.hub.KickUser(id)
+	if patch.Role != nil || patch.IsActive != nil || patch.PasswordHash != nil {
+		// Role changes, (de)activation and password resets must take effect on
+		// open WebSocket sessions immediately; password resets and deactivation
+		// also end live streams/relays.
+		if !updated.IsActive {
+			rt.hub.KickUser(id)
+		}
+		rt.ws.closeUser(id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
 }
@@ -195,34 +185,20 @@ func (rt *Router) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "you cannot delete your own account")
 		return
 	}
-	u, err := rt.db.GetUserByID(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+	if err := rt.db.DeleteUserAtomic(r.Context(), id); err != nil {
+		switch {
+		case errors.Is(err, db.ErrNotFound):
 			writeErr(w, http.StatusNotFound, "user not found")
-			return
+		case errors.Is(err, db.ErrLastAdmin):
+			writeErr(w, http.StatusBadRequest, "cannot remove the last active admin")
+		default:
+			writeErr(w, http.StatusInternalServerError, "failed to delete user")
 		}
-		writeErr(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if u.Role == db.RoleAdmin && u.IsActive {
-		n, err := rt.db.CountActiveAdmins(r.Context())
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "failed to check admins")
-			return
-		}
-		if n <= 1 {
-			writeErr(w, http.StatusBadRequest, "cannot delete the last active admin")
-			return
-		}
-	}
+	// The row and its stream keys/relays are gone; cut any live streams and
+	// WebSocket sessions the user still has open.
 	rt.hub.KickUser(id)
-	if err := rt.db.DeleteUser(r.Context(), id); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "user not found")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "failed to delete user")
-		return
-	}
+	rt.ws.closeUser(id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

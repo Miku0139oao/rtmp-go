@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS relay_targets (
 CREATE INDEX IF NOT EXISTS idx_stream_keys_user_id ON stream_keys(user_id);
 CREATE INDEX IF NOT EXISTS idx_relay_targets_stream_key_id ON relay_targets(stream_key_id);
 `,
+	// v2: per-user token version so password resets and logouts can revoke
+	// previously issued JWTs.
+	`
+ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

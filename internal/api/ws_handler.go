@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,10 +25,11 @@ type wsStatsMessage struct {
 }
 
 type wsClient struct {
-	conn   *websocket.Conn
-	send   chan []byte
-	userID int64
-	role   string
+	conn         *websocket.Conn
+	send         chan []byte
+	userID       int64
+	role         string
+	tokenVersion int64
 }
 
 type wsHub struct {
@@ -50,6 +53,20 @@ func (h *wsHub) remove(c *wsClient) {
 	if _, ok := h.clients[c]; ok {
 		delete(h.clients, c)
 		close(c.send)
+	}
+	h.mu.Unlock()
+}
+
+// closeUser disconnects every WebSocket client belonging to userID. Called when
+// the account is deactivated, deleted, demoted or its password is reset.
+func (h *wsHub) closeUser(userID int64) {
+	h.mu.Lock()
+	for c := range h.clients {
+		if c.userID == userID {
+			delete(h.clients, c)
+			close(c.send)
+			c.conn.Close()
+		}
 	}
 	h.mu.Unlock()
 }
@@ -113,12 +130,33 @@ func buildStatsPayload(now time.Time, streams []StreamView) ([]byte, error) {
 }
 
 // broadcastStats sends a per-user filtered snapshot to every WebSocket client.
+// Each client's account is re-read from the database on every tick so a demoted,
+// deactivated, deleted or password-reset user stops receiving (or over-
+// receiving) data immediately instead of relying on the role cached at connect.
 func (rt *Router) broadcastStats(now time.Time, all []StreamView) {
 	rt.ws.mu.Lock()
 	defer rt.ws.mu.Unlock()
 	for c := range rt.ws.clients {
+		u, err := rt.db.GetUserByID(context.Background(), c.userID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				// Account deleted: drop the client.
+				delete(rt.ws.clients, c)
+				close(c.send)
+				c.conn.Close()
+			}
+			continue
+		}
+		if !u.IsActive || u.Role != c.role || u.TokenVersion != c.tokenVersion {
+			// Account changed since the socket authenticated: force a
+			// reconnect, which re-authenticates via HTTP middleware.
+			delete(rt.ws.clients, c)
+			close(c.send)
+			c.conn.Close()
+			continue
+		}
 		streams := all
-		if c.role != db.RoleAdmin {
+		if u.Role != db.RoleAdmin {
 			filtered := make([]StreamView, 0, len(all))
 			for _, s := range all {
 				if s.UserID == c.userID {
@@ -150,10 +188,11 @@ func (rt *Router) handleWS(w http.ResponseWriter, r *http.Request) {
 		return // Upgrade already wrote an HTTP error
 	}
 	c := &wsClient{
-		conn:   conn,
-		send:   make(chan []byte, 8),
-		userID: user.ID,
-		role:   user.Role,
+		conn:         conn,
+		send:         make(chan []byte, 8),
+		userID:       user.ID,
+		role:         user.Role,
+		tokenVersion: user.TokenVersion,
 	}
 	rt.ws.add(c)
 
