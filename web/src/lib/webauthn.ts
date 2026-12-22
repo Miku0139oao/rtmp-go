@@ -18,6 +18,41 @@ export function isPasskeySupported(): boolean {
   );
 }
 
+/**
+ * 偵測此裝置是否具備可用的平台驗證器（如 Windows Hello、Touch ID、Face ID）。
+ * 若環境不支援或查詢失敗，一律回傳 false。
+ */
+export async function isPlatformAuthenticatorAvailable(): Promise<boolean> {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.PublicKeyCredential === 'undefined' ||
+    typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    return Boolean(
+      await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 從 DOMException 擷取簡短技術細節（例如 `NotAllowedError: ...`），供錯誤訊息下方顯示。
+ * 非 DOMException 或內容為空時回傳 null。
+ */
+export function getPasskeyErrorDetail(err: unknown): string | null {
+  if (!(err instanceof DOMException)) {
+    return null;
+  }
+  const name = err.name.trim();
+  const message = err.message.trim();
+  const detail = message ? (name ? `${name}: ${message}` : message) : name;
+  return detail || null;
+}
+
 export function base64UrlToBuffer(value: string): ArrayBuffer {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
   const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
@@ -129,7 +164,7 @@ export async function getPasskeyAssertion(
   };
 }
 
-export function getPasskeyLoginErrorMessage(err: unknown): string {
+export function getPasskeyLoginErrorMessage(err: unknown, platformAvailable = true): string {
   if (err instanceof ApiError) {
     if (err.status === 401) {
       return 'Passkey 驗證失敗，請再試一次。';
@@ -153,6 +188,9 @@ export function getPasskeyLoginErrorMessage(err: unknown): string {
   }
   if (err instanceof DOMException) {
     if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
+      if (platformAvailable === false) {
+        return '此裝置未設定 Windows Hello、指紋或臉部辨識等平台驗證器，或驗證已取消／逾時。請改用「手機或平板」或安全金鑰，或改用帳號密碼登入。';
+      }
       return '已取消 Passkey 登入或驗證逾時，請再試一次。';
     }
     if (err.name === 'SecurityError') {
@@ -168,7 +206,8 @@ export function getPasskeyLoginErrorMessage(err: unknown): string {
 
 export function getPasskeyRegisterErrorMessage(
   err: unknown,
-  stage: 'begin' | 'ceremony' | 'finish'
+  stage: 'begin' | 'ceremony' | 'finish',
+  platformAvailable = true
 ): string {
   if (err instanceof ApiError) {
     if (stage === 'begin') {
@@ -206,7 +245,10 @@ export function getPasskeyRegisterErrorMessage(
       return '此裝置的 Passkey 已經註冊過了。';
     }
     if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
-      return '已取消新增 Passkey 或驗證逾時。';
+      if (platformAvailable === false) {
+        return '此裝置未設定 Windows Hello、指紋或臉部辨識等平台驗證器，或驗證已取消／逾時。請在瀏覽器視窗選擇「使用手機或平板」掃描 QR 碼、改用安全金鑰，或先到系統設定啟用 Windows Hello 後再試。';
+      }
+      return '已取消新增 Passkey 或驗證逾時。請在瀏覽器視窗完成驗證；若沒有可用的驗證器，可改用「手機或平板」或安全金鑰。';
     }
     if (err.name === 'SecurityError') {
       return '目前連線環境不允許新增 Passkey（請使用 HTTPS 或 localhost）。';

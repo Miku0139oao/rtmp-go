@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { api, ApiError } from '../lib/api';
   import Icon from '../lib/components/Icon.svelte';
   import Logo from '../lib/components/Logo.svelte';
@@ -6,8 +7,10 @@
   import { router } from '../lib/stores/router.svelte';
   import {
     getPasskeyAssertion,
+    getPasskeyErrorDetail,
     getPasskeyLoginErrorMessage,
-    isPasskeySupported
+    isPasskeySupported,
+    isPlatformAuthenticatorAvailable
   } from '../lib/webauthn';
 
   let username = $state('');
@@ -16,7 +19,21 @@
   let submitting = $state(false);
   let passkeySubmitting = $state(false);
   let errorMessage = $state<string | null>(null);
+  let errorDetail = $state<string | null>(null);
+  let platformAuthAvailable = $state<boolean | null>(null);
   const busy = $derived(submitting || passkeySubmitting);
+
+  onMount(() => {
+    let disposed = false;
+    void isPlatformAuthenticatorAvailable().then((available) => {
+      if (!disposed) {
+        platformAuthAvailable = available;
+      }
+    });
+    return () => {
+      disposed = true;
+    };
+  });
 
   $effect(() => {
     if (authStore.isAuthenticated) {
@@ -27,6 +44,7 @@
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
     errorMessage = null;
+    errorDetail = null;
 
     const trimmedUser = username.trim();
     if (!trimmedUser) {
@@ -62,6 +80,7 @@
   async function handlePasskeyLogin() {
     if (busy) return;
     errorMessage = null;
+    errorDetail = null;
 
     if (!isPasskeySupported()) {
       errorMessage = '此瀏覽器不支援 Passkey 登入。';
@@ -77,7 +96,8 @@
       authStore.completeLogin(loginRes);
       router.navigate('/', { replace: true });
     } catch (err) {
-      errorMessage = getPasskeyLoginErrorMessage(err);
+      errorMessage = getPasskeyLoginErrorMessage(err, platformAuthAvailable !== false);
+      errorDetail = err instanceof DOMException ? getPasskeyErrorDetail(err) : null;
     } finally {
       passkeySubmitting = false;
     }
@@ -104,7 +124,14 @@
             class="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-3 text-sm text-rose-200"
           >
             <Icon name="alert" size={17} class="mt-0.5 text-rose-400" />
-            <span class="leading-snug">{errorMessage}</span>
+            <div class="min-w-0 leading-snug">
+              <span class="block break-words">{errorMessage}</span>
+              {#if errorDetail}
+                <span class="mt-1 block break-all font-mono text-[11px] leading-snug text-rose-300/70">
+                  {errorDetail}
+                </span>
+              {/if}
+            </div>
           </div>
         {/if}
 

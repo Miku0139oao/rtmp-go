@@ -155,6 +155,14 @@ export function validateAppName(appName: string): string | null {
   return null;
 }
 
+export function relayErrorHint(lastError: string | null | undefined): string | null {
+  if (typeof lastError !== 'string' || !lastError.trim()) return null;
+  if (/publish start|publish rejected|publish error|stream key may be/i.test(lastError)) {
+    return '平台拒絕了這次推流連線：串流碼可能已失效、過期，或正被其他程式使用。Facebook 等平台每次開播可能換發新串流碼，請更新串流碼（可開啟「一次性串流」讓它在每次串流結束後自動清空）。';
+  }
+  return null;
+}
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {

@@ -14,6 +14,7 @@
     buildServerUrls,
     formatBitrate,
     maskSecret,
+    relayErrorHint,
     validateAppName,
     validateRtmpUrl
   } from '../lib/format';
@@ -1241,12 +1242,20 @@
                       {/if}
 
                       {#if relay.last_error}
+                        {const errorHint = $derived(relayErrorHint(relay.last_error))}
                         <div
                           title={relay.last_error}
                           class="mt-2.5 flex items-start gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
                         >
                           <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-rose-400" />
-                          <span class="min-w-0 flex-1 break-words">{relay.last_error}</span>
+                          <div class="min-w-0 flex-1">
+                            {#if errorHint}
+                              <p class="break-words font-medium leading-snug">{errorHint}</p>
+                              <p class="mt-1 break-words font-mono text-[11px] leading-snug text-rose-300/70">{relay.last_error}</p>
+                            {:else}
+                              <span class="block break-words">{relay.last_error}</span>
+                            {/if}
+                          </div>
                         </div>
                       {/if}
 

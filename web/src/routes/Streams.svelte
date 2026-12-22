@@ -13,7 +13,8 @@
     computeUptimeSeconds,
     formatBitrate,
     formatBytes,
-    formatUptime
+    formatUptime,
+    relayErrorHint
   } from '../lib/format';
   import { authStore } from '../lib/stores/auth.svelte';
   import { relaysStore } from '../lib/stores/relays.svelte';
@@ -418,12 +419,20 @@
                         {/if}
 
                         {#if relay.last_error}
+                          {const errorHint = $derived(relayErrorHint(relay.last_error))}
                           <div
                             title={relay.last_error}
                             class="flex items-start gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300"
                           >
                             <Icon name="alert" size={13} class="mt-0.5 shrink-0 text-rose-400" />
-                            <span class="min-w-0 flex-1 line-clamp-2 break-words">{relay.last_error}</span>
+                            <div class="min-w-0 flex-1">
+                              {#if errorHint}
+                                <p class="break-words font-medium leading-snug">{errorHint}</p>
+                                <p class="mt-1 line-clamp-2 break-words font-mono text-[10px] leading-snug text-rose-300/70">{relay.last_error}</p>
+                              {:else}
+                                <span class="line-clamp-2 break-words">{relay.last_error}</span>
+                              {/if}
+                            </div>
                           </div>
                         {/if}
                       </div>

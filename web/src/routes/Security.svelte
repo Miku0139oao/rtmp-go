@@ -10,8 +10,10 @@
   import type { Passkey } from '../lib/types';
   import {
     createPasskeyCredential,
+    getPasskeyErrorDetail,
     getPasskeyRegisterErrorMessage,
-    isPasskeySupported
+    isPasskeySupported,
+    isPlatformAuthenticatorAvailable
   } from '../lib/webauthn';
 
   const MAX_PASSKEY_NAME_LENGTH = 64;
@@ -21,6 +23,8 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   const passkeySupported = isPasskeySupported();
+  let platformAuthAvailable = $state<boolean | null>(null);
+  let disposed = false;
 
   // Register modal
   let registerOpen = $state(false);
@@ -28,6 +32,7 @@
   let registerShowPassword = $state(false);
   let registerName = $state('');
   let registerError = $state<string | null>(null);
+  let registerErrorDetail = $state<string | null>(null);
   let registering = $state(false);
   let registerStage = $state<'begin' | 'ceremony' | 'finish'>('begin');
 
@@ -89,8 +94,19 @@
     }
   }
 
+  async function refreshPlatformAvailability() {
+    const available = await isPlatformAuthenticatorAvailable();
+    if (!disposed) {
+      platformAuthAvailable = available;
+    }
+  }
+
   onMount(() => {
     loadPasskeys();
+    void refreshPlatformAvailability();
+    return () => {
+      disposed = true;
+    };
   });
 
   function openRegisterModal() {
@@ -99,14 +115,17 @@
     registerShowPassword = false;
     registerName = '';
     registerError = null;
+    registerErrorDetail = null;
     registerStage = 'begin';
     registerOpen = true;
+    void refreshPlatformAvailability();
   }
 
   async function submitRegister(event: SubmitEvent) {
     event.preventDefault();
     if (registering) return;
     registerError = null;
+    registerErrorDetail = null;
 
     if (!passkeySupported) {
       registerError = '此瀏覽器不支援新增 Passkey。';
@@ -148,7 +167,8 @@
       toast.success(`已新增 Passkey「${res.passkey.name}」`);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      registerError = getPasskeyRegisterErrorMessage(err, stage);
+      registerError = getPasskeyRegisterErrorMessage(err, stage, platformAuthAvailable !== false);
+      registerErrorDetail = getPasskeyErrorDetail(err);
     } finally {
       registering = false;
     }
@@ -428,7 +448,7 @@
 <Modal
   open={registerOpen}
   title="新增 Passkey"
-  description="需再次輸入目前密碼以確認身分；註冊時瀏覽器會要求指紋、Face ID、Windows Hello 或安全金鑰 PIN。"
+  description="需再次輸入目前密碼以確認身分；註冊時瀏覽器會要求指紋、Face ID、Windows Hello、手機或安全金鑰。"
   size="sm"
   onclose={() => {
     if (!registering) registerOpen = false;
@@ -442,7 +462,26 @@
         class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
       >
         <Icon name="alert" size={15} class="mt-0.5 text-rose-400" />
-        <span class="leading-snug">{registerError}</span>
+        <div class="min-w-0 leading-snug">
+          <span class="block break-words">{registerError}</span>
+          {#if registerErrorDetail}
+            <span class="mt-1 block break-all font-mono text-[11px] leading-snug text-rose-300/70">
+              {registerErrorDetail}
+            </span>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if platformAuthAvailable === false}
+      <div
+        role="status"
+        class="flex items-start gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200"
+      >
+        <Icon name="info" size={15} class="mt-0.5 text-sky-400" />
+        <p class="min-w-0 break-words leading-relaxed">
+          此裝置未偵測到 Windows Hello／指紋等平台驗證器。按「開始註冊」後，請在瀏覽器跳出的視窗選擇「使用手機或平板」掃描 QR 碼，或使用安全金鑰；若想用本機 Windows Hello，請先到 Windows 設定啟用 PIN。
+        </p>
       </div>
     {/if}
 
