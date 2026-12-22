@@ -1,4 +1,5 @@
 import type {
+  AccessLogResponse,
   CreateRelayInput,
   CreateStreamKeyInput,
   CreateUserInput,
@@ -240,6 +241,19 @@ export const api = {
     return request<{ ok: boolean; restarted: boolean }>(`/relays/${id}/restart`, {
       method: 'POST'
     });
+  },
+
+  // Access Log (admin only)
+  getAccessLog(params: { limit?: number; kind?: string } = {}): Promise<AccessLogResponse> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) {
+      query.set('limit', String(params.limit));
+    }
+    if (params.kind) {
+      query.set('kind', params.kind);
+    }
+    const qs = query.toString();
+    return request<AccessLogResponse>(qs ? `/access-log?${qs}` : '/access-log');
   },
 
   // Users (admin only)

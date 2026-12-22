@@ -7,7 +7,7 @@
 - **純 Go、零 CGo、零 FFmpeg**：所有轉推都是原畫質封包直通（passthrough），由推流端（如 OBS）統一輸出所有平台相容的碼率（建議 1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps）。
 - **架構分工**：標準版 Caddy 負責 HTTPS（WebUI / API / WebSocket / HTTP-FLV）反向代理與憑證續期；Go 伺服器自行監聽明文 RTMP（1935）與 RTMPS（1936，憑證檔熱載入、續期免重啟），並內建 RTMP/RTMPS 出站客戶端轉推到外部平台。**只要啟用 RTMPS（`RTMPS_ENABLED=true`），明文 RTMP 入站會自動停用**（WebUI 也只顯示 RTMPS 位址），除非明確設定 `RTMP_ALLOW_PLAINTEXT=true`。
 - **WebUI**：Svelte 5 + Vite + Tailwind CSS v4 暗色控制台，以 `go:embed` 打包進單一靜態執行檔。
-- **功能**：JWT + HttpOnly Cookie 登入、bcrypt、**Passkey（WebAuthn）登入與管理**（可註冊多把平台/硬體金鑰，免密碼登入）、Admin/User RBAC、Stream Key 管理、多平台轉推（douyin / bilibili / youtube / twitch / facebook / custom、`rtmp://` 與 `rtmps://`）、**一次性串流**（適合每次開播都換串流碼的平台，如 Facebook：串流碼單次使用，來源直播結束後自動清除，下次開播前再輸入）、直播中熱開關/熱新增/強制重連、非阻塞 fan-out 與丟幀保護、GOP Cache、指數退避自動重連（1s→2s→4s→8s→10s）、HTTP-FLV 低延遲預覽、WebSocket 每秒即時統計。
+- **功能**：JWT + HttpOnly Cookie 登入、bcrypt、**Passkey（WebAuthn）登入與管理**（可註冊多把平台/硬體金鑰，免密碼登入）、Admin/User RBAC、Stream Key 管理、多平台轉推（douyin / bilibili / youtube / twitch / facebook / custom、`rtmp://` 與 `rtmps://`）、**一次性串流**（適合每次開播都換串流碼的平台，如 Facebook：串流碼單次使用，來源直播結束後自動清除，下次開播前再輸入）、直播中熱開關/熱新增/強制重連、非阻塞 fan-out 與丟幀保護、GOP Cache、指數退避自動重連（1s→2s→4s→8s→10s）、HTTP-FLV 低延遲預覽、WebSocket 每秒即時統計、**存取日誌（Access Log）與 HTTP 延遲 p50/p95/p99 統計**（記錄 API／靜態資源／HTTP-FLV／WebSocket 請求，金鑰與 `?token=` 自動去識別化，admin 專用頁面）。
 
 ## 目錄結構
 

@@ -168,12 +168,44 @@ export interface Stream {
   relays: Relay[];
 }
 
+export interface LatencySummary {
+  window_seconds: number;
+  requests: number;
+  errors_4xx: number;
+  errors_5xx: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  avg_ms: number;
+  max_ms: number;
+}
+
+export interface AccessEntry {
+  id: number;
+  time: string;
+  method: string;
+  path: string;
+  query?: string;
+  kind: 'api' | 'flv' | 'ws' | 'asset' | string;
+  status: number;
+  duration_ms: number;
+  bytes: number;
+  ip: string;
+  user: string;
+}
+
+export interface AccessLogResponse {
+  entries: AccessEntry[];
+  summary: LatencySummary;
+}
+
 export interface WsStatsMessage {
   type: 'stats';
   timestamp: string;
   inbound_bps: number;
   outbound_bps: number;
   streams: Stream[];
+  http?: LatencySummary;
 }
 
 export interface BandwidthSample {

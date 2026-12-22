@@ -25,6 +25,7 @@
     { path: '/streams', label: '活躍串流', icon: 'streams' },
     { path: '/stream-keys', label: '推流金鑰與轉推', icon: 'keys' },
     { path: '/security', label: '帳號安全', icon: 'shield' },
+    { path: '/access-log', label: '存取日誌', icon: 'log', adminOnly: true },
     { path: '/users', label: '帳號管理', icon: 'users', adminOnly: true }
   ];
 

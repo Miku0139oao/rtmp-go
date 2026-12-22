@@ -7,6 +7,7 @@
   import {
     computeUptimeSeconds,
     formatBitrate,
+    formatLatencyMs,
     formatMbps,
     formatShortTime,
     formatUptimeClock,
@@ -33,6 +34,13 @@
   const outboundMbpsText = $derived(formatMbps(statsStore.outboundBps));
   const inboundKbps = $derived(Math.round(statsStore.inboundBps / 1000));
   const outboundKbps = $derived(Math.round(statsStore.outboundBps / 1000));
+  const httpSummary = $derived(statsStore.http);
+  const httpHasSamples = $derived(httpSummary !== null && httpSummary.requests > 0);
+  const httpWindowLabel = $derived.by(() => {
+    const secs = httpSummary?.window_seconds ?? 300;
+    if (secs >= 60 && secs % 60 === 0) return `${secs / 60} 分鐘`;
+    return `${secs} 秒`;
+  });
 </script>
 
 <div class="space-y-6">
@@ -198,6 +206,85 @@
       connected={statsStore.status === 'connected'}
     />
   </Card>
+
+  <!-- HTTP API Latency Summary (admin only: the summary is only broadcast to admin sockets) -->
+  {#if authStore.isAdmin}
+  <Card padding="p-5 sm:p-6">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2.5">
+      <div>
+        <h2 class="text-base font-semibold tracking-tight text-zinc-50">HTTP API 延遲</h2>
+        <p class="mt-0.5 text-xs text-zinc-400">近 {httpWindowLabel} · 僅計 API 請求</p>
+      </div>
+      {#if authStore.isAdmin}
+        <button
+          type="button"
+          onclick={() => router.navigate('/access-log')}
+          class="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/35 hover:bg-emerald-500/10 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+        >
+          <span>查看存取日誌</span>
+          <Icon name="chevron-right" size={14} />
+        </button>
+      {/if}
+    </div>
+
+    <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+      <div class="min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3">
+        <div class="text-xs text-zinc-400">p50</div>
+        <div class="font-mono-num mt-1 truncate text-lg font-semibold text-zinc-50 sm:text-xl">
+          {httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.p50_ms) : '—'}
+        </div>
+      </div>
+
+      <div class="min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3">
+        <div class="text-xs text-zinc-400">p95</div>
+        <div class="font-mono-num mt-1 truncate text-lg font-semibold text-zinc-50 sm:text-xl">
+          {httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.p95_ms) : '—'}
+        </div>
+      </div>
+
+      <div class="min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3">
+        <div class="text-xs text-zinc-400">p99</div>
+        <div class="font-mono-num mt-1 truncate text-lg font-semibold text-zinc-50 sm:text-xl">
+          {httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.p99_ms) : '—'}
+        </div>
+      </div>
+
+      <div class="min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3">
+        <div class="text-xs text-zinc-400">API 請求數</div>
+        <div class="font-mono-num mt-1 truncate text-lg font-semibold text-zinc-50 sm:text-xl">
+          {httpSummary ? httpSummary.requests.toLocaleString('en-US') : '—'}
+        </div>
+      </div>
+
+      <div class="col-span-2 min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3 sm:col-span-2 lg:col-span-1">
+        <div class="text-xs text-zinc-400">錯誤（4xx / 5xx）</div>
+        {#if httpSummary}
+          <div class="font-mono-num mt-1 flex items-baseline gap-1.5 text-lg font-semibold sm:text-xl">
+            <span class={httpSummary.errors_4xx > 0 ? 'text-amber-300' : 'text-zinc-300'}>
+              {httpSummary.errors_4xx.toLocaleString('en-US')}
+            </span>
+            <span class="text-sm font-normal text-zinc-600">/</span>
+            <span class={httpSummary.errors_5xx > 0 ? 'text-rose-300' : 'text-zinc-300'}>
+              {httpSummary.errors_5xx.toLocaleString('en-US')}
+            </span>
+          </div>
+        {:else}
+          <div class="font-mono-num mt-1 text-lg font-semibold text-zinc-50 sm:text-xl">—</div>
+        {/if}
+      </div>
+    </div>
+
+    <div class="font-mono-num mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
+      <span>
+        平均 <span class="text-zinc-200">{httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.avg_ms) : '—'}</span>
+      </span>
+      <span class="text-zinc-600">·</span>
+      <span>
+        最大 <span class="text-zinc-200">{httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.max_ms) : '—'}</span>
+      </span>
+    </div>
+  </Card>
+  {/if}
 
   <!-- Active Streams & Relay Status Matrix -->
   <Card padding="p-0" class="overflow-hidden">

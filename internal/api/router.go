@@ -70,6 +70,7 @@ type Router struct {
 	tokens *auth.TokenManager
 	mw     *auth.Middleware
 	stats  *StatsEngine
+	access *accessLog
 	ws     *wsHub
 	api    *http.ServeMux
 	static http.Handler
@@ -103,6 +104,7 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		tokens:     tokens,
 		mw:         auth.NewMiddleware(tokens, database),
 		stats:      NewStatsEngine(hub, relays),
+		access:     newAccessLog(accessLogMaxEntries, latencyWindow, latencyMaxSamples),
 		ws:         newWSHub(),
 		api:        http.NewServeMux(),
 		static:     newStaticHandler(),
@@ -137,11 +139,19 @@ func (rt *Router) Close() {
 }
 
 func (rt *Router) protect(h http.HandlerFunc) http.Handler {
-	return rt.mw.Authenticate(rt.mw.RequireUser(h))
+	inner := rt.mw.RequireUser(h)
+	return rt.mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noteAccessUser(r)
+		inner.ServeHTTP(w, r)
+	}))
 }
 
 func (rt *Router) admin(h http.HandlerFunc) http.Handler {
-	return rt.mw.Authenticate(rt.mw.RequireAdmin(h))
+	inner := rt.mw.RequireAdmin(h)
+	return rt.mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noteAccessUser(r)
+		inner.ServeHTTP(w, r)
+	}))
 }
 
 func (rt *Router) routes() {
@@ -149,13 +159,17 @@ func (rt *Router) routes() {
 	m.HandleFunc("POST /api/v1/auth/login", rt.handleLogin)
 	m.HandleFunc("POST /api/v1/auth/passkey/login/begin", rt.handlePasskeyLoginBegin)
 	m.HandleFunc("POST /api/v1/auth/passkey/login/finish", rt.handlePasskeyLoginFinish)
-	m.Handle("POST /api/v1/auth/logout", rt.mw.Authenticate(http.HandlerFunc(rt.handleLogout)))
+	m.Handle("POST /api/v1/auth/logout", rt.mw.Authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noteAccessUser(r)
+		rt.handleLogout(w, r)
+	})))
 	m.Handle("GET /api/v1/auth/me", rt.protect(rt.handleMe))
 	m.Handle("GET /api/v1/auth/passkeys", rt.protect(rt.handleListPasskeys))
 	m.Handle("POST /api/v1/auth/passkeys/register/begin", rt.protect(rt.handlePasskeyRegisterBegin))
 	m.Handle("POST /api/v1/auth/passkeys/register/finish", rt.protect(rt.handlePasskeyRegisterFinish))
 	m.Handle("DELETE /api/v1/auth/passkeys/{id}", rt.protect(rt.handleDeletePasskey))
 	m.Handle("GET /api/v1/server-info", rt.protect(rt.handleServerInfo))
+	m.Handle("GET /api/v1/access-log", rt.admin(rt.handleAccessLog))
 
 	m.Handle("GET /api/v1/streams", rt.protect(rt.handleListStreams))
 	m.Handle("DELETE /api/v1/streams/{id}", rt.protect(rt.handleKickStream))
@@ -181,9 +195,13 @@ func (rt *Router) routes() {
 	m.Handle("GET /api/v1/ws", rt.protect(rt.handleWS))
 }
 
-// ServeHTTP dispatches API, HTTP-FLV and static WebUI requests.
+// ServeHTTP dispatches API, HTTP-FLV and static WebUI requests and records an
+// access-log entry for each completed request.
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	rt.withAccessLog(w, r, rt.dispatch)
+}
+
+func (rt *Router) dispatch(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	switch {
 	case p == "/api" || strings.HasPrefix(p, "/api/"):
@@ -202,9 +220,11 @@ func (rt *Router) handleFLV(w http.ResponseWriter, r *http.Request) {
 		auth.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if rt.mw.ResolveUserAllowQuery(r, true) == nil {
+	if u := rt.mw.ResolveUserAllowQuery(r, true); u == nil {
 		auth.WriteError(w, http.StatusUnauthorized, "authentication required")
 		return
+	} else {
+		noteAccessUserFor(r, u)
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/live/")
 	parts := strings.Split(rest, "/")
@@ -233,7 +253,7 @@ func (rt *Router) runStats(ctx context.Context) {
 			now = now.UTC()
 			rt.stats.Tick(now)
 			all := rt.buildStreamViews(context.Background(), nil, true)
-			rt.broadcastStats(now, all)
+			rt.broadcastStats(now, all, rt.access.summary())
 		}
 	}
 }

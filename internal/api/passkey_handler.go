@@ -804,5 +804,6 @@ func (rt *Router) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	rt.setAuthCookie(w, r, token)
+	noteAccessUserFor(r, u)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }

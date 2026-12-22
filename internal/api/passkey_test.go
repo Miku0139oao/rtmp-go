@@ -335,6 +335,19 @@ func TestPasskeyRegistrationAndLoginFlow(t *testing.T) {
 	if code, _, _ := e.do("GET", "/api/v1/auth/me", loginResp.Token, nil); code != http.StatusOK {
 		t.Fatalf("token from passkey login rejected: status %d", code)
 	}
+	// The successful Passkey login is attributed to alice in the access log.
+	waitUntil(t, 2*time.Second, "passkey login recorded in access log", func() bool {
+		var logResp accessLogResp
+		if code := e.doJSON("GET", "/api/v1/access-log?limit=20", e.adminTok, nil, &logResp); code != http.StatusOK {
+			return false
+		}
+		for _, en := range logResp.Entries {
+			if en.Path == "/api/v1/auth/passkey/login/finish" && en.Method == "POST" && en.Status == http.StatusOK && en.User == "alice" {
+				return true
+			}
+		}
+		return false
+	})
 	if got, err := e.db.GetPasskeyByID(t.Context(), passkeyID); err != nil || got.SignCount != 1 || got.LastUsedAt == nil || got.Flags != 0x05 {
 		t.Fatalf("passkey after hinted login: %+v err=%v", got, err)
 	}

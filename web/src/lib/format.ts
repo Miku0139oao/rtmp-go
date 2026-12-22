@@ -31,6 +31,15 @@ export function formatBytes(bytes: number): string {
   return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[idx]}`;
 }
 
+export function formatLatencyMs(ms: number): string {
+  if (!Number.isFinite(ms)) return '—';
+  const safe = Math.max(0, ms);
+  if (safe < 1000) {
+    return `${safe.toFixed(1)} ms`;
+  }
+  return `${(safe / 1000).toFixed(2)} s`;
+}
+
 export function formatUptime(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
   const h = Math.floor(total / 3600);
