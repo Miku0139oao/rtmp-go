@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
+	"strings"
 	"time"
 )
 
-// RelayTarget is an outbound relay destination for a stream key.
+// RelayTarget is a shared outbound relay destination owned by a user. It can be
+// bound to any number of stream keys through stream_key_relays.
 type RelayTarget struct {
 	ID           int64     `json:"id"`
-	StreamKeyID  int64     `json:"stream_key_id"`
+	UserID       int64     `json:"user_id"`
 	Platform     string    `json:"platform"`
 	Name         string    `json:"name"`
 	RTMPURL      string    `json:"rtmp_url"`
@@ -20,11 +23,14 @@ type RelayTarget struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-const relayCols = `id, stream_key_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at`
+const relayCols = `id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at`
+
+// relayColsRT is relayCols qualified with the "rt" alias for joined queries.
+const relayColsRT = `rt.id, rt.user_id, rt.platform, rt.name, rt.rtmp_url, rt.stream_secret, rt.is_enabled, rt.is_one_time, rt.created_at`
 
 func scanRelay(s interface{ Scan(...any) error }) (*RelayTarget, error) {
 	var r RelayTarget
-	if err := s.Scan(&r.ID, &r.StreamKeyID, &r.Platform, &r.Name, &r.RTMPURL, &r.StreamSecret, &r.IsEnabled, &r.IsOneTime, &r.CreatedAt); err != nil {
+	if err := s.Scan(&r.ID, &r.UserID, &r.Platform, &r.Name, &r.RTMPURL, &r.StreamSecret, &r.IsEnabled, &r.IsOneTime, &r.CreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -34,15 +40,42 @@ func scanRelay(s interface{ Scan(...any) error }) (*RelayTarget, error) {
 	return &r, nil
 }
 
-// CreateRelayTarget inserts a relay target.
+// CreateRelayTarget inserts a shared relay target owned by t.UserID.
 func (d *DB) CreateRelayTarget(ctx context.Context, t *RelayTarget) (*RelayTarget, error) {
 	res, err := d.sql.ExecContext(ctx,
-		`INSERT INTO relay_targets (stream_key_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.StreamKeyID, t.Platform, t.Name, t.RTMPURL, t.StreamSecret, t.IsEnabled, t.IsOneTime, now())
+		`INSERT INTO relay_targets (user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.UserID, t.Platform, t.Name, t.RTMPURL, t.StreamSecret, t.IsEnabled, t.IsOneTime, now())
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
+	return d.GetRelayTarget(ctx, id)
+}
+
+// CreateRelayTargetBound atomically inserts t (owned by t.UserID) and binds it
+// to streamKeyID in the same transaction.
+func (d *DB) CreateRelayTargetBound(ctx context.Context, t *RelayTarget, streamKeyID int64) (*RelayTarget, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	created := now()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO relay_targets (user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.UserID, t.Platform, t.Name, t.RTMPURL, t.StreamSecret, t.IsEnabled, t.IsOneTime, created)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO stream_key_relays (stream_key_id, relay_target_id, created_at) VALUES (?, ?, ?)`,
+		streamKeyID, id, created); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return d.GetRelayTarget(ctx, id)
 }
 
@@ -51,10 +84,17 @@ func (d *DB) GetRelayTarget(ctx context.Context, id int64) (*RelayTarget, error)
 	return scanRelay(d.sql.QueryRowContext(ctx, `SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, id))
 }
 
-// ListRelayTargetsByStreamKey returns all relay targets of a stream key in creation order.
-func (d *DB) ListRelayTargetsByStreamKey(ctx context.Context, streamKeyID int64) ([]RelayTarget, error) {
-	rows, err := d.sql.QueryContext(ctx,
-		`SELECT `+relayCols+` FROM relay_targets WHERE stream_key_id = ? ORDER BY id`, streamKeyID)
+// ListRelayTargets returns relay targets in creation order. When ownerID is
+// non-nil only that owner's targets are returned.
+func (d *DB) ListRelayTargets(ctx context.Context, ownerID *int64) ([]RelayTarget, error) {
+	q := `SELECT ` + relayCols + ` FROM relay_targets`
+	args := []any{}
+	if ownerID != nil {
+		q += ` WHERE user_id = ?`
+		args = append(args, *ownerID)
+	}
+	q += ` ORDER BY id`
+	rows, err := d.sql.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +110,33 @@ func (d *DB) ListRelayTargetsByStreamKey(ctx context.Context, streamKeyID int64)
 	return out, rows.Err()
 }
 
-// UpdateRelayTarget writes all mutable fields of an existing relay target.
+// ListRelayTargetsByStreamKey returns the relay targets bound to a stream key
+// in target-id order.
+func (d *DB) ListRelayTargetsByStreamKey(ctx context.Context, streamKeyID int64) ([]RelayTarget, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT `+relayColsRT+` FROM relay_targets rt
+		 JOIN stream_key_relays skr ON skr.relay_target_id = rt.id
+		 WHERE skr.stream_key_id = ?
+		 ORDER BY rt.id`, streamKeyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RelayTarget, 0)
+	for rows.Next() {
+		r, err := scanRelay(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// UpdateRelayTarget writes all mutable fields of an existing relay target,
+// including stream_secret. Bindings and ownership are untouched. API handlers
+// should prefer UpdateRelayTargetFields / SetRelayEnabled so a stale secret
+// read can never overwrite a one-time cleanup.
 func (d *DB) UpdateRelayTarget(ctx context.Context, t *RelayTarget) (*RelayTarget, error) {
 	res, err := d.sql.ExecContext(ctx,
 		`UPDATE relay_targets SET platform = ?, name = ?, rtmp_url = ?, stream_secret = ?, is_enabled = ?, is_one_time = ? WHERE id = ?`,
@@ -84,7 +150,45 @@ func (d *DB) UpdateRelayTarget(ctx context.Context, t *RelayTarget) (*RelayTarge
 	return d.GetRelayTarget(ctx, t.ID)
 }
 
-// DeleteRelayTarget removes a relay target.
+// UpdateRelayTargetFields writes the editable fields of an existing relay
+// target. stream_secret is only written when newSecret is non-empty; otherwise
+// the stored secret is left untouched. This keeps a stale read-modify-write
+// from resurrecting a one-time secret that ClearOneTimeSecrets just cleared.
+func (d *DB) UpdateRelayTargetFields(ctx context.Context, t *RelayTarget, newSecret string) (*RelayTarget, error) {
+	var res sql.Result
+	var err error
+	if newSecret != "" {
+		res, err = d.sql.ExecContext(ctx,
+			`UPDATE relay_targets SET platform = ?, name = ?, rtmp_url = ?, is_enabled = ?, is_one_time = ?, stream_secret = ? WHERE id = ?`,
+			t.Platform, t.Name, t.RTMPURL, t.IsEnabled, t.IsOneTime, newSecret, t.ID)
+	} else {
+		res, err = d.sql.ExecContext(ctx,
+			`UPDATE relay_targets SET platform = ?, name = ?, rtmp_url = ?, is_enabled = ?, is_one_time = ? WHERE id = ?`,
+			t.Platform, t.Name, t.RTMPURL, t.IsEnabled, t.IsOneTime, t.ID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return d.GetRelayTarget(ctx, t.ID)
+}
+
+// SetRelayEnabled toggles is_enabled without touching any other column, so a
+// target-level toggle cannot overwrite a concurrently cleared secret.
+func (d *DB) SetRelayEnabled(ctx context.Context, id int64, enabled bool) (*RelayTarget, error) {
+	res, err := d.sql.ExecContext(ctx, `UPDATE relay_targets SET is_enabled = ? WHERE id = ?`, enabled, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return d.GetRelayTarget(ctx, id)
+}
+
+// DeleteRelayTarget removes a relay target; its stream key bindings cascade.
 func (d *DB) DeleteRelayTarget(ctx context.Context, id int64) error {
 	res, err := d.sql.ExecContext(ctx, `DELETE FROM relay_targets WHERE id = ?`, id)
 	if err != nil {
@@ -96,55 +200,198 @@ func (d *DB) DeleteRelayTarget(ctx context.Context, id int64) error {
 	return nil
 }
 
-// ClearOneTimeSecrets clears the stored secret of one-time relay targets of a
-// stream key when a broadcast ends. startSecrets maps the target IDs that
-// already had a secret when the broadcast started to that secret.
+// BindRelayToStreamKey binds relayID to streamKeyID. Re-binding an existing
+// pair is a no-op (not an error).
+func (d *DB) BindRelayToStreamKey(ctx context.Context, streamKeyID, relayID int64) error {
+	_, err := d.sql.ExecContext(ctx,
+		`INSERT OR IGNORE INTO stream_key_relays (stream_key_id, relay_target_id, created_at) VALUES (?, ?, ?)`,
+		streamKeyID, relayID, now())
+	return err
+}
+
+// UnbindRelayFromStreamKey removes the binding between streamKeyID and
+// relayID. The relay target itself is kept. Returns ErrNotFound when the pair
+// was not bound.
+func (d *DB) UnbindRelayFromStreamKey(ctx context.Context, streamKeyID, relayID int64) error {
+	res, err := d.sql.ExecContext(ctx,
+		`DELETE FROM stream_key_relays WHERE stream_key_id = ? AND relay_target_id = ?`, streamKeyID, relayID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListStreamKeyIDsByRelayTarget returns the ids of all stream keys bound to a
+// relay target, sorted ascending.
+func (d *DB) ListStreamKeyIDsByRelayTarget(ctx context.Context, relayID int64) ([]int64, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT stream_key_id FROM stream_key_relays WHERE relay_target_id = ? ORDER BY stream_key_id`, relayID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ListRelayBindings returns every stream key binding grouped by relay target
+// id (each list sorted ascending). Targets without bindings are absent.
+func (d *DB) ListRelayBindings(ctx context.Context) (map[int64][]int64, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT relay_target_id, stream_key_id FROM stream_key_relays ORDER BY relay_target_id, stream_key_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64][]int64)
+	for rows.Next() {
+		var relayID, keyID int64
+		if err := rows.Scan(&relayID, &keyID); err != nil {
+			return nil, err
+		}
+		out[relayID] = append(out[relayID], keyID)
+	}
+	return out, rows.Err()
+}
+
+// ListStreamKeyIDsAffectedByUserDelete returns every stream key whose relay
+// configuration can change when userID is deleted: the user's own stream keys
+// plus every stream key (of any owner) bound to one of the user's relay
+// targets. Sorted ascending.
+func (d *DB) ListStreamKeyIDsAffectedByUserDelete(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT stream_key_id FROM stream_key_relays skr
+		JOIN relay_targets rt ON rt.id = skr.relay_target_id
+		WHERE rt.user_id = ?
+		UNION
+		SELECT id FROM stream_keys WHERE user_id = ?
+		ORDER BY 1`, userID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ClearOneTimeSecrets clears the stored secret of one-time relay targets used
+// by a broadcast of streamKeyID when that broadcast ends. Candidates are every
+// target currently bound to the key plus every target that already had a
+// secret when the broadcast started (startSecrets maps those target IDs to
+// that secret), so a shared target unbound during the broadcast is still
+// consumed. Targets bound to any key listed in keepLiveKeyIDs (other stream
+// keys that are still live) are skipped: a shared one-time secret stays in
+// place until the last live broadcast using it ends.
 //
 //   - had a secret at start, unchanged: cleared (it was used for this broadcast)
 //   - had a secret at start, rotated during the broadcast: kept (entered for the next one)
 //   - had no secret at start, given one during the broadcast: cleared (joined this broadcast)
 //
 // Returns the number of targets whose secret was cleared.
-func (d *DB) ClearOneTimeSecrets(ctx context.Context, streamKeyID int64, startSecrets map[int64]string) (int, error) {
+func (d *DB) ClearOneTimeSecrets(ctx context.Context, streamKeyID int64, startSecrets map[int64]string, keepLiveKeyIDs []int64) (int, error) {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Targets that must not be cleared because another bound stream key is
+	// still live and may be actively relaying with this secret.
+	keep := make(map[int64]struct{})
+	if len(keepLiveKeyIDs) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(keepLiveKeyIDs)), ",")
+		args := make([]any, len(keepLiveKeyIDs))
+		for i, id := range keepLiveKeyIDs {
+			args[i] = id
+		}
+		krows, err := tx.QueryContext(ctx,
+			`SELECT DISTINCT relay_target_id FROM stream_key_relays WHERE stream_key_id IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return 0, err
+		}
+		for krows.Next() {
+			var id int64
+			if err := krows.Scan(&id); err != nil {
+				krows.Close()
+				return 0, err
+			}
+			keep[id] = struct{}{}
+		}
+		if err := krows.Err(); err != nil {
+			krows.Close()
+			return 0, err
+		}
+		krows.Close()
+	}
+
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id, stream_secret FROM relay_targets WHERE stream_key_id = ? AND is_one_time = 1 AND stream_secret <> ''`,
-		streamKeyID)
+		`SELECT relay_target_id FROM stream_key_relays WHERE stream_key_id = ?`, streamKeyID)
 	if err != nil {
 		return 0, err
 	}
-	type pendingClear struct {
-		id     int64
-		secret string
-	}
-	var pending []pendingClear
+	candidates := make(map[int64]struct{}, len(startSecrets)+4)
 	for rows.Next() {
-		var p pendingClear
-		if err := rows.Scan(&p.id, &p.secret); err != nil {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		if prev, had := startSecrets[p.id]; had && prev != p.secret {
-			// Rotated during the broadcast: keep the new secret for the next one.
-			continue
-		}
-		pending = append(pending, p)
+		candidates[id] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return 0, err
 	}
 	rows.Close()
+	for id := range startSecrets {
+		candidates[id] = struct{}{}
+	}
+	ids := make([]int64, 0, len(candidates))
+	for id := range candidates {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
 	cleared := 0
-	for _, p := range pending {
+	for _, id := range ids {
+		if _, skip := keep[id]; skip {
+			continue
+		}
+		var isOneTime bool
+		var secret string
+		err := tx.QueryRowContext(ctx, `SELECT is_one_time, stream_secret FROM relay_targets WHERE id = ?`, id).Scan(&isOneTime, &secret)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		if !isOneTime || secret == "" {
+			continue
+		}
+		if prev, had := startSecrets[id]; had && prev != secret {
+			// Rotated during the broadcast: keep the new secret for the next one.
+			continue
+		}
 		res, err := tx.ExecContext(ctx,
-			`UPDATE relay_targets SET stream_secret = '' WHERE id = ? AND stream_secret = ?`, p.id, p.secret)
+			`UPDATE relay_targets SET stream_secret = '' WHERE id = ? AND stream_secret = ?`, id, secret)
 		if err != nil {
 			return 0, err
 		}

@@ -48,7 +48,7 @@ class StreamsStore {
 
   updateRelay(updated: Relay): void {
     this.items = this.items.map((stream) => {
-      if (stream.stream_key_id !== updated.stream_key_id) return stream;
+      if (!stream.relays.some((r) => r.id === updated.id)) return stream;
       const relays = stream.relays.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
       return { ...stream, relays };
     });

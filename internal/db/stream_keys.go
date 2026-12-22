@@ -38,8 +38,8 @@ type PublishAuth struct {
 
 const streamKeySelect = `
 SELECT sk.id, sk.user_id, u.username, sk.app_name, sk.stream_key, sk.title, sk.is_enabled, sk.created_at,
-       (SELECT COUNT(*) FROM relay_targets rt WHERE rt.stream_key_id = sk.id),
-       (SELECT COUNT(*) FROM relay_targets rt WHERE rt.stream_key_id = sk.id AND rt.is_enabled = 1)
+       (SELECT COUNT(*) FROM stream_key_relays skr WHERE skr.stream_key_id = sk.id),
+       (SELECT COUNT(*) FROM stream_key_relays skr JOIN relay_targets rt ON rt.id = skr.relay_target_id WHERE skr.stream_key_id = sk.id AND rt.is_enabled = 1)
 FROM stream_keys sk
 JOIN users u ON u.id = sk.user_id`
 
@@ -117,7 +117,8 @@ func (d *DB) UpdateStreamKey(ctx context.Context, k *StreamKey) (*StreamKey, err
 	return d.GetStreamKey(ctx, k.ID)
 }
 
-// DeleteStreamKey removes a stream key; relay targets cascade.
+// DeleteStreamKey removes a stream key; its relay bindings cascade while the
+// shared relay targets themselves are kept.
 func (d *DB) DeleteStreamKey(ctx context.Context, id int64) error {
 	res, err := d.sql.ExecContext(ctx, `DELETE FROM stream_keys WHERE id = ?`, id)
 	if err != nil {

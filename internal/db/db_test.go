@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -43,9 +44,9 @@ func TestUsersAndCascade(t *testing.T) {
 	if k.Username != "alice" || k.RelayCount != 0 {
 		t.Fatalf("unexpected stream key: %+v", k)
 	}
-	rt, err := d.CreateRelayTarget(ctx, &RelayTarget{StreamKeyID: k.ID, Platform: "youtube", Name: "YT", RTMPURL: "rtmp://a/live2", StreamSecret: "sec", IsEnabled: true})
+	rt, err := d.CreateRelayTargetBound(ctx, &RelayTarget{UserID: u.ID, Platform: "youtube", Name: "YT", RTMPURL: "rtmp://a/live2", StreamSecret: "sec", IsEnabled: true}, k.ID)
 	if err != nil {
-		t.Fatalf("CreateRelayTarget: %v", err)
+		t.Fatalf("CreateRelayTargetBound: %v", err)
 	}
 	k2, _ := d.GetStreamKey(ctx, k.ID)
 	if k2.RelayCount != 1 || k2.EnabledRelayCount != 1 {
@@ -264,13 +265,13 @@ func TestOneTimeRelayTargetsAndSecretCleanup(t *testing.T) {
 	}
 	mk := func(keyID int64, name, secret string, oneTime, enabled bool) *RelayTarget {
 		t.Helper()
-		rt, err := d.CreateRelayTarget(ctx, &RelayTarget{
-			StreamKeyID: keyID, Platform: "facebook", Name: name,
+		rt, err := d.CreateRelayTargetBound(ctx, &RelayTarget{
+			UserID: u.ID, Platform: "facebook", Name: name,
 			RTMPURL: "rtmps://live-api-s.facebook.com:443/rtmp", StreamSecret: secret,
 			IsEnabled: enabled, IsOneTime: oneTime,
-		})
+		}, keyID)
 		if err != nil {
-			t.Fatalf("CreateRelayTarget %s: %v", name, err)
+			t.Fatalf("CreateRelayTargetBound %s: %v", name, err)
 		}
 		return rt
 	}
@@ -299,7 +300,7 @@ func TestOneTimeRelayTargetsAndSecretCleanup(t *testing.T) {
 	cleared, err := d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{
 		used.ID:    "key-one",
 		rotated.ID: "old-key",
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ClearOneTimeSecrets: %v", err)
 	}
@@ -325,7 +326,7 @@ func TestOneTimeRelayTargetsAndSecretCleanup(t *testing.T) {
 
 	// Next broadcast: the rotated target's new secret was in use at start, so
 	// the end-of-broadcast cleanup consumes it.
-	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{rotated.ID: "new-key"})
+	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{rotated.ID: "new-key"}, nil)
 	if err != nil || cleared != 1 {
 		t.Fatalf("second ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
 	}
@@ -336,10 +337,366 @@ func TestOneTimeRelayTargetsAndSecretCleanup(t *testing.T) {
 	// A disabled one-time target with a secret is consumed as well; a nil
 	// start map treats every stored one-time secret as entered during the broadcast.
 	disabled := mk(k.ID, "disabled", "disabled-key", true, false)
-	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, nil)
+	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, nil, nil)
 	if err != nil || cleared != 1 {
 		t.Fatalf("nil-map ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
 	}
 	check(disabled.ID, "")
 	_ = disabled
+
+	// Shared one-time target bound to both keys: while k2 is still live the
+	// secret is kept; once no other bound key is live, a broadcast ending on k
+	// consumes it.
+	shared := mk(k.ID, "shared", "shared-key", true, true)
+	if err := d.BindRelayToStreamKey(ctx, k2.ID, shared.ID); err != nil {
+		t.Fatalf("BindRelayToStreamKey: %v", err)
+	}
+	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{shared.ID: "shared-key"}, []int64{k2.ID})
+	if err != nil || cleared != 0 {
+		t.Fatalf("shared keep-live ClearOneTimeSecrets = %d err=%v, want 0", cleared, err)
+	}
+	check(shared.ID, "shared-key")
+	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{shared.ID: "shared-key"}, nil)
+	if err != nil || cleared != 1 {
+		t.Fatalf("shared ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
+	}
+	check(shared.ID, "")
+
+	// A target unbound during the broadcast is still consumed when it was in
+	// the start-secrets snapshot (it was used by this broadcast).
+	unbound := mk(k.ID, "unbound", "unbound-key", true, true)
+	if err := d.UnbindRelayFromStreamKey(ctx, k.ID, unbound.ID); err != nil {
+		t.Fatalf("UnbindRelayFromStreamKey: %v", err)
+	}
+	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, map[int64]string{unbound.ID: "unbound-key"}, nil)
+	if err != nil || cleared != 1 {
+		t.Fatalf("unbound ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
+	}
+	check(unbound.ID, "")
+
+	// A target bound only to another key is not touched by k's cleanup.
+	onlyOther := mk(k2.ID, "only-other", "other-new", true, true)
+	cleared, err = d.ClearOneTimeSecrets(ctx, k.ID, nil, nil)
+	if err != nil || cleared != 0 {
+		t.Fatalf("other-key ClearOneTimeSecrets = %d err=%v, want 0", cleared, err)
+	}
+	check(onlyOther.ID, "other-new")
+
+	// Field-scoped helpers never rewrite an existing secret unless a non-empty
+	// new secret is supplied.
+	fields := mk(k.ID, "fields", "fields-key", true, true)
+	updated, err := d.UpdateRelayTargetFields(ctx, &RelayTarget{
+		ID: fields.ID, Platform: "facebook", Name: "fields renamed",
+		RTMPURL: fields.RTMPURL, IsEnabled: true, IsOneTime: true,
+	}, "")
+	if err != nil {
+		t.Fatalf("UpdateRelayTargetFields: %v", err)
+	}
+	if updated.Name != "fields renamed" || updated.StreamSecret != "fields-key" {
+		t.Fatalf("UpdateRelayTargetFields without secret = %+v", updated)
+	}
+	updated, err = d.SetRelayEnabled(ctx, fields.ID, false)
+	if err != nil {
+		t.Fatalf("SetRelayEnabled: %v", err)
+	}
+	if updated.IsEnabled || updated.Name != "fields renamed" || updated.StreamSecret != "fields-key" {
+		t.Fatalf("SetRelayEnabled = %+v", updated)
+	}
+	updated, err = d.UpdateRelayTargetFields(ctx, &RelayTarget{
+		ID: fields.ID, Platform: "facebook", Name: "fields renamed",
+		RTMPURL: fields.RTMPURL, IsEnabled: true, IsOneTime: true,
+	}, "fields-rotated")
+	if err != nil {
+		t.Fatalf("UpdateRelayTargetFields rotate: %v", err)
+	}
+	if updated.StreamSecret != "fields-rotated" {
+		t.Fatalf("UpdateRelayTargetFields rotate = %+v", updated)
+	}
+	// Deleting a user: the affected-key query covers both the user's own keys
+	// and stream keys of other users bound to the user's relay targets.
+	otherOwner, err := d.CreateUser(ctx, "carol", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser carol: %v", err)
+	}
+	carolKey, err := d.CreateStreamKey(ctx, otherOwner.ID, "live", "carol-key", "Carol", true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey carol: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, carolKey.ID, fields.ID); err != nil {
+		t.Fatalf("bind carol key: %v", err)
+	}
+	affected, err := d.ListStreamKeyIDsAffectedByUserDelete(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("ListStreamKeyIDsAffectedByUserDelete: %v", err)
+	}
+	want := map[int64]bool{k.ID: true, k2.ID: true, carolKey.ID: true}
+	if len(affected) != len(want) {
+		t.Fatalf("affected keys = %v, want %v", affected, want)
+	}
+	for _, id := range affected {
+		if !want[id] {
+			t.Fatalf("affected keys = %v, want %v", affected, want)
+		}
+	}
+}
+
+func TestSharedRelayTargetsBindings(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k1, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "One", true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey: %v", err)
+	}
+	k2, err := d.CreateStreamKey(ctx, u.ID, "live", "key-2", "Two", true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey 2: %v", err)
+	}
+
+	t1, err := d.CreateRelayTargetBound(ctx, &RelayTarget{
+		UserID: u.ID, Platform: "youtube", Name: "Shared YT",
+		RTMPURL: "rtmp://a/live2", StreamSecret: "secret", IsEnabled: true,
+	}, k1.ID)
+	if err != nil {
+		t.Fatalf("CreateRelayTargetBound: %v", err)
+	}
+	if t1.UserID != u.ID {
+		t.Fatalf("target owner = %d, want %d", t1.UserID, u.ID)
+	}
+	// Binding is idempotent.
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, t1.ID); err != nil {
+		t.Fatalf("re-bind: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k2.ID, t1.ID); err != nil {
+		t.Fatalf("bind k2: %v", err)
+	}
+	// Binding a non-existent key/target fails via FK.
+	if err := d.BindRelayToStreamKey(ctx, 9999, t1.ID); err == nil {
+		t.Fatal("bind to missing stream key succeeded")
+	}
+
+	bound1, err := d.ListRelayTargetsByStreamKey(ctx, k1.ID)
+	if err != nil || len(bound1) != 1 || bound1[0].ID != t1.ID {
+		t.Fatalf("k1 targets = %+v err=%v", bound1, err)
+	}
+	bound2, err := d.ListRelayTargetsByStreamKey(ctx, k2.ID)
+	if err != nil || len(bound2) != 1 || bound2[0].ID != t1.ID {
+		t.Fatalf("k2 targets = %+v err=%v", bound2, err)
+	}
+	ids, err := d.ListStreamKeyIDsByRelayTarget(ctx, t1.ID)
+	if err != nil || len(ids) != 2 || ids[0] != k1.ID || ids[1] != k2.ID {
+		t.Fatalf("bound key ids = %v err=%v", ids, err)
+	}
+	bindings, err := d.ListRelayBindings(ctx)
+	if err != nil || len(bindings[t1.ID]) != 2 {
+		t.Fatalf("bindings = %v err=%v", bindings, err)
+	}
+	got1, _ := d.GetStreamKey(ctx, k1.ID)
+	got2, _ := d.GetStreamKey(ctx, k2.ID)
+	if got1.RelayCount != 1 || got1.EnabledRelayCount != 1 || got2.RelayCount != 1 || got2.EnabledRelayCount != 1 {
+		t.Fatalf("relay counts k1=%d/%d k2=%d/%d", got1.RelayCount, got1.EnabledRelayCount, got2.RelayCount, got2.EnabledRelayCount)
+	}
+	all, err := d.ListRelayTargets(ctx, &u.ID)
+	if err != nil || len(all) != 1 || all[0].ID != t1.ID {
+		t.Fatalf("library = %+v err=%v", all, err)
+	}
+
+	// Unbinding removes only that key's binding; the shared target remains.
+	if err := d.UnbindRelayFromStreamKey(ctx, k1.ID, t1.ID); err != nil {
+		t.Fatalf("unbind k1: %v", err)
+	}
+	if err := d.UnbindRelayFromStreamKey(ctx, k1.ID, t1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second unbind err = %v, want ErrNotFound", err)
+	}
+	bound1, _ = d.ListRelayTargetsByStreamKey(ctx, k1.ID)
+	bound2, _ = d.ListRelayTargetsByStreamKey(ctx, k2.ID)
+	if len(bound1) != 0 || len(bound2) != 1 {
+		t.Fatalf("after unbind k1=%d k2=%d", len(bound1), len(bound2))
+	}
+	got1, _ = d.GetStreamKey(ctx, k1.ID)
+	if got1.RelayCount != 0 {
+		t.Fatalf("k1 relay count after unbind = %d", got1.RelayCount)
+	}
+
+	// Deleting a stream key removes its bindings but keeps the shared target.
+	if err := d.DeleteStreamKey(ctx, k2.ID); err != nil {
+		t.Fatalf("DeleteStreamKey: %v", err)
+	}
+	if _, err := d.GetRelayTarget(ctx, t1.ID); err != nil {
+		t.Fatalf("shared target removed with stream key: %v", err)
+	}
+	ids, _ = d.ListStreamKeyIDsByRelayTarget(ctx, t1.ID)
+	if len(ids) != 0 {
+		t.Fatalf("bindings survived stream key delete: %v", ids)
+	}
+
+	// Deleting the owner removes the shared target.
+	if err := d.DeleteUser(ctx, u.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	if _, err := d.GetRelayTarget(ctx, t1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("target survived user delete: %v", err)
+	}
+}
+
+func TestMigrationV4ToV5SharedRelays(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v4.db")
+
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 4`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES
+  (1, 'alice', 'h', 'user', 1),
+  (2, 'bob', 'h', 'user', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled) VALUES
+  (1, 1, 'live', 'sk_alice', 'Alice', 1),
+  (2, 2, 'live', 'sk_bob', 'Bob', 1);
+INSERT INTO relay_targets (id, stream_key_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time) VALUES
+  (10, 1, 'youtube', 'YT', 'rtmp://a.rtmp.youtube.com/live2', 'yt-secret', 1, 0),
+  (11, 2, 'facebook', 'FB', 'rtmps://live-api-s.facebook.com:443/rtmp/', '', 1, 1),
+  (12, 2, 'twitch', 'Deleted', 'rtmp://live.twitch.tv/app', 'gone', 1, 0);
+DELETE FROM relay_targets WHERE id = 12;
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v4 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
+		t.Fatalf("user_version = %d err=%v, want 5", version, err)
+	}
+
+	yt, err := d.GetRelayTarget(ctx, 10)
+	if err != nil {
+		t.Fatalf("GetRelayTarget 10: %v", err)
+	}
+	if yt.UserID != 1 || yt.Platform != "youtube" || yt.Name != "YT" || yt.StreamSecret != "yt-secret" || !yt.IsEnabled || yt.IsOneTime {
+		t.Fatalf("migrated yt target = %+v", yt)
+	}
+	fb, err := d.GetRelayTarget(ctx, 11)
+	if err != nil {
+		t.Fatalf("GetRelayTarget 11: %v", err)
+	}
+	if fb.UserID != 2 || fb.Platform != "facebook" || fb.StreamSecret != "" || !fb.IsOneTime {
+		t.Fatalf("migrated fb target = %+v", fb)
+	}
+	k1Targets, err := d.ListRelayTargetsByStreamKey(ctx, 1)
+	if err != nil || len(k1Targets) != 1 || k1Targets[0].ID != 10 {
+		t.Fatalf("migrated k1 bindings = %+v err=%v", k1Targets, err)
+	}
+	k2Targets, err := d.ListRelayTargetsByStreamKey(ctx, 2)
+	if err != nil || len(k2Targets) != 1 || k2Targets[0].ID != 11 {
+		t.Fatalf("migrated k2 bindings = %+v err=%v", k2Targets, err)
+	}
+	// The migrated schema supports new shared bindings.
+	if err := d.BindRelayToStreamKey(ctx, 2, 10); err != nil {
+		t.Fatalf("bind after migration: %v", err)
+	}
+	ids, _ := d.ListStreamKeyIDsByRelayTarget(ctx, 10)
+	if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("bindings after migration = %v", ids)
+	}
+	// The old stream_key_id column must be gone (rebuilt table).
+	if _, err := d.sql.Exec(`SELECT stream_key_id FROM relay_targets LIMIT 1`); err == nil {
+		t.Fatal("legacy stream_key_id column still present after migration")
+	}
+	// The AUTOINCREMENT high-water mark survives the table rebuild: id 12 was
+	// deleted before the upgrade, so the next target must not reuse it.
+	next, err := d.CreateRelayTarget(ctx, &RelayTarget{
+		UserID: 1, Platform: "custom", Name: "After", RTMPURL: "rtmp://example.com/live",
+		StreamSecret: "s", IsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget after migration: %v", err)
+	}
+	if next.ID <= 12 {
+		t.Fatalf("next relay id = %d, want > 12 (high-water mark lost)", next.ID)
+	}
+}
+
+func TestMigrationV4ToV5SkipsOrphanRelayRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v4-orphan.db")
+
+	// Open without foreign_keys so an orphan row (a relay target whose stream
+	// key no longer exists, e.g. from an out-of-band edit with FK off) can be
+	// seeded, mimicking a restored/hand-edited v4 database.
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	raw.SetMaxOpenConns(1)
+	for i := 0; i < 4; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 4`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'alice', 'h', 'user', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled) VALUES (1, 1, 'live', 'sk_alice', 'Alice', 1);
+INSERT INTO relay_targets (id, stream_key_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time) VALUES
+  (1, 1, 'youtube', 'YT', 'rtmp://a.rtmp.youtube.com/live2', 'yt-secret', 1, 0),
+  (2, 999, 'custom', 'Orphan', 'rtmp://example.com/live', 'orphan-secret', 1, 0);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v4 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db with orphan relay row: %v", err)
+	}
+	defer d.Close()
+
+	list, err := d.ListRelayTargets(ctx, nil)
+	if err != nil || len(list) != 1 || list[0].ID != 1 {
+		t.Fatalf("migrated targets = %+v err=%v, want only id 1", list, err)
+	}
+	bindings, err := d.ListRelayBindings(ctx)
+	if err != nil || len(bindings) != 1 || len(bindings[1]) != 1 || bindings[1][0] != 1 {
+		t.Fatalf("migrated bindings = %v err=%v", bindings, err)
+	}
+	got, err := d.GetStreamKey(ctx, 1)
+	if err != nil || got.RelayCount != 1 {
+		t.Fatalf("stream key after orphan migration = %+v err=%v", got, err)
+	}
+	// The deleted/skipped id 2 keeps its sequence slot: the next target is 3.
+	next, err := d.CreateRelayTarget(ctx, &RelayTarget{
+		UserID: 1, Platform: "custom", Name: "After", RTMPURL: "rtmp://example.com/live",
+		StreamSecret: "s", IsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget after orphan migration: %v", err)
+	}
+	if next.ID <= 2 {
+		t.Fatalf("next relay id = %d, want > 2", next.ID)
+	}
 }

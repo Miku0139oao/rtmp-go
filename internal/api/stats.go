@@ -13,6 +13,13 @@ type StreamSample struct {
 	FPS         float64
 }
 
+// relaySampleKey identifies one relay worker: shared relay targets run one
+// worker per live bound stream key, so samples must be kept per (key, target).
+type relaySampleKey struct {
+	streamKeyID int64
+	targetID    int64
+}
+
 // StatsEngine converts hub/relay cumulative counters into per-second bitrates
 // and FPS values. Tick is called once per second by the router's stats loop.
 type StatsEngine struct {
@@ -23,9 +30,9 @@ type StatsEngine struct {
 	lastTick         time.Time
 	prevStreamBytes  map[uint64]uint64
 	prevStreamFrames map[uint64]uint64
-	prevRelayBytes   map[int64]uint64
+	prevRelayBytes   map[relaySampleKey]uint64
 	streamSamples    map[uint64]StreamSample
-	relaySamples     map[int64]float64
+	relaySamples     map[relaySampleKey]float64
 }
 
 // NewStatsEngine creates a StatsEngine.
@@ -35,9 +42,9 @@ func NewStatsEngine(hub *rtmp.Hub, relays *rtmp.RelayManager) *StatsEngine {
 		relays:           relays,
 		prevStreamBytes:  make(map[uint64]uint64),
 		prevStreamFrames: make(map[uint64]uint64),
-		prevRelayBytes:   make(map[int64]uint64),
+		prevRelayBytes:   make(map[relaySampleKey]uint64),
 		streamSamples:    make(map[uint64]StreamSample),
-		relaySamples:     make(map[int64]float64),
+		relaySamples:     make(map[relaySampleKey]float64),
 	}
 }
 
@@ -84,19 +91,20 @@ func (e *StatsEngine) Tick(now time.Time) {
 		}
 	}
 
-	relaySamples := make(map[int64]float64)
-	prevRelay := make(map[int64]uint64)
-	for _, list := range e.relays.AllSnapshots() {
+	relaySamples := make(map[relaySampleKey]float64)
+	prevRelay := make(map[relaySampleKey]uint64)
+	for streamKeyID, list := range e.relays.AllSnapshots() {
 		for _, r := range list {
-			prevRelay[r.TargetID] = r.BytesSent
-			if prev, ok := e.prevRelayBytes[r.TargetID]; ok {
+			k := relaySampleKey{streamKeyID: streamKeyID, targetID: r.TargetID}
+			prevRelay[k] = r.BytesSent
+			if prev, ok := e.prevRelayBytes[k]; ok {
 				dBytes := uint64(0)
 				if r.BytesSent >= prev {
 					dBytes = r.BytesSent - prev
 				}
-				relaySamples[r.TargetID] = float64(dBytes) * 8 / 1000 / dt
+				relaySamples[k] = float64(dBytes) * 8 / 1000 / dt
 			} else {
-				relaySamples[r.TargetID] = 0
+				relaySamples[k] = 0
 			}
 		}
 	}
@@ -117,10 +125,11 @@ func (e *StatsEngine) Stream(id uint64) (StreamSample, bool) {
 	return s, ok
 }
 
-// Relay returns the latest bitrate (kbps) for a relay target ID.
-func (e *StatsEngine) Relay(targetID int64) (float64, bool) {
+// Relay returns the latest bitrate (kbps) for the relay worker of targetID in
+// streamKeyID's live session.
+func (e *StatsEngine) Relay(streamKeyID, targetID int64) (float64, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	v, ok := e.relaySamples[targetID]
+	v, ok := e.relaySamples[relaySampleKey{streamKeyID: streamKeyID, targetID: targetID}]
 	return v, ok
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -151,6 +152,11 @@ func num(t *testing.T, m map[string]any, key string) float64 {
 		t.Fatalf("field %q is not a number in %v", key, m)
 	}
 	return v
+}
+
+func numI(t *testing.T, m map[string]any, key string) int64 {
+	t.Helper()
+	return int64(num(t, m, key))
 }
 
 func str(t *testing.T, m map[string]any, key string) string {
@@ -466,6 +472,16 @@ func TestStreamKeyOwnershipAndRelaySecrets(t *testing.T) {
 	if relay["state"] != "offline" || relay["is_enabled"] != true {
 		t.Fatalf("offline relay state = %v enabled=%v", relay["state"], relay["is_enabled"])
 	}
+	if _, hasOld := relay["stream_key_id"]; hasOld {
+		t.Fatalf("relay view still has stream_key_id: %v", relay)
+	}
+	if numI(t, relay, "user_id") != e.alice.ID {
+		t.Fatalf("relay owner = %v, want alice", relay["user_id"])
+	}
+	boundIDs := relay["bound_stream_key_ids"].([]any)
+	if len(boundIDs) != 1 || int64(boundIDs[0].(float64)) != k1ID {
+		t.Fatalf("relay bound_stream_key_ids = %v, want [%d]", boundIDs, k1ID)
+	}
 
 	// List is masked; reveal endpoint returns the full secret to owner/admin only.
 	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, nil)
@@ -556,13 +572,33 @@ func TestStreamKeyOwnershipAndRelaySecrets(t *testing.T) {
 		t.Fatalf("admin deletes relay: status %d", status)
 	}
 
-	// Delete key cascades relays.
+	// Deleting a stream key removes its relay bindings but keeps the shared
+	// relay targets in the owner's library.
 	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID), e.aliceTok, nil); status != http.StatusOK {
 		t.Fatalf("delete stream key: status %d", status)
 	}
-	if status, _, _ := e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.aliceTok, nil); status != http.StatusNotFound {
-		t.Fatalf("relay survived stream key delete: status %d, want 404", status)
+	if status, _, _ := e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("shared relay after stream key delete: status %d, want 200", status)
 	}
+	status, m, _ = e.do("GET", "/api/v1/relays", e.aliceTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("alice library status = %d", status)
+	}
+	lib := m["relays"].([]any)
+	if len(lib) != 2 {
+		t.Fatalf("alice library = %d targets, want 2", len(lib))
+	}
+	for _, rv := range lib {
+		rm := rv.(map[string]any)
+		if len(rm["bound_stream_key_ids"].([]any)) != 0 {
+			t.Fatalf("target still bound after stream key delete: %v", rm)
+		}
+	}
+	status, m, _ = e.do("GET", "/api/v1/relays", e.bobTok, nil)
+	if status != http.StatusOK || len(m["relays"].([]any)) != 0 {
+		t.Fatalf("bob library = %v, want empty", m)
+	}
+	_ = relay2ID
 	// k2 still exists; owner-scoped update works.
 	status, m, _ = e.do("PUT", "/api/v1/stream-keys/"+itoa(k2ID), e.aliceTok, map[string]any{"title": "Renamed", "is_enabled": false})
 	if status != http.StatusOK || m["stream_key"].(map[string]any)["title"] != "Renamed" || m["stream_key"].(map[string]any)["is_enabled"] != false {
@@ -918,6 +954,297 @@ func TestStreamsHotRelayControlsWebSocketAndFLV(t *testing.T) {
 func uitoa(n uint64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+func TestSharedRelayTargetsBindAndUnbind(t *testing.T) {
+	e := newTestEnv(t)
+	k1 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_key_1", "title": "Key One"})
+	k2 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_key_2", "title": "Key Two"})
+	kb := createKey(t, e, e.bobTok, map[string]any{"app_name": "live", "stream_key": "bob_key_1", "title": "Bob Key"})
+	k1ID, k2ID, kbID := int64(num(t, k1, "id")), int64(num(t, k2, "id")), int64(num(t, kb, "id"))
+
+	// Alice creates a relay on k1; it is owned by Alice and bound to k1 only.
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Shared YT", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "stream_secret": "yt-secret-abcd",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create shared relay: status %d body %v", status, m)
+	}
+	relay := m["relay"].(map[string]any)
+	relayID := int64(num(t, relay, "id"))
+	if numI(t, relay, "user_id") != e.alice.ID {
+		t.Fatalf("relay owner = %v, want alice", relay["user_id"])
+	}
+	boundIDs := func(relay map[string]any) []int64 {
+		t.Helper()
+		raw := relay["bound_stream_key_ids"].([]any)
+		out := make([]int64, 0, len(raw))
+		for _, v := range raw {
+			out = append(out, int64(v.(float64)))
+		}
+		return out
+	}
+	if ids := boundIDs(relay); len(ids) != 1 || ids[0] != k1ID {
+		t.Fatalf("initial bound ids = %v, want [%d]", ids, k1ID)
+	}
+
+	// Bind the same shared target to k2; repeating a bind is idempotent.
+	status, m, _ = e.do("PUT", "/api/v1/stream-keys/"+itoa(k2ID)+"/relays/"+itoa(relayID), e.aliceTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("bind k2: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 2 || ids[0] != k1ID || ids[1] != k2ID {
+		t.Fatalf("bound ids after binding k2 = %v, want [%d %d]", ids, k1ID, k2ID)
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("idempotent bind status = %d, want 200", status)
+	}
+
+	// Both keys list the shared target with both bound ids.
+	for _, kid := range []int64{k1ID, k2ID} {
+		status, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(kid)+"/relays", e.aliceTok, nil)
+		if status != http.StatusOK {
+			t.Fatalf("list k%d relays status = %d", kid, status)
+		}
+		list := m["relays"].([]any)
+		if len(list) != 1 || int64(num(t, list[0].(map[string]any), "id")) != relayID {
+			t.Fatalf("k%d relays = %v", kid, list)
+		}
+		if ids := boundIDs(list[0].(map[string]any)); len(ids) != 2 {
+			t.Fatalf("k%d bound ids = %v", kid, ids)
+		}
+	}
+	// Relay counts on both keys reflect the shared binding.
+	_, m, _ = e.do("GET", "/api/v1/stream-keys", e.aliceTok, nil)
+	for _, kv := range m["stream_keys"].([]any) {
+		km := kv.(map[string]any)
+		if num(t, km, "relay_count") != 1 || num(t, km, "enabled_relay_count") != 1 {
+			t.Fatalf("key relay counts = %v", km)
+		}
+	}
+
+	// Bob cannot see Alice's library or bind her target; Alice's key is hidden.
+	if status, m, _ := e.do("GET", "/api/v1/relays", e.bobTok, nil); status != http.StatusOK || len(m["relays"].([]any)) != 0 {
+		t.Fatalf("bob library = %v, want empty", m)
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(kbID)+"/relays/"+itoa(relayID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob binds alice relay to bob key: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob binds relay to alice key: status %d, want 404", status)
+	}
+	// Bob creates his own relay; Bob cannot bind his relay to Alice's key.
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(kbID)+"/relays", e.bobTok, map[string]any{
+		"platform": "custom", "name": "Bob Relay", "rtmp_url": "rtmp://bob.example/live", "stream_secret": "bob-secret-1234",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("bob create relay: status %d body %v", status, m)
+	}
+	bobRelay := m["relay"].(map[string]any)
+	bobRelayID := int64(num(t, bobRelay, "id"))
+	if numI(t, bobRelay, "user_id") != e.bob.ID {
+		t.Fatalf("bob relay owner = %v", bobRelay["user_id"])
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(bobRelayID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob binds own relay to alice key: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob unbinds alice key relay: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob reveals alice secret: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(relayID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob deletes alice relay: status %d, want 404", status)
+	}
+
+	// Admin sees both targets and can bind Alice's target to their own key.
+	status, m, _ = e.do("GET", "/api/v1/relays", e.adminTok, nil)
+	if status != http.StatusOK || len(m["relays"].([]any)) != 2 {
+		t.Fatalf("admin library = %v", m)
+	}
+	adminKey := createKey(t, e, e.adminTok, map[string]any{"app_name": "live", "stream_key": "admin_key_1", "title": "Admin Key"})
+	adminKeyID := int64(num(t, adminKey, "id"))
+	status, m, _ = e.do("PUT", "/api/v1/stream-keys/"+itoa(adminKeyID)+"/relays/"+itoa(relayID), e.adminTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("admin binds alice relay: status %d body %v", status, m)
+	}
+	if ids := boundIDs(m["relay"].(map[string]any)); len(ids) != 3 || ids[0] != k1ID || ids[1] != k2ID || ids[2] != adminKeyID {
+		t.Fatalf("bound ids after admin bind = %v", ids)
+	}
+	// A relay created by an admin on Alice's key belongs to Alice's library.
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.adminTok, map[string]any{
+		"platform": "twitch", "name": "Admin-made", "rtmp_url": "rtmp://live.twitch.tv/app", "stream_secret": "twitch-secret-9999",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("admin creates relay on alice key: status %d body %v", status, m)
+	}
+	adminMade := m["relay"].(map[string]any)
+	adminMadeID := int64(num(t, adminMade, "id"))
+	if numI(t, adminMade, "user_id") != e.alice.ID {
+		t.Fatalf("admin-made relay owner = %v, want alice", adminMade["user_id"])
+	}
+
+	// Editing the shared target updates the view on every bound key.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.aliceTok, map[string]any{"name": "Shared YT Renamed"})
+	if status != http.StatusOK || m["relay"].(map[string]any)["name"] != "Shared YT Renamed" {
+		t.Fatalf("update shared relay: status %d body %v", status, m)
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(k2ID)+"/relays", e.aliceTok, nil)
+	if m["relays"].([]any)[0].(map[string]any)["name"] != "Shared YT Renamed" {
+		t.Fatalf("k2 relays after shared edit = %v", m["relays"])
+	}
+
+	// Unbind from k1 only: k1 keeps its other relay, k2 keeps the shared target.
+	status, m, _ = e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil)
+	if status != http.StatusOK || m["ok"] != true {
+		t.Fatalf("unbind k1: status %d body %v", status, m)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusNotFound {
+		t.Fatalf("second unbind status = %d, want 404", status)
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, nil)
+	if list := m["relays"].([]any); len(list) != 1 || int64(num(t, list[0].(map[string]any), "id")) != adminMadeID {
+		t.Fatalf("k1 relays after unbind = %v", list)
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(k2ID)+"/relays", e.aliceTok, nil)
+	if list := m["relays"].([]any); len(list) != 1 || int64(num(t, list[0].(map[string]any), "id")) != relayID {
+		t.Fatalf("k2 relays after unbind = %v", list)
+	}
+	// Target stays in the library, now bound only to k2 and admin's key.
+	_, m, _ = e.do("GET", "/api/v1/relays", e.aliceTok, nil)
+	var libRelay map[string]any
+	for _, rv := range m["relays"].([]any) {
+		rm := rv.(map[string]any)
+		if int64(num(t, rm, "id")) == relayID {
+			libRelay = rm
+		}
+	}
+	if libRelay == nil {
+		t.Fatalf("unbound shared target missing from library: %v", m["relays"])
+	}
+	if ids := boundIDs(libRelay); len(ids) != 2 || ids[0] != k2ID || ids[1] != adminKeyID {
+		t.Fatalf("library bound ids = %v, want [%d %d]", ids, k2ID, adminKeyID)
+	}
+
+	// Deleting the shared target removes it from every key and the library.
+	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("delete shared relay: status %d", status)
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(k2ID)+"/relays", e.aliceTok, nil)
+	if len(m["relays"].([]any)) != 0 {
+		t.Fatalf("k2 relays after delete = %v", m["relays"])
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(adminKeyID)+"/relays", e.adminTok, nil)
+	if len(m["relays"].([]any)) != 0 {
+		t.Fatalf("admin key relays after delete = %v", m["relays"])
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(adminMadeID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob deletes alice relay: status %d, want 404", status)
+	}
+}
+
+func TestSharedRelayLiveHotSync(t *testing.T) {
+	e := newTestEnv(t)
+	mock := newMockTarget(t)
+	k1 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_hot_1", "title": "Hot 1"})
+	k2 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_hot_2", "title": "Hot 2"})
+	k1ID, k2ID := int64(num(t, k1, "id")), int64(num(t, k2, "id"))
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Shared Live", "rtmp_url": "rtmp://" + mock.addr + "/live", "stream_secret": "mockShared", "is_enabled": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create shared relay: status %d body %v", status, m)
+	}
+	relayID := int64(num(t, m["relay"].(map[string]any), "id"))
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k2ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("bind k2: status %d", status)
+	}
+
+	// Register two simultaneous publishers, one per bound key, and start relay
+	// sessions exactly like the ingest lifecycle does.
+	stream1, _ := e.hub.Register(rtmp.PublishInfo{StreamKeyID: k1ID, UserID: e.alice.ID, Username: "alice", App: "live", StreamKey: "alice_hot_1", Title: "Hot 1", RemoteAddr: "127.0.0.1:5001"}, func() {})
+	stream2, _ := e.hub.Register(rtmp.PublishInfo{StreamKeyID: k2ID, UserID: e.alice.ID, Username: "alice", App: "live", StreamKey: "alice_hot_2", Title: "Hot 2", RemoteAddr: "127.0.0.1:5002"}, func() {})
+	defer func() {
+		e.relays.StopStream(stream1)
+		e.relays.StopStream(stream2)
+		e.hub.Unregister(stream1)
+		e.hub.Unregister(stream2)
+	}()
+	seedMedia := func(s *rtmp.Stream) {
+		meta, _ := rtmp.EncodeAMF0("onMetaData", rtmp.ECMAArray{"width": float64(1280), "height": float64(720), "videocodecid": float64(7), "audiocodecid": float64(10)})
+		e.hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgDataAMF0, Payload: meta})
+		e.hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}, IsSeqHeader: true})
+		e.hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgAudio, Payload: []byte{0xAF, 0x00, 0x12, 0x10}, IsSeqHeader: true})
+		e.hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: append([]byte{0x27, 0x01, 0x00, 0x00, 0x00}, bytes.Repeat([]byte{0x11}, 500)...)})
+	}
+	seedMedia(stream1)
+	seedMedia(stream2)
+	startSession := func(s *rtmp.Stream, keyID int64) {
+		e.relays.StartStream(s, func() []rtmp.RelayTargetConfig {
+			return []rtmp.RelayTargetConfig{{
+				ID: relayID, StreamKeyID: keyID, Platform: "youtube", Name: "Shared Live",
+				RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockShared", Enabled: true,
+			}}
+		})
+	}
+	startSession(stream1, k1ID)
+	startSession(stream2, k2ID)
+	waitUntil(t, 3*time.Second, "both keys relay to mock", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 1 && len(e.relays.Snapshot(k2ID)) == 1
+	})
+
+	// Disabling the shared target hot-stops the worker on both live keys.
+	if status, _, _ := e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": false}); status != http.StatusOK {
+		t.Fatalf("toggle off status = %d", status)
+	}
+	waitUntil(t, 2*time.Second, "workers stopped on both keys", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 0 && len(e.relays.Snapshot(k2ID)) == 0
+	})
+	// Re-enabling hot-starts a worker on both live keys.
+	if status, _, _ := e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": true}); status != http.StatusOK {
+		t.Fatalf("toggle on status = %d", status)
+	}
+	waitUntil(t, 3*time.Second, "workers restarted on both keys", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 1 && len(e.relays.Snapshot(k2ID)) == 1
+	})
+	// Restart applies to every live worker of the shared target.
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/restart", e.aliceTok, nil)
+	if status != http.StatusOK || m["restarted"] != true {
+		t.Fatalf("restart shared relay: status %d body %v", status, m)
+	}
+	// Unbinding from k1 stops only k1's worker.
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("unbind k1 status = %d", status)
+	}
+	waitUntil(t, 2*time.Second, "k1 worker removed", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 0 && len(e.relays.Snapshot(k2ID)) == 1
+	})
+	_, m, _ = e.do("GET", "/api/v1/streams", e.aliceTok, nil)
+	for _, sv := range m["streams"].([]any) {
+		sm := sv.(map[string]any)
+		relays := sm["relays"].([]any)
+		if int64(num(t, sm, "stream_key_id")) == k1ID && len(relays) != 0 {
+			t.Fatalf("k1 live relays after unbind = %v", relays)
+		}
+		if int64(num(t, sm, "stream_key_id")) == k2ID && len(relays) != 1 {
+			t.Fatalf("k2 live relays after k1 unbind = %v", relays)
+		}
+	}
+	// Re-binding to k1 while live hot-adds the worker back.
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("re-bind k1 status = %d", status)
+	}
+	waitUntil(t, 3*time.Second, "k1 worker re-added", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 1 && len(e.relays.Snapshot(k2ID)) == 1
+	})
+	// Deleting the shared target stops workers on both keys.
+	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("delete shared relay status = %d", status)
+	}
+	waitUntil(t, 2*time.Second, "workers stopped after delete", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 0 && len(e.relays.Snapshot(k2ID)) == 0
+	})
 }
 
 func TestAuthCSRFAndTokenHardening(t *testing.T) {
@@ -1289,5 +1616,158 @@ func TestServerInfoReportsLiveRTMPSState(t *testing.T) {
 	active.Store(true)
 	if m := get(); m["rtmps_enabled"] != true || m["rtmp_enabled"] != false {
 		t.Fatalf("server-info after RTMPS active = %v", m)
+	}
+}
+
+func TestRelayUpdateAndTogglePreserveClearedOneTimeSecret(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+	key := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_ot_key", "title": "One-time"})
+	keyID := int64(num(t, key, "id"))
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(keyID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "facebook", "name": "FB One-time",
+		"rtmp_url": "rtmps://live-api-s.facebook.com:443/rtmp/", "stream_secret": "ot-secret", "is_one_time": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create one-time relay: status %d body %v", status, m)
+	}
+	relayID := int64(num(t, m["relay"].(map[string]any), "id"))
+
+	// Simulate the end-of-broadcast cleanup clearing the consumed secret.
+	cleared, err := e.db.ClearOneTimeSecrets(ctx, keyID, map[int64]string{relayID: "ot-secret"}, nil)
+	if err != nil || cleared != 1 {
+		t.Fatalf("ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
+	}
+
+	// Renaming and toggling must not write the stale secret back.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.aliceTok, map[string]any{"name": "FB Renamed"})
+	if status != http.StatusOK || m["relay"].(map[string]any)["state"] != rtmp.RelayStateAwaitingSecret {
+		t.Fatalf("rename one-time relay: status %d body %v", status, m)
+	}
+	got, err := e.db.GetRelayTarget(ctx, relayID)
+	if err != nil || got.Name != "FB Renamed" || got.StreamSecret != "" {
+		t.Fatalf("after rename target = %+v err=%v, want empty secret", got, err)
+	}
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": false})
+	if status != http.StatusOK {
+		t.Fatalf("toggle off: status %d body %v", status, m)
+	}
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": true})
+	if status != http.StatusOK {
+		t.Fatalf("toggle on: status %d body %v", status, m)
+	}
+	got, err = e.db.GetRelayTarget(ctx, relayID)
+	if err != nil || got.StreamSecret != "" {
+		t.Fatalf("after toggle target = %+v err=%v, want empty secret", got, err)
+	}
+
+	// An explicit new secret is still written, and a later toggle keeps it.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.aliceTok, map[string]any{"stream_secret": "ot-next"})
+	if status != http.StatusOK {
+		t.Fatalf("set new secret: status %d body %v", status, m)
+	}
+	if status, _, _ := e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": false}); status != http.StatusOK {
+		t.Fatalf("toggle after rotate status = %d", status)
+	}
+	got, err = e.db.GetRelayTarget(ctx, relayID)
+	if err != nil || got.StreamSecret != "ot-next" {
+		t.Fatalf("after rotate+toggle target = %+v err=%v, want secret ot-next", got, err)
+	}
+}
+
+func TestLiveRelayViewPrefersRuntimeAfterSecretCleared(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+	key := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_runtime_key", "title": "Runtime"})
+	keyID := int64(num(t, key, "id"))
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(keyID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "custom", "name": "Shared OT",
+		"rtmp_url": "rtmp://127.0.0.1:1/live", "stream_secret": "rt-secret", "is_one_time": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create relay: status %d body %v", status, m)
+	}
+	relayID := int64(num(t, m["relay"].(map[string]any), "id"))
+	stream, _ := e.hub.Register(rtmp.PublishInfo{StreamKeyID: keyID, UserID: e.alice.ID, Username: "alice", App: "live", StreamKey: "alice_runtime_key", Title: "Runtime", RemoteAddr: "127.0.0.1:5566"}, func() {})
+	defer func() {
+		e.relays.StopStream(stream)
+		e.hub.Unregister(stream)
+	}()
+	e.relays.StartStream(stream, func() []rtmp.RelayTargetConfig {
+		return []rtmp.RelayTargetConfig{{
+			ID: relayID, StreamKeyID: keyID, Platform: "custom", Name: "Shared OT",
+			RTMPURL: "rtmp://127.0.0.1:1/live", StreamSecret: "rt-secret", Enabled: true,
+		}}
+	})
+	waitUntil(t, 3*time.Second, "relay worker started", func() bool {
+		return len(e.relays.Snapshot(keyID)) == 1
+	})
+	// The secret is cleared in the DB while a worker still exists (e.g. another
+	// bound broadcast ended, or cleanup raced); the views must report the
+	// running worker instead of awaiting_secret.
+	if cleared, err := e.db.ClearOneTimeSecrets(ctx, keyID, map[int64]string{relayID: "rt-secret"}, nil); err != nil || cleared != 1 {
+		t.Fatalf("ClearOneTimeSecrets = %d err=%v, want 1", cleared, err)
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(keyID)+"/relays", e.aliceTok, nil)
+	rel := m["relays"].([]any)[0].(map[string]any)
+	if st := rel["state"]; st == rtmp.RelayStateAwaitingSecret || st == rtmp.RelayStateOffline || st == rtmp.RelayStateDisabled {
+		t.Fatalf("per-key relay state with live worker = %v", st)
+	}
+	_, m, _ = e.do("GET", "/api/v1/relays", e.aliceTok, nil)
+	rel = m["relays"].([]any)[0].(map[string]any)
+	if st := rel["state"]; st == rtmp.RelayStateAwaitingSecret || st == rtmp.RelayStateOffline || st == rtmp.RelayStateDisabled {
+		t.Fatalf("library relay state with live worker = %v", st)
+	}
+}
+
+func TestDeleteUserStopsSharedRelayOnOtherUsersLiveKey(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+	aliceKey := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_shared_owner", "title": "Alice Key"})
+	aliceKeyID := int64(num(t, aliceKey, "id"))
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(aliceKeyID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "custom", "name": "Alice Relay",
+		"rtmp_url": "rtmp://127.0.0.1:1/live", "stream_secret": "alice-secret",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create alice relay: status %d body %v", status, m)
+	}
+	relayID := int64(num(t, m["relay"].(map[string]any), "id"))
+	adminKey := createKey(t, e, e.adminTok, map[string]any{"app_name": "live", "stream_key": "admin_bound_key", "title": "Admin Key"})
+	adminKeyID := int64(num(t, adminKey, "id"))
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(adminKeyID)+"/relays/"+itoa(relayID), e.adminTok, nil); status != http.StatusOK {
+		t.Fatalf("bind alice relay to admin key: status %d", status)
+	}
+
+	stream, _ := e.hub.Register(rtmp.PublishInfo{StreamKeyID: adminKeyID, UserID: e.admin.ID, Username: "admin", App: "live", StreamKey: "admin_bound_key", Title: "Admin Key", RemoteAddr: "127.0.0.1:5577"}, func() {})
+	defer func() {
+		e.relays.StopStream(stream)
+		e.hub.Unregister(stream)
+	}()
+	e.relays.StartStream(stream, func() []rtmp.RelayTargetConfig {
+		return []rtmp.RelayTargetConfig{{
+			ID: relayID, StreamKeyID: adminKeyID, Platform: "custom", Name: "Alice Relay",
+			RTMPURL: "rtmp://127.0.0.1:1/live", StreamSecret: "alice-secret", Enabled: true,
+		}}
+	})
+	waitUntil(t, 3*time.Second, "worker started on admin key", func() bool {
+		return len(e.relays.Snapshot(adminKeyID)) == 1
+	})
+
+	// Deleting Alice cascades her relay target and the binding to the admin's
+	// key; the live worker on the admin's key must be stopped too.
+	status, m, _ = e.do("DELETE", "/api/v1/users/"+itoa(e.alice.ID), e.adminTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("delete alice: status %d body %v", status, m)
+	}
+	waitUntil(t, 2*time.Second, "worker removed from admin key", func() bool {
+		return len(e.relays.Snapshot(adminKeyID)) == 0
+	})
+	if _, err := e.db.GetRelayTarget(ctx, relayID); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("alice relay survived user delete: %v", err)
+	}
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(adminKeyID)+"/relays", e.adminTok, nil)
+	if len(m["relays"].([]any)) != 0 {
+		t.Fatalf("admin key relays after delete = %v", m["relays"])
 	}
 }

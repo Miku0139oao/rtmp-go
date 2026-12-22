@@ -26,13 +26,13 @@ func newLifecycleTest(t *testing.T) (*relayLifecycle, *db.DB, *rtmp.Hub, int64, 
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
-	target, err := database.CreateRelayTarget(ctx, &db.RelayTarget{
-		StreamKeyID: k.ID, Platform: "custom", Name: "One-time",
+	target, err := database.CreateRelayTargetBound(ctx, &db.RelayTarget{
+		UserID: u.ID, Platform: "custom", Name: "One-time",
 		RTMPURL: "rtmp://127.0.0.1:1/live", StreamSecret: "secret-1",
 		IsEnabled: true, IsOneTime: true,
-	})
+	}, k.ID)
 	if err != nil {
-		t.Fatalf("CreateRelayTarget: %v", err)
+		t.Fatalf("CreateRelayTargetBound: %v", err)
 	}
 	hub := rtmp.NewHub()
 	relays := rtmp.NewRelayManager(hub, rtmp.RelayManagerOptions{
@@ -136,5 +136,158 @@ func TestRelayLifecycleShutdownKeepsSecret(t *testing.T) {
 	}
 	if got.StreamSecret != "secret-1" {
 		t.Fatalf("shutdown consumed one-time secret: %q", got.StreamSecret)
+	}
+}
+
+func registerTestStreamKey(hub *rtmp.Hub, keyID int64, streamKey string) *rtmp.Stream {
+	s, _ := hub.Register(rtmp.PublishInfo{
+		StreamKeyID: keyID, UserID: 1, Username: "alice",
+		App: "live", StreamKey: streamKey, Title: "Lifecycle", RemoteAddr: "127.0.0.1:5555",
+	}, func() {})
+	return s
+}
+
+func TestRelayLifecycleSharedOneTimeKeepsSecretWhileOtherKeyLive(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, key1, target := newLifecycleTest(t)
+
+	k1, err := database.GetStreamKey(ctx, key1)
+	if err != nil {
+		t.Fatalf("GetStreamKey: %v", err)
+	}
+	k2, err := database.CreateStreamKey(ctx, k1.UserID, "live", "key-2", "Second", true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey: %v", err)
+	}
+	if err := database.BindRelayToStreamKey(ctx, k2.ID, target.ID); err != nil {
+		t.Fatalf("BindRelayToStreamKey: %v", err)
+	}
+
+	s1 := registerTestStreamKey(hub, key1, "key-1")
+	s2 := registerTestStreamKey(hub, k2.ID, "key-2")
+	lc.onPublishStart(s1)
+	lc.onPublishStart(s2)
+
+	// Key 1 ends while key 2 is still live: the shared one-time secret must
+	// stay so key 2's running relay keeps working.
+	hub.Unregister(s1)
+	lc.onPublishEnd(s1)
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "secret-1" {
+		t.Fatalf("secret cleared while another bound key is live: %q", got.StreamSecret)
+	}
+
+	// When the last live bound key ends, the secret is consumed.
+	hub.Unregister(s2)
+	lc.onPublishEnd(s2)
+	got, err = database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("secret after last live bound key ended = %q, want empty", got.StreamSecret)
+	}
+}
+
+func TestRelayLifecycleFailedReplacementStillClearsSecret(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	first := registerTestStream(hub, keyID)
+	lc.onPublishStart(first)
+
+	// A second publisher replaces first in the hub but fails its recheck and
+	// ends without ever running onPublishStart.
+	replacement := registerTestStream(hub, keyID)
+	lc.onPublishEnd(first)
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "secret-1" {
+		t.Fatalf("secret cleared while replacement stream might still start: %q", got.StreamSecret)
+	}
+	hub.Unregister(replacement)
+	lc.onPublishEnd(replacement)
+	got, err = database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("secret after failed replacement ended = %q, want empty", got.StreamSecret)
+	}
+	if _, ok := lc.pendingSecrets.Load(keyID); ok {
+		t.Fatal("pending secrets entry survived cleanup")
+	}
+}
+
+func TestRelayLifecycleLateReplacementStartSupersedesPending(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	first := registerTestStream(hub, keyID)
+	lc.onPublishStart(first)
+
+	// Replacement registers and the old broadcast ends before the replacement
+	// takes the stripe: the snapshot is kept pending...
+	replacement := registerTestStream(hub, keyID)
+	lc.onPublishEnd(first)
+	if _, ok := lc.pendingSecrets.Load(keyID); !ok {
+		t.Fatal("old broadcast snapshot was not kept pending for the replacement")
+	}
+	// ...and discarded once the replacement actually starts its broadcast (the
+	// replacement's own snapshot then owns cleanup at its end).
+	lc.onPublishStart(replacement)
+	if _, ok := lc.pendingSecrets.Load(keyID); ok {
+		t.Fatal("pending snapshot survived replacement start")
+	}
+	hub.Unregister(replacement)
+	lc.onPublishEnd(replacement)
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("replacement secret after its own end = %q, want empty", got.StreamSecret)
+	}
+}
+
+func TestRelayLifecycleSharedTargetConsumedByBoundKey(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, key1, target := newLifecycleTest(t)
+
+	k1, err := database.GetStreamKey(ctx, key1)
+	if err != nil {
+		t.Fatalf("GetStreamKey: %v", err)
+	}
+	k2, err := database.CreateStreamKey(ctx, k1.UserID, "live", "key-2", "Second", true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey: %v", err)
+	}
+	// Bind the same one-time target (owned by the first key's owner) to key 2.
+	if err := database.BindRelayToStreamKey(ctx, k2.ID, target.ID); err != nil {
+		t.Fatalf("BindRelayToStreamKey: %v", err)
+	}
+
+	// Broadcast on key 2 consumes the shared one-time secret even though the
+	// target was created through key 1.
+	s := registerTestStream(hub, k2.ID)
+	lc.onPublishStart(s)
+	hub.Unregister(s)
+	lc.onPublishEnd(s)
+
+	got, err := database.GetRelayTarget(ctx, target.ID)
+	if err != nil {
+		t.Fatalf("GetRelayTarget: %v", err)
+	}
+	if got.StreamSecret != "" {
+		t.Fatalf("shared one-time secret after key2 broadcast end = %q, want empty", got.StreamSecret)
+	}
+	ids, err := database.ListStreamKeyIDsByRelayTarget(ctx, target.ID)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("shared target bindings after cleanup = %v err=%v", ids, err)
 	}
 }

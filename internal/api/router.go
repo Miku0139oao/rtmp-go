@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +62,32 @@ func (l *StreamKeyLocker) Lock(id int64) func() {
 	return m.Unlock
 }
 
+// LockMany acquires the stripes for every given stream key id (deduplicated,
+// in ascending stripe order to avoid deadlocks) and returns one unlock
+// function. Used for mutations of shared relay targets, which affect all their
+// bound stream keys at once.
+func (l *StreamKeyLocker) LockMany(ids []int64) func() {
+	seen := make(map[int]struct{}, len(ids))
+	stripes := make([]int, 0, len(ids))
+	for _, id := range ids {
+		s := int(uint64(id) % streamKeyLockStripes)
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		stripes = append(stripes, s)
+	}
+	sort.Ints(stripes)
+	for _, s := range stripes {
+		l.locks[s].Lock()
+	}
+	return func() {
+		for i := len(stripes) - 1; i >= 0; i-- {
+			l.locks[stripes[i]].Unlock()
+		}
+	}
+}
+
 // Router wires the HTTP API, WebSocket, HTTP-FLV and embedded WebUI together.
 type Router struct {
 	opts   Options
@@ -85,6 +112,11 @@ type Router struct {
 	passkeyAuthMu sync.Mutex
 	bcryptSem     chan struct{}
 	keyLocks      *StreamKeyLocker
+	// relayMu serialises every relay target / binding mutation so that shared
+	// target edits and binding changes never interleave with each other's
+	// SyncTargets calls. Key stripes (keyLocks) are taken after relayMu when
+	// needed to serialise with the ingest lifecycle for the bound keys.
+	relayMu sync.Mutex
 
 	cancel    context.CancelFunc
 	statsDone chan struct{}
@@ -127,6 +159,12 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 // stale relay target list onto live workers.
 func (rt *Router) lockStreamKey(id int64) func() {
 	return rt.keyLocks.Lock(id)
+}
+
+// lockStreamKeys acquires the stripes for several stream keys at once (see
+// StreamKeyLocker.LockMany).
+func (rt *Router) lockStreamKeys(ids []int64) func() {
+	return rt.keyLocks.LockMany(ids)
 }
 
 // Close stops the stats loop and closes WebSocket clients.
@@ -181,6 +219,9 @@ func (rt *Router) routes() {
 
 	m.Handle("GET /api/v1/stream-keys/{id}/relays", rt.protect(rt.handleListRelays))
 	m.Handle("POST /api/v1/stream-keys/{id}/relays", rt.protect(rt.handleCreateRelay))
+	m.Handle("PUT /api/v1/stream-keys/{id}/relays/{relayID}", rt.protect(rt.handleBindRelay))
+	m.Handle("DELETE /api/v1/stream-keys/{id}/relays/{relayID}", rt.protect(rt.handleUnbindRelay))
+	m.Handle("GET /api/v1/relays", rt.protect(rt.handleListAllRelays))
 	m.Handle("GET /api/v1/relays/{id}/secret", rt.protect(rt.handleRevealRelaySecret))
 	m.Handle("PUT /api/v1/relays/{id}", rt.protect(rt.handleUpdateRelay))
 	m.Handle("DELETE /api/v1/relays/{id}", rt.protect(rt.handleDeleteRelay))
@@ -308,22 +349,6 @@ func (rt *Router) buildStreamViews(ctx context.Context, caller *db.User, withMet
 	return out
 }
 
-// relayViewByID builds the merged relay view for one DB row.
-func (rt *Router) relayViewByID(ctx context.Context, t *db.RelayTarget) (RelayView, bool) {
-	live := rt.hub.FindByStreamKeyID(t.StreamKeyID) != nil
-	var ptr *rtmp.RelayRuntime
-	if live {
-		for _, rr := range rt.relays.Snapshot(t.StreamKeyID) {
-			if rr.TargetID == t.ID {
-				cp := rr
-				ptr = &cp
-				break
-			}
-		}
-	}
-	return rt.makeRelayView(*t, ptr, live), live
-}
-
 func (rt *Router) ctx() context.Context { return context.Background() }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -409,7 +434,7 @@ func (rt *Router) syncRelays(streamKeyID int64) {
 	for _, t := range targets {
 		cfgs = append(cfgs, rtmp.RelayTargetConfig{
 			ID:           t.ID,
-			StreamKeyID:  t.StreamKeyID,
+			StreamKeyID:  streamKeyID,
 			Platform:     t.Platform,
 			Name:         t.Name,
 			RTMPURL:      t.RTMPURL,
@@ -418,4 +443,22 @@ func (rt *Router) syncRelays(streamKeyID int64) {
 		})
 	}
 	rt.relays.SyncTargets(streamKeyID, cfgs)
+}
+
+// syncRelaysForKeys pushes fresh relay lists to every listed stream key.
+func (rt *Router) syncRelaysForKeys(keyIDs []int64) {
+	for _, id := range keyIDs {
+		rt.syncRelays(id)
+	}
+}
+
+// syncRelaysForTarget pushes fresh relay lists to every stream key bound to
+// relayID so shared target edits/toggles/deletes hot-apply everywhere.
+func (rt *Router) syncRelaysForTarget(relayID int64) {
+	ids, err := rt.db.ListStreamKeyIDsByRelayTarget(rt.ctx(), relayID)
+	if err != nil {
+		log.Printf("api: sync relays: load bindings for relay %d: %v", relayID, err)
+		return
+	}
+	rt.syncRelaysForKeys(ids)
 }

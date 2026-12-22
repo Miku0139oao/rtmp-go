@@ -13,6 +13,7 @@
   import {
     buildServerUrls,
     formatBitrate,
+    generateStreamKey,
     maskSecret,
     relayErrorHint,
     validateAppName,
@@ -102,11 +103,56 @@
   let secretModalError = $state<string | null>(null);
   let secretModalSubmitting = $state(false);
 
-  // Relay delete confirm
+  // Relay delete / unbind confirm
   let deleteRelayTarget = $state<Relay | null>(null);
   let deletingRelay = $state(false);
+  let unbindRelayTarget = $state<Relay | null>(null);
+  let unbindingRelayIds = $state<Record<number, boolean>>({});
+
+  // Bind shared relay target modal state
+  let bindModalOpen = $state(false);
+  let libraryRelays = $state<Relay[]>([]);
+  let libraryLoading = $state(false);
+  let libraryError = $state<string | null>(null);
+  let bindActionError = $state<string | null>(null);
+  let bindingRelayId = $state<number | null>(null);
+  let libraryRequestSeq = 0;
 
   const selectedKey = $derived(keys.find((k) => k.id === selectedKeyId) ?? null);
+
+  const keyById = $derived.by(() => {
+    const map = new Map<number, StreamKey>();
+    for (const k of keys) {
+      map.set(k.id, k);
+    }
+    return map;
+  });
+
+  const userById = $derived.by(() => {
+    const map = new Map<number, User>();
+    for (const u of users) {
+      map.set(u.id, u);
+    }
+    return map;
+  });
+
+  const bindableRelays = $derived.by(() => {
+    if (!selectedKey) return [];
+    return libraryRelays.filter((r) => !boundKeyIds(r).includes(selectedKey.id));
+  });
+
+  const displayedLibraryRelays = $derived(selectedKey ? bindableRelays : libraryRelays);
+
+  const editingKeyWillDisconnect = $derived.by(() => {
+    if (!editingKey) return false;
+    const isLive =
+      editingKey.is_enabled && (liveStreamByKeyId.has(editingKey.id) || editingKey.is_live);
+    if (!isLive) return false;
+    const trimmedSecret = keyCustomSecret.trim();
+    const secretChanged = trimmedSecret !== '' && trimmedSecret !== editingKey.stream_key;
+    const appChanged = keyAppName.trim() !== editingKey.app_name;
+    return secretChanged || appChanged || !keyEnabled;
+  });
 
   // Keep live stream map reactive from WS updates
   const liveStreamByKeyId = $derived.by(() => {
@@ -119,6 +165,14 @@
 
   const selectedLiveStream = $derived(
     selectedKey ? liveStreamByKeyId.get(selectedKey.id) ?? null : null
+  );
+
+  const secretModalOtherLiveIds = $derived(
+    secretModalRelay ? otherLiveBoundKeyIds(secretModalRelay) : []
+  );
+
+  const secretModalHasAnyLive = $derived(
+    Boolean(secretModalRelay && (selectedLiveStream !== null || secretModalOtherLiveIds.length > 0))
   );
 
   // Merge live WS relay runtime stats into displayed relay list. Only runtime
@@ -357,6 +411,49 @@
     keyModalOpen = true;
   }
 
+  function boundKeyIds(relay: Relay): number[] {
+    return Array.isArray(relay.bound_stream_key_ids) ? relay.bound_stream_key_ids : [];
+  }
+
+  function canManageRelay(relay: Relay): boolean {
+    return authStore.isAdmin || relay.user_id === (authStore.user?.id ?? -1);
+  }
+
+  function keyLabel(keyId: number): string {
+    const k = keyById.get(keyId);
+    if (!k) return `金鑰 #${keyId}`;
+    return k.title || maskSecret(k.stream_key);
+  }
+
+  function boundKeysTitle(ids: number[]): string {
+    return ids.map((id) => keyLabel(id)).join('、');
+  }
+
+  function otherLiveBoundKeyIds(relay: Relay): number[] {
+    const currentKeyId = selectedKey?.id ?? -1;
+    return boundKeyIds(relay).filter((id) => id !== currentKeyId && liveStreamByKeyId.has(id));
+  }
+
+  function liveBoundKeysTitle(ids: number[]): string {
+    return ids
+      .map((id) => {
+        const live = liveStreamByKeyId.get(id);
+        if (live?.title) return live.title;
+        return keyLabel(id);
+      })
+      .join('、');
+  }
+
+  function handleRegenerateKey() {
+    const current = keyCustomSecret.trim();
+    let next = generateStreamKey();
+    while (next === current) {
+      next = generateStreamKey();
+    }
+    keyCustomSecret = next;
+    keyFormError = null;
+  }
+
   function openEditKeyModal(item: StreamKey) {
     editingKey = item;
     keyAppName = item.app_name;
@@ -571,9 +668,12 @@
       relays = relays.map((r) => (r.id === res.relay.id ? { ...r, ...res.relay } : r));
       streamsStore.updateRelay(res.relay);
       hideSecret(target.id);
+      const otherLiveBound = boundKeyIds(res.relay).some(
+        (id) => id !== keyId && liveStreamByKeyId.has(id)
+      );
       toast.success(
-        selectedLiveStream && res.relay.is_enabled
-          ? `已設定「${target.name}」本次串流碼，正在啟動轉推`
+        res.relay.is_enabled && (selectedLiveStream !== null || otherLiveBound)
+          ? `已設定「${target.name}」本次串流碼，正在啟動/重新連線轉推`
           : `已設定「${target.name}」本次串流碼`
       );
       secretModalRelay = null;
@@ -589,7 +689,7 @@
 
   async function submitRelayForm(event: SubmitEvent) {
     event.preventDefault();
-    if (!selectedKey) return;
+    if (!editingRelay && !selectedKey) return;
     relayFormError = null;
     relayUrlError = null;
 
@@ -613,6 +713,7 @@
       return;
     }
 
+    const currentKeyId = selectedKey?.id ?? null;
     relaySubmitting = true;
     try {
       if (editingRelay) {
@@ -635,11 +736,13 @@
         }
         const res = await api.updateRelay(editingRelay.id, payload);
         relaysRequestSeq += 1;
-        relays = relays.map((r) => (r.id === res.relay.id ? { ...r, ...res.relay } : r));
+        if (currentKeyId !== null && selectedKeyId === currentKeyId) {
+          relays = relays.map((r) => (r.id === res.relay.id ? { ...r, ...res.relay } : r));
+        }
         streamsStore.updateRelay(res.relay);
         hideSecret(editingRelay.id);
         toast.success(`已更新轉推目標「${trimmedName}」`);
-      } else {
+      } else if (selectedKey) {
         await api.createRelay(selectedKey.id, {
           platform: relayPlatform,
           name: trimmedName,
@@ -651,7 +754,12 @@
         toast.success(`已新增轉推目標「${trimmedName}」`);
       }
       relayModalOpen = false;
-      await Promise.all([loadRelays(selectedKey.id), loadKeys(true)]);
+      await Promise.all([
+        currentKeyId !== null && selectedKeyId === currentKeyId
+          ? loadRelays(currentKeyId)
+          : Promise.resolve(),
+        loadKeys(true)
+      ]);
     } catch (err) {
       relayFormError = err instanceof Error ? err.message : '儲存轉推目標失敗';
     } finally {
@@ -706,20 +814,152 @@
   }
 
   async function confirmDeleteRelay() {
-    if (!deleteRelayTarget || !selectedKey) return;
+    if (!deleteRelayTarget) return;
     const target = deleteRelayTarget;
+    const keyId = selectedKey?.id ?? null;
     deletingRelay = true;
     try {
       await api.deleteRelay(target.id);
       relaysRequestSeq += 1;
       hideSecret(target.id);
+      if (keyId !== null && selectedKeyId === keyId) {
+        relays = relays.filter((r) => r.id !== target.id);
+      }
       toast.success(`已刪除轉推目標「${target.name}」`);
       deleteRelayTarget = null;
-      await Promise.all([loadRelays(selectedKey.id), loadKeys(true)]);
+      await Promise.all([
+        keyId !== null && selectedKeyId === keyId ? loadRelays(keyId) : Promise.resolve(),
+        loadKeys(true)
+      ]);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '刪除轉推目標失敗');
     } finally {
       deletingRelay = false;
+    }
+  }
+
+  function requestUnbindRelay(relay: Relay) {
+    if (!selectedKey) return;
+    const keyLive =
+      selectedLiveStream !== null ||
+      Boolean(selectedKey.is_live) ||
+      relay.state === 'connected' ||
+      relay.state === 'connecting' ||
+      relay.state === 'reconnecting';
+    const isActivelyRelaying =
+      keyLive &&
+      relay.is_enabled &&
+      relay.stream_secret !== '' &&
+      relay.state !== 'awaiting_secret';
+    if (isActivelyRelaying) {
+      unbindRelayTarget = relay;
+      return;
+    }
+    executeUnbindRelay(selectedKey.id, relay);
+  }
+
+  async function executeUnbindRelay(keyId: number, relay: Relay) {
+    unbindingRelayIds = { ...unbindingRelayIds, [relay.id]: true };
+    try {
+      await api.unbindRelay(keyId, relay.id);
+      relaysRequestSeq += 1;
+      hideSecret(relay.id);
+      if (selectedKeyId === keyId) {
+        relays = relays.filter((r) => r.id !== relay.id);
+      }
+      toast.success(`已從此推流金鑰解除綁定「${relay.name}」`);
+      unbindRelayTarget = null;
+      await Promise.all([
+        selectedKeyId === keyId ? loadRelays(keyId) : Promise.resolve(),
+        loadKeys(true)
+      ]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '解除綁定失敗');
+    } finally {
+      const next = { ...unbindingRelayIds };
+      delete next[relay.id];
+      unbindingRelayIds = next;
+    }
+  }
+
+  async function loadLibraryRelays() {
+    const seq = ++libraryRequestSeq;
+    libraryLoading = true;
+    libraryError = null;
+    try {
+      const res = await api.listAllRelays();
+      if (seq !== libraryRequestSeq) return;
+      libraryRelays = Array.isArray(res.relays) ? res.relays : [];
+    } catch (err) {
+      if (seq !== libraryRequestSeq) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      libraryError = err instanceof Error ? err.message : '無法載入共享轉推目標庫';
+    } finally {
+      if (seq === libraryRequestSeq) {
+        libraryLoading = false;
+      }
+    }
+  }
+
+  function openBindRelayModal() {
+    bindActionError = null;
+    bindingRelayId = null;
+    libraryRelays = [];
+    bindModalOpen = true;
+    loadLibraryRelays();
+  }
+
+  function closeBindRelayModal() {
+    if (bindingRelayId !== null) return;
+    libraryRequestSeq += 1;
+    bindModalOpen = false;
+    libraryLoading = false;
+    libraryError = null;
+    bindActionError = null;
+  }
+
+  function handleEditFromLibrary(relay: Relay) {
+    if (bindingRelayId !== null) return;
+    closeBindRelayModal();
+    openEditRelayModal(relay);
+  }
+
+  function handleDeleteFromLibrary(relay: Relay) {
+    if (bindingRelayId !== null) return;
+    closeBindRelayModal();
+    deleteRelayTarget = relay;
+  }
+
+  async function handleBindRelay(relay: Relay) {
+    if (!selectedKey || bindingRelayId !== null) return;
+    const keyId = selectedKey.id;
+    bindingRelayId = relay.id;
+    bindActionError = null;
+    let shouldReloadLibrary = false;
+    try {
+      await api.bindRelay(keyId, relay.id);
+      libraryRequestSeq += 1;
+      bindModalOpen = false;
+      bindingRelayId = null;
+      toast.success(`已將共享轉推目標「${relay.name}」綁定至此金鑰`);
+      await Promise.all([
+        selectedKeyId === keyId ? loadRelays(keyId) : Promise.resolve(),
+        loadKeys(true)
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '綁定共享轉推目標失敗';
+      bindActionError = msg;
+      toast.error(msg);
+      if (err instanceof ApiError && err.status === 404) {
+        shouldReloadLibrary = true;
+      }
+    } finally {
+      if (bindingRelayId === relay.id) {
+        bindingRelayId = null;
+      }
+    }
+    if (shouldReloadLibrary && bindModalOpen) {
+      await loadLibraryRelays();
     }
   }
 </script>
@@ -730,18 +970,28 @@
     <div>
       <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">推流金鑰與轉推</h1>
       <p class="mt-1 text-sm text-zinc-400">
-        管理 OBS 推流設定、來源金鑰，以及每個金鑰對應的多平台 RTMP / RTMPS 轉推目標。
+        管理 OBS 推流設定、來源金鑰，以及可共享並綁定多個金鑰的多平台 RTMP / RTMPS 轉推目標。
       </p>
     </div>
 
-    <button
-      type="button"
-      onclick={openCreateKeyModal}
-      class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
-    >
-      <Icon name="plus" size={17} />
-      <span>新增推流金鑰</span>
-    </button>
+    <div class="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+      <button
+        type="button"
+        onclick={openBindRelayModal}
+        class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/12 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
+      >
+        <Icon name="link" size={16} />
+        <span>共享目標庫</span>
+      </button>
+      <button
+        type="button"
+        onclick={openCreateKeyModal}
+        class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
+      >
+        <Icon name="plus" size={17} />
+        <span>新增推流金鑰</span>
+      </button>
+    </div>
   </div>
 
   <!-- OBS Server Settings Panel -->
@@ -884,14 +1134,24 @@
         <p class="mt-2 max-w-md text-sm text-zinc-400">
           建立第一組推流金鑰後，即可將其填入 OBS 並為各直播平台配置轉推目標。
         </p>
-        <button
-          type="button"
-          onclick={openCreateKeyModal}
-          class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-        >
-          <Icon name="plus" size={16} />
-          <span>新增推流金鑰</span>
-        </button>
+        <div class="mt-6 flex flex-wrap items-center justify-center gap-2.5 max-sm:w-full max-sm:flex-col">
+          <button
+            type="button"
+            onclick={openBindRelayModal}
+            class="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/12 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
+          >
+            <Icon name="link" size={16} />
+            <span>共享目標庫</span>
+          </button>
+          <button
+            type="button"
+            onclick={openCreateKeyModal}
+            class="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
+          >
+            <Icon name="plus" size={16} />
+            <span>新增推流金鑰</span>
+          </button>
+        </div>
       </div>
     </Card>
   {:else}
@@ -1043,14 +1303,24 @@
                 </p>
               </div>
 
-              <button
-                type="button"
-                onclick={openCreateRelayModal}
-                class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
-              >
-                <Icon name="plus" size={15} />
-                <span>新增轉推目標</span>
-              </button>
+              <div class="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+                <button
+                  type="button"
+                  onclick={openBindRelayModal}
+                  class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
+                >
+                  <Icon name="link" size={15} />
+                  <span>綁定共享目標</span>
+                </button>
+                <button
+                  type="button"
+                  onclick={openCreateRelayModal}
+                  class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
+                >
+                  <Icon name="plus" size={15} />
+                  <span>新增轉推目標</span>
+                </button>
+              </div>
             </div>
 
             <div class="p-5 sm:p-6">
@@ -1086,16 +1356,26 @@
                   </div>
                   <h3 class="text-sm font-semibold text-zinc-100">尚未設定轉推目標</h3>
                   <p class="mt-1.5 max-w-sm text-xs leading-relaxed text-zinc-400">
-                    新增抖音、Bilibili、YouTube、Twitch、Facebook 或自訂 RTMP(S) 目標，開播後將自動原畫直通轉推。
+                    新增抖音、Bilibili、YouTube、Twitch、Facebook 或自訂 RTMP(S) 目標，或從共享目標庫綁定既有目標，開播後將自動原畫直通轉推。
                   </p>
-                  <button
-                    type="button"
-                    onclick={openCreateRelayModal}
-                    class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
-                  >
-                    <Icon name="plus" size={14} />
-                    <span>新增第一個轉推目標</span>
-                  </button>
+                  <div class="mt-5 flex flex-wrap items-center justify-center gap-2.5 max-sm:w-full max-sm:flex-col">
+                    <button
+                      type="button"
+                      onclick={openBindRelayModal}
+                      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-4 text-xs font-medium text-zinc-200 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
+                    >
+                      <Icon name="link" size={14} />
+                      <span>綁定共享目標</span>
+                    </button>
+                    <button
+                      type="button"
+                      onclick={openCreateRelayModal}
+                      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
+                    >
+                      <Icon name="plus" size={14} />
+                      <span>新增第一個轉推目標</span>
+                    </button>
+                  </div>
                 </div>
               {:else}
                 <div class="space-y-3.5">
@@ -1109,6 +1389,14 @@
                     {const isLive = $derived(selectedLiveStream !== null)}
                     {const isOneTimeMissingSecret = $derived(relay.is_one_time && relay.stream_secret === '')}
                     {const needsOneTimeSecret = $derived(relay.is_one_time && (relay.stream_secret === '' || relay.state === 'awaiting_secret'))}
+                    {const relayBoundIds = $derived(boundKeyIds(relay))}
+                    {const isSharedRelay = $derived(
+                      relayBoundIds.length > 1 ||
+                        relayBoundIds.some((id) => id !== selectedKey.id)
+                    )}
+                    {const canManage = $derived(canManageRelay(relay))}
+                    {const relayOwnerName = $derived(userById.get(relay.user_id)?.username)}
+                    {const unbinding = $derived(Boolean(unbindingRelayIds[relay.id]))}
 
                     <div class="rounded-xl border border-white/9 bg-zinc-950/60 p-4 transition-colors hover:border-white/15 sm:p-5">
                       <div class="flex items-start justify-between gap-3">
@@ -1118,6 +1406,16 @@
                             <h3 class="truncate text-sm font-semibold text-zinc-100">
                               {relay.name}
                             </h3>
+                            {#if isSharedRelay}
+                              <span
+                                title={`已綁定：${boundKeysTitle(relayBoundIds)}`}
+                                class="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-violet-300"
+                              >
+                                <Icon name="link" size={10} />
+                                <span>共享 · {relayBoundIds.length} 把金鑰</span>
+                                <span class="sr-only">，已綁定：{boundKeysTitle(relayBoundIds)}</span>
+                              </span>
+                            {/if}
                             {#if relay.is_one_time}
                               <span
                                 class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
@@ -1130,16 +1428,40 @@
                           <div class="font-mono-num break-all text-xs text-zinc-400">
                             {relay.rtmp_url}
                           </div>
+                          {#if !canManage}
+                            <p class="flex items-center gap-1.5 text-xs text-amber-300/90">
+                              <Icon name="lock" size={12} class="shrink-0" />
+                              <span>
+                                {#if relayOwnerName}
+                                  由「{relayOwnerName}」擁有 · 僅可解除綁定
+                                {:else}
+                                  由其他使用者擁有 · 僅可解除綁定
+                                {/if}
+                              </span>
+                            </p>
+                          {/if}
                         </div>
 
                         <div class="flex shrink-0 items-center gap-2.5 pt-0.5">
-                          <Toggle
-                            size="sm"
-                            checked={relay.is_enabled}
-                            loading={toggling}
-                            label={`啟用或停用轉推「${relay.name}」`}
-                            onchange={(next) => handleToggleRelay(relay, next)}
-                          />
+                          {#if canManage}
+                            <Toggle
+                              size="sm"
+                              checked={relay.is_enabled}
+                              loading={toggling}
+                              label={`啟用或停用轉推「${relay.name}」`}
+                              onchange={(next) => handleToggleRelay(relay, next)}
+                            />
+                          {:else}
+                            <span
+                              class={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                                relay.is_enabled
+                                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-white/10 bg-zinc-800/80 text-zinc-400'
+                              }`}
+                            >
+                              {relay.is_enabled ? '已啟用' : '已停用'}
+                            </span>
+                          {/if}
                         </div>
                       </div>
 
@@ -1150,17 +1472,23 @@
                           <div class="flex min-w-0 items-start gap-2">
                             <Icon name="info" size={14} class="mt-0.5 shrink-0 text-sky-400" />
                             <span class="min-w-0">
-                              一次性串流：請先設定本次串流碼，開播後才會轉推；直播結束後會自動清除。
+                              {#if canManage}
+                                一次性串流：請先設定本次串流碼，開播後才會轉推；直播結束後會自動清除。
+                              {:else}
+                                一次性串流：尚未設定本次串流碼，需由目標擁有者設定後才會轉推。
+                              {/if}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onclick={() => openSecretModal(relay)}
-                            class="inline-flex min-h-[32px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/20 px-3 text-xs font-medium text-sky-100 transition-colors hover:bg-sky-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 max-sm:min-h-[38px] max-sm:w-full"
-                          >
-                            <Icon name="key" size={13} />
-                            <span>設定本次串流碼</span>
-                          </button>
+                          {#if canManage}
+                            <button
+                              type="button"
+                              onclick={() => openSecretModal(relay)}
+                              class="inline-flex min-h-[32px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/20 px-3 text-xs font-medium text-sky-100 transition-colors hover:bg-sky-500/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 max-sm:min-h-[38px] max-sm:w-full"
+                            >
+                              <Icon name="key" size={13} />
+                              <span>設定本次串流碼</span>
+                            </button>
+                          {/if}
                         </div>
                       {/if}
 
@@ -1179,7 +1507,7 @@
                           {/if}
                         </div>
 
-                        {#if relay.stream_secret !== '' || fullSecret !== undefined || (relay.is_one_time && relay.state !== 'awaiting_secret')}
+                        {#if canManage && (relay.stream_secret !== '' || fullSecret !== undefined || (relay.is_one_time && relay.state !== 'awaiting_secret'))}
                           <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
                             {#if !isOneTimeMissingSecret && relay.stream_secret !== ''}
                               <button
@@ -1262,7 +1590,7 @@
                       <!-- Footer actions -->
                       <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
                         <div class="flex items-center gap-2">
-                          {#if isLive && relay.stream_secret !== '' && relay.state !== 'awaiting_secret'}
+                          {#if canManage && isLive && relay.stream_secret !== '' && relay.state !== 'awaiting_secret'}
                             <button
                               type="button"
                               disabled={restarting || !relay.is_enabled}
@@ -1275,23 +1603,36 @@
                           {/if}
                         </div>
 
-                        <div class="flex items-center gap-1.5">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          {#if canManage}
+                            <button
+                              type="button"
+                              onclick={() => openEditRelayModal(relay)}
+                              class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:min-h-[40px]"
+                            >
+                              <Icon name="edit" size={13} />
+                              <span>編輯</span>
+                            </button>
+                          {/if}
                           <button
                             type="button"
-                            onclick={() => openEditRelayModal(relay)}
-                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:min-h-[40px]"
+                            disabled={unbinding}
+                            onclick={() => requestUnbindRelay(relay)}
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-amber-500/12 hover:text-amber-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[40px]"
                           >
-                            <Icon name="edit" size={13} />
-                            <span>編輯</span>
+                            <Icon name={unbinding ? 'spinner' : 'unlink'} size={13} />
+                            <span>解除綁定</span>
                           </button>
-                          <button
-                            type="button"
-                            onclick={() => (deleteRelayTarget = relay)}
-                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 max-sm:min-h-[40px]"
-                          >
-                            <Icon name="trash" size={13} />
-                            <span>刪除</span>
-                          </button>
+                          {#if canManage}
+                            <button
+                              type="button"
+                              onclick={() => (deleteRelayTarget = relay)}
+                              class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 max-sm:min-h-[40px]"
+                            >
+                              <Icon name="trash" size={13} />
+                              <span>刪除</span>
+                            </button>
+                          {/if}
                         </div>
                       </div>
                     </div>
@@ -1311,7 +1652,7 @@
   open={keyModalOpen}
   title={editingKey ? '編輯推流金鑰' : '新增推流金鑰'}
   description={editingKey
-    ? '更新 App 名稱、標題或自訂金鑰。若停用正在直播的金鑰，系統將中斷推流。'
+    ? '更新 App 名稱、標題或推流金鑰。變更推流金鑰、App 名稱或停用正在直播的金鑰，系統將中斷推流，OBS 需改用新的金鑰與 App 名稱重新連線。'
     : '推流金鑰留空時，伺服器將自動產生安全隨機金鑰。'}
   onclose={() => {
     if (!keySubmitting) keyModalOpen = false;
@@ -1324,8 +1665,20 @@
         role="alert"
         class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
       >
-        <Icon name="alert" size={15} class="mt-0.5 text-rose-400" />
+        <Icon name="alert" size={15} class="mt-0.5 shrink-0 text-rose-400" />
         <span>{keyFormError}</span>
+      </div>
+    {/if}
+
+    {#if editingKeyWillDisconnect}
+      <div
+        role="alert"
+        class="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-amber-200"
+      >
+        <Icon name="alert" size={15} class="mt-0.5 shrink-0 text-amber-400" />
+        <span>
+          此金鑰目前正在直播中。儲存後將立即中斷目前的推流，OBS 需改用新的推流金鑰與 App 名稱重新連線。
+        </span>
       </div>
     {/if}
 
@@ -1356,15 +1709,40 @@
       <label for="sk-secret" class="block text-sm font-medium text-zinc-200">
         {editingKey ? '推流金鑰' : '自訂推流金鑰（選填）'}
       </label>
-      <input
-        id="sk-secret"
-        type="text"
-        autocomplete="off"
-        spellcheck="false"
-        bind:value={keyCustomSecret}
-        placeholder={editingKey ? '輸入推流金鑰' : '留空由系統自動產生'}
-        class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
-      />
+      {#if editingKey}
+        <div class="flex items-center gap-2">
+          <input
+            id="sk-secret"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            bind:value={keyCustomSecret}
+            placeholder="輸入推流金鑰"
+            class="font-mono-num block min-h-[42px] min-w-0 flex-1 rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+          />
+          <button
+            type="button"
+            onclick={handleRegenerateKey}
+            class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-3 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+          >
+            <Icon name="refresh" size={14} />
+            <span>重新生成</span>
+          </button>
+        </div>
+        <p class="text-xs leading-relaxed text-zinc-400">
+          「重新生成」會產生新的 <span class="font-mono-num text-zinc-300">sk_</span> 隨機金鑰；需按「儲存變更」才會生效。
+        </p>
+      {:else}
+        <input
+          id="sk-secret"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          bind:value={keyCustomSecret}
+          placeholder="留空由系統自動產生"
+          class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+        />
+      {/if}
     </div>
 
     {#if authStore.isAdmin && !editingKey && users.length > 0}
@@ -1437,8 +1815,19 @@
         role="alert"
         class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
       >
-        <Icon name="alert" size={15} class="mt-0.5 text-rose-400" />
+        <Icon name="alert" size={15} class="mt-0.5 shrink-0 text-rose-400" />
         <span>{relayFormError}</span>
+      </div>
+    {/if}
+
+    {#if editingRelay && boundKeyIds(editingRelay).length > 1}
+      <div
+        class="flex items-start gap-2 rounded-xl border border-violet-500/25 bg-violet-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-violet-200"
+      >
+        <Icon name="info" size={15} class="mt-0.5 shrink-0 text-violet-300" />
+        <span>
+          此為共享轉推目標，變更會套用到所有已綁定的 {boundKeyIds(editingRelay).length} 把推流金鑰（{boundKeysTitle(boundKeyIds(editingRelay))}）。
+        </span>
       </div>
     {/if}
 
@@ -1627,9 +2016,9 @@
 
       <p class="text-xs leading-relaxed text-zinc-400">
         {#if secretModalRelay.is_enabled}
-          儲存後會立即套用{selectedLiveStream ? '（直播中會以新串流碼重新連線）' : ''}。直播結束時，本場使用的串流碼會自動清除；若你在直播中把它改成新的串流碼，新碼會保留給下一場。
+          儲存後會立即套用{#if secretModalHasAnyLive}（{#if !selectedLiveStream && secretModalOtherLiveIds.length > 0}其他綁定金鑰「{liveBoundKeysTitle(secretModalOtherLiveIds)}」正在直播，直播中的綁定金鑰會以新串流碼重新連線或啟動轉推{:else if selectedLiveStream && secretModalOtherLiveIds.length > 0}目前金鑰與「{liveBoundKeysTitle(secretModalOtherLiveIds)}」正在直播，直播中的綁定金鑰會以新串流碼重新連線或啟動轉推{:else}直播中的綁定金鑰會以新串流碼重新連線或啟動轉推{/if}）{/if}。共享一次性目標：只要仍有綁定金鑰正在直播，本場串流碼會保留到最後一把直播中的金鑰結束才清除。若在直播中把它改成新的串流碼，新碼會保留給下一場。
         {:else}
-          此轉推目標目前停用；儲存後需先啟用它才會開始轉推。直播結束時，本場使用的串流碼會自動清除。
+          此轉推目標目前停用；儲存後需先啟用它才會開始轉推。共享一次性目標：只要仍有綁定金鑰正在直播，本場串流碼會保留到最後一把直播中的金鑰結束才清除。若在直播中把它改成新的串流碼，新碼會保留給下一場。
         {/if}
       </p>
 
@@ -1696,12 +2085,218 @@
   {/snippet}
 </Modal>
 
+<!-- Bind / Manage Shared Relay Target Modal -->
+<Modal
+  open={bindModalOpen}
+  title={selectedKey ? '綁定共享轉推目標' : '共享轉推目標庫'}
+  description={selectedKey
+    ? `將既有共享轉推目標綁定至「${selectedKey.title || maskSecret(selectedKey.stream_key)}」。設定與串流碼會由所有已綁定金鑰共用。`
+    : '管理既有的共享轉推目標。可編輯設定或刪除不再使用的目標。'}
+  size="lg"
+  onclose={closeBindRelayModal}
+  dismissible={bindingRelayId === null}
+>
+  <div class="space-y-4">
+    {#if bindActionError}
+      <div
+        role="alert"
+        class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+      >
+        <Icon name="alert" size={15} class="mt-0.5 shrink-0 text-rose-400" />
+        <span>{bindActionError}</span>
+      </div>
+    {/if}
+
+    {#if libraryLoading}
+      <div class="space-y-3">
+        {#each [1, 2, 3] as n (n)}
+          <div class="h-24 animate-pulse rounded-xl bg-zinc-900/90"></div>
+        {/each}
+      </div>
+    {:else if libraryError}
+      <div
+        role="alert"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+      >
+        <div class="flex items-center gap-2">
+          <Icon name="alert" size={15} class="shrink-0 text-rose-400" />
+          <span>{libraryError}</span>
+        </div>
+        <button
+          type="button"
+          onclick={loadLibraryRelays}
+          class="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 text-xs font-medium transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+        >
+          <Icon name="refresh" size={12} />
+          <span>重試</span>
+        </button>
+      </div>
+    {:else if libraryRelays.length === 0}
+      <div
+        class="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/10 bg-zinc-950/40 px-6 py-10 text-center"
+      >
+        <div
+          class="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900 text-zinc-400"
+        >
+          <Icon name="link" size={20} />
+        </div>
+        {#if selectedKey}
+          <p class="text-sm font-medium text-zinc-200">目前沒有可綁定的共享轉推目標，請先新增轉推目標</p>
+          <button
+            type="button"
+            onclick={() => {
+              closeBindRelayModal();
+              openCreateRelayModal();
+            }}
+            class="mt-4 inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+          >
+            <Icon name="plus" size={14} />
+            <span>新增轉推目標</span>
+          </button>
+        {:else}
+          <p class="text-sm font-medium text-zinc-200">尚未建立任何共享轉推目標</p>
+        {/if}
+      </div>
+    {:else if selectedKey && bindableRelays.length === 0}
+      <div
+        class="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/10 bg-zinc-950/40 px-6 py-10 text-center"
+      >
+        <div
+          class="mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900 text-emerald-400"
+        >
+          <Icon name="check" size={20} />
+        </div>
+        <p class="text-sm font-medium text-zinc-200">共享目標庫中的所有轉推目標皆已綁定至此推流金鑰</p>
+        <p class="mt-1 text-xs text-zinc-400">如需加入新的平台目標，請點擊「新增轉推目標」。</p>
+        <button
+          type="button"
+          onclick={() => {
+            closeBindRelayModal();
+            openCreateRelayModal();
+          }}
+          class="mt-4 inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+        >
+          <Icon name="plus" size={14} />
+          <span>新增轉推目標</span>
+        </button>
+      </div>
+    {:else}
+      <div class="space-y-3">
+        {#each displayedLibraryRelays as relay (relay.id)}
+          {const boundIds = $derived(boundKeyIds(relay))}
+          {const isBindingThis = $derived(bindingRelayId === relay.id)}
+          {const owner = $derived(userById.get(relay.user_id))}
+          <div
+            class="flex flex-col gap-3 rounded-xl border border-white/10 bg-zinc-900/65 p-4 transition-colors hover:border-white/18 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <PlatformBadge platform={relay.platform} />
+                <span class="truncate text-sm font-semibold text-zinc-100">{relay.name}</span>
+                {#if relay.is_one_time}
+                  <span
+                    class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
+                  >
+                    一次性
+                  </span>
+                {/if}
+                <span
+                  class={`inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${
+                    relay.is_enabled
+                      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                      : 'border-white/10 bg-zinc-800/80 text-zinc-400'
+                  }`}
+                >
+                  {relay.is_enabled ? '已啟用' : '已停用'}
+                </span>
+              </div>
+
+              <div class="font-mono-num break-all text-xs text-zinc-400">{relay.rtmp_url}</div>
+
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <span class="text-zinc-400">
+                  推流碼：
+                  {#if relay.stream_secret === ''}
+                    <span class={relay.is_one_time ? 'text-sky-300/90' : 'text-zinc-500'}>尚未設定</span>
+                  {:else}
+                    <span class="font-mono-num break-all text-zinc-200">{relay.stream_secret}</span>
+                  {/if}
+                </span>
+                <span class="text-zinc-600 max-sm:hidden">·</span>
+                <span
+                  title={boundIds.length > 0 ? boundKeysTitle(boundIds) : undefined}
+                  class="text-zinc-300"
+                >
+                  {boundIds.length > 0 ? `已綁定 ${boundIds.length} 把金鑰` : '尚未綁定任何金鑰'}
+                  {#if boundIds.length > 0}
+                    <span class="sr-only">（{boundKeysTitle(boundIds)}）</span>
+                  {/if}
+                </span>
+                {#if authStore.isAdmin && owner && (selectedKey ? relay.user_id !== selectedKey.user_id : relay.user_id !== (authStore.user?.id ?? -1))}
+                  <span class="text-zinc-600 max-sm:hidden">·</span>
+                  <span class="text-zinc-400">擁有者 {owner.username}</span>
+                {/if}
+              </div>
+            </div>
+
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
+              <button
+                type="button"
+                disabled={bindingRelayId !== null}
+                aria-label={`編輯「${relay.name}」`}
+                onclick={() => handleEditFromLibrary(relay)}
+                class="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[38px]"
+              >
+                <Icon name="edit" size={13} />
+                <span>編輯</span>
+              </button>
+              <button
+                type="button"
+                disabled={bindingRelayId !== null}
+                aria-label={`刪除「${relay.name}」`}
+                onclick={() => handleDeleteFromLibrary(relay)}
+                class="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg px-2.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[38px]"
+              >
+                <Icon name="trash" size={13} />
+                <span>刪除</span>
+              </button>
+              {#if selectedKey}
+                <button
+                  type="button"
+                  disabled={bindingRelayId !== null}
+                  aria-label={`綁定「${relay.name}」`}
+                  onclick={() => handleBindRelay(relay)}
+                  class="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-55 max-sm:flex-1"
+                >
+                  <Icon name={isBindingThis ? 'spinner' : 'link'} size={14} />
+                  <span>綁定</span>
+                </button>
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+
+  {#snippet footer()}
+    <button
+      type="button"
+      disabled={bindingRelayId !== null}
+      onclick={closeBindRelayModal}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
+    >
+      關閉
+    </button>
+  {/snippet}
+</Modal>
+
 <!-- Delete Stream Key Confirm -->
 <ConfirmDialog
   open={deleteKeyTarget !== null}
   title="確認刪除推流金鑰"
   message={deleteKeyTarget
-    ? `確定要刪除「${deleteKeyTarget.title || maskSecret(deleteKeyTarget.stream_key)}」嗎？此操作將立即中斷正在進行的推流，並永久移除其所有轉推目標。`
+    ? `確定要刪除「${deleteKeyTarget.title || maskSecret(deleteKeyTarget.stream_key)}」嗎？此操作將立即中斷正在進行的推流，並解除其所有轉推目標綁定（共享轉推目標本身會保留）。`
     : ''}
   confirmLabel="確認刪除"
   busy={deletingKey}
@@ -1727,12 +2322,35 @@
   oncancel={() => (disableKeyTarget = null)}
 />
 
+<!-- Unbind Live Relay Confirm -->
+<ConfirmDialog
+  open={unbindRelayTarget !== null}
+  title="確認解除綁定"
+  message={unbindRelayTarget && selectedKey
+    ? `確定要從「${selectedKey.title || maskSecret(selectedKey.stream_key)}」解除綁定「${unbindRelayTarget.name}」嗎？此金鑰的該平台轉推輸出將立即停止，共享轉推目標本身會保留在目標庫中${boundKeyIds(unbindRelayTarget).length > 1 ? '，其他已綁定金鑰不受影響' : ''}。`
+    : ''}
+  confirmLabel="確認解除"
+  tone="warning"
+  busy={unbindRelayTarget ? Boolean(unbindingRelayIds[unbindRelayTarget.id]) : false}
+  onconfirm={() => {
+    if (unbindRelayTarget && selectedKey) {
+      executeUnbindRelay(selectedKey.id, unbindRelayTarget);
+    }
+  }}
+  oncancel={() => {
+    if (unbindRelayTarget && unbindingRelayIds[unbindRelayTarget.id]) return;
+    unbindRelayTarget = null;
+  }}
+/>
+
 <!-- Delete Relay Confirm -->
 <ConfirmDialog
   open={deleteRelayTarget !== null}
   title="確認刪除轉推目標"
   message={deleteRelayTarget
-    ? `確定要移除轉推目標「${deleteRelayTarget.name}」嗎？若目前正在轉推，將立即停止該平台輸出。`
+    ? boundKeyIds(deleteRelayTarget).length > 1
+      ? `確定要刪除「${deleteRelayTarget.name}」嗎？此為共享轉推目標，已綁定 ${boundKeyIds(deleteRelayTarget).length} 把推流金鑰；刪除後將從所有金鑰移除，正在轉推的輸出也會立即停止。`
+      : `確定要移除轉推目標「${deleteRelayTarget.name}」嗎？若目前正在轉推，將立即停止該平台輸出。`
     : ''}
   confirmLabel="確認刪除"
   busy={deletingRelay}

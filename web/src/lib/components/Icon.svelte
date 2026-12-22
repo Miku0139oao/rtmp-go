@@ -25,6 +25,8 @@
     | 'arrow-up'
     | 'activity'
     | 'share'
+    | 'link'
+    | 'unlink'
     | 'key'
     | 'fingerprint'
     | 'lock'
@@ -177,6 +179,14 @@
     <circle cx="18" cy="19" r="2.5" />
     <line x1="8.3" y1="10.8" x2="15.7" y2="6.2" />
     <line x1="8.3" y1="13.2" x2="15.7" y2="17.8" />
+  {:else if name === 'link'}
+    <path d="M9 17H7A5 5 0 0 1 7 7h2" />
+    <path d="M15 7h2a5 5 0 1 1 0 10h-2" />
+    <line x1="8" y1="12" x2="16" y2="12" />
+  {:else if name === 'unlink'}
+    <path d="M15 7h2a5 5 0 0 1 0 10h-2" />
+    <path d="M9 17H7A5 5 0 0 1 7 7h2" />
+    <line x1="2" y1="2" x2="22" y2="22" />
   {:else if name === 'lock'}
     <rect x="4" y="11" width="16" height="10" rx="2" />
     <path d="M8 11V7a4 4 0 0 1 8 0v4" />
