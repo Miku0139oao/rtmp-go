@@ -1,0 +1,198 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Icon from './lib/components/Icon.svelte';
+  import Logo from './lib/components/Logo.svelte';
+  import Sidebar from './lib/components/Sidebar.svelte';
+  import Toast from './lib/components/Toast.svelte';
+  import { authStore } from './lib/stores/auth.svelte';
+  import { router } from './lib/stores/router.svelte';
+  import { statsStore } from './lib/stores/stats.svelte';
+  import { streamsStore } from './lib/stores/streams.svelte';
+  import Dashboard from './routes/Dashboard.svelte';
+  import Login from './routes/Login.svelte';
+  import StreamKeys from './routes/StreamKeys.svelte';
+  import Streams from './routes/Streams.svelte';
+  import Users from './routes/Users.svelte';
+
+  let mobileNavOpen = $state(false);
+
+  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/users', '/login']);
+
+  onMount(() => {
+    router.init();
+    authStore.init();
+    return () => {
+      router.destroy();
+      statsStore.stop();
+    };
+  });
+
+  // Start / stop shared WebSocket lifecycle based on authentication state
+  $effect(() => {
+    if (authStore.isAuthenticated) {
+      statsStore.start();
+    } else {
+      statsStore.reset();
+      streamsStore.reset();
+    }
+  });
+
+  // Route guards once auth status is resolved
+  $effect(() => {
+    if (authStore.loading) return;
+
+    if (!authStore.isAuthenticated) {
+      if (router.path !== '/login') {
+        router.navigate('/login', { replace: true });
+      }
+      return;
+    }
+
+    if (router.path === '/login') {
+      router.navigate('/', { replace: true });
+      return;
+    }
+
+    if (router.path === '/users' && !authStore.isAdmin) {
+      router.navigate('/', { replace: true });
+    }
+  });
+
+  // Close mobile nav on route changes
+  $effect(() => {
+    void router.path;
+    mobileNavOpen = false;
+  });
+
+  const currentPageTitle = $derived.by(() => {
+    switch (router.path) {
+      case '/':
+        return '總覽 Dashboard';
+      case '/streams':
+        return '活躍串流';
+      case '/stream-keys':
+        return '推流金鑰與轉推';
+      case '/users':
+        return '帳號管理';
+      default:
+        return '找不到頁面';
+    }
+  });
+
+  const isNotFound = $derived(authStore.isAuthenticated && !knownPaths.has(router.path));
+</script>
+
+{#if authStore.loading}
+  <div class="bg-console-grid flex min-h-screen w-full flex-col items-center justify-center gap-4 px-4">
+    <div class="flex flex-col items-center gap-3">
+      <Logo size={42} />
+      <div class="flex items-center gap-2 text-sm text-zinc-300">
+        <Icon name="spinner" size={16} class="text-emerald-400" />
+        <span>正在確認登入狀態…</span>
+      </div>
+    </div>
+  </div>
+{:else if !authStore.isAuthenticated || router.path === '/login'}
+  <Login />
+{:else}
+  <div class="min-h-screen bg-zinc-950 text-zinc-100">
+    <Sidebar mobileOpen={mobileNavOpen} onclosemobile={() => (mobileNavOpen = false)} />
+
+    <div class="flex min-h-screen flex-col lg:pl-64">
+      <!-- Mobile top bar -->
+      <header
+        class="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-white/8 bg-zinc-950/88 px-4 backdrop-blur-md lg:hidden"
+      >
+        <div class="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            onclick={() => (mobileNavOpen = true)}
+            aria-label="開啟導覽選單"
+            class="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900/80 text-zinc-200 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+          >
+            <Icon name="menu" size={19} />
+          </button>
+          <span class="truncate text-sm font-semibold tracking-tight text-zinc-100">
+            {currentPageTitle}
+          </span>
+        </div>
+
+        <span
+          class={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+            statsStore.status === 'connected'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+              : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+          }`}
+        >
+          <span
+            class={`h-1.5 w-1.5 rounded-full ${
+              statsStore.status === 'connected' ? 'bg-emerald-400' : 'bg-amber-400'
+            }`}
+            aria-hidden="true"
+          ></span>
+          <span>{statsStore.status === 'connected' ? '即時' : '重連中'}</span>
+        </span>
+      </header>
+
+      <!-- Global WS Disconnected Banner -->
+      {#if statsStore.status === 'reconnecting' || statsStore.status === 'disconnected'}
+        <div
+          role="status"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 sm:px-6 lg:px-8"
+        >
+          <div class="flex items-center gap-2">
+            <Icon name="wifi-off" size={15} class="text-amber-400" />
+            <span>
+              即時監控 WebSocket 已中斷，
+              {#if statsStore.status === 'reconnecting'}
+                將於 {statsStore.nextRetrySeconds} 秒後自動重連（第 {statsStore.reconnectAttempt} 次）。
+              {:else}
+                目前未連線至後端即時推送。
+              {/if}
+            </span>
+          </div>
+          <button
+            type="button"
+            onclick={() => statsStore.retryNow()}
+            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+          >
+            <Icon name="refresh" size={12} />
+            <span>立即重連</span>
+          </button>
+        </div>
+      {/if}
+
+      <main class="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+        {#if router.path === '/'}
+          <Dashboard />
+        {:else if router.path === '/streams'}
+          <Streams />
+        {:else if router.path === '/stream-keys'}
+          <StreamKeys />
+        {:else if router.path === '/users' && authStore.isAdmin}
+          <Users />
+        {:else if isNotFound}
+          <div class="console-card mx-auto my-16 flex max-w-md flex-col items-center rounded-2xl px-6 py-12 text-center">
+            <div class="font-mono-num mb-3 text-4xl font-semibold tracking-tight text-zinc-200">
+              404
+            </div>
+            <h1 class="text-lg font-semibold text-zinc-50">找不到此頁面</h1>
+            <p class="mt-2 text-sm text-zinc-400">
+              路徑 <code class="font-mono-num rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-200">{router.path}</code> 不存在，請返回控制台總覽。
+            </p>
+            <button
+              type="button"
+              onclick={() => router.navigate('/')}
+              class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              <Icon name="dashboard" size={16} />
+              <span>返回總覽</span>
+            </button>
+          </div>
+        {/if}
+      </main>
+    </div>
+  </div>
+{/if}
+
+<Toast />

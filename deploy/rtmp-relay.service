@@ -1,0 +1,72 @@
+# systemd unit for the pure-Go RTMP/RTMPS relay server.
+#
+# Layout assumed by this example:
+#   /opt/rtmp-relay/rtmp-relay          the static Linux binary (make build-linux)
+#   /etc/rtmp-relay/env                 environment file (see deploy/env.example)
+#   /var/lib/rtmp-relay/                SQLite database directory (DB_PATH)
+#
+# Install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin rtmp-relay  # only if not running as caddy
+#   sudo mkdir -p /opt/rtmp-relay /etc/rtmp-relay /var/lib/rtmp-relay
+#   sudo cp bin/rtmp-relay-linux-amd64 /opt/rtmp-relay/rtmp-relay
+#   sudo cp deploy/env.example /etc/rtmp-relay/env && sudo chmod 600 /etc/rtmp-relay/env
+#   sudo cp deploy/rtmp-relay.service /etc/systemd/system/rtmp-relay.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rtmp-relay
+#
+# Caddy certificate read access (RTMPS hot reload):
+#   Caddy (official package) runs as user/group "caddy" and stores issued
+#   certificates under /var/lib/caddy/.local/share/caddy/certificates/ with mode
+#   0600 (owner "caddy"). Because the files are owner-only, the simplest robust
+#   setup is to run rtmp-relay as the same "caddy" user below, so it can read
+#   renewed certificates without copying them and without restarting:
+#
+#     sudo chown -R caddy:caddy /var/lib/rtmp-relay
+#
+#   If you prefer a dedicated "rtmp-relay" user instead, you must arrange read
+#   access yourself, e.g. run a small Caddy hook/cron that copies the renewed
+#   cert+key into /etc/rtmp-relay/tls/ with owner root, group rtmp-relay, mode
+#   0640, and point TLS_CERT_FILE / TLS_KEY_FILE there. The Go server only needs
+#   read access to the two files and re-checks their mtime on every TLS
+#   handshake, so replaced files are picked up automatically (no restart).
+#
+# Firewall: allow tcp/80 + tcp/443 (Caddy), tcp/1935 (RTMP) and tcp/1936 (RTMPS).
+# The HTTP listener (127.0.0.1:8080) must stay bound to loopback.
+
+[Unit]
+Description=RTMP Relay Server (pure Go RTMP/RTMPS multi-platform relay)
+Documentation=file:/opt/rtmp-relay/README.md
+After=network-online.target caddy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Same user as Caddy so the 0600 certificate files are readable for RTMPS.
+# (See the certificate notes above if you switch to a dedicated user.)
+User=caddy
+Group=caddy
+WorkingDirectory=/opt/rtmp-relay
+EnvironmentFile=/etc/rtmp-relay/env
+ExecStart=/opt/rtmp-relay/rtmp-relay
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# The only writable path the service needs (SQLite DB + WAL files).
+ReadWritePaths=/var/lib/rtmp-relay
+# Certificate directory is only read during TLS handshakes.
+ReadOnlyPaths=/var/lib/caddy
+
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

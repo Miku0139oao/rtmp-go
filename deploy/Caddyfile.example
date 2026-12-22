@@ -1,0 +1,49 @@
+# Standard Caddy (no plugins required) terminates HTTPS and reverse-proxies the
+# Go server's WebUI, REST API, WebSocket and HTTP-FLV preview.
+#
+#   - DNS for stream.example.com must point at this VPS; ports 80/443 open.
+#   - The Go server listens on 127.0.0.1:8080 (HTTP_ADDR) and is never exposed
+#     directly.
+#   - RTMP (1935) and RTMPS (1936) are served by the Go server itself, not by
+#     Caddy. Caddy only obtains and renews the TLS certificate files; the Go
+#     server hot-reloads them from disk (TLS_CERT_FILE / TLS_KEY_FILE).
+#
+# Usage: sudo cp deploy/Caddyfile.example /etc/caddy/Caddyfile
+#        sudo systemctl reload caddy
+
+stream.example.com {
+	# HTTP-FLV preview: disable response buffering/compression so FLV tags are
+	# flushed to the player the moment they arrive.
+	handle /live/*.flv {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+
+	# WebUI, REST API and the /api/v1/ws WebSocket (Caddy proxies Upgrade
+	# requests automatically).
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+}
+
+# Where Caddy stores the certificate files it issues (default location for a
+# caddy installed from the official package, running as user "caddy"):
+#
+#   /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/stream.example.com/stream.example.com.crt
+#   /var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/stream.example.com/stream.example.com.key
+#
+# Run `sudo caddy environ | grep XDG_DATA_HOME` or `caddy list-certificates`
+# (as the caddy user) to confirm the exact path on your machine. Caddy writes
+# these files with mode 0600 owned by "caddy"; see deploy/rtmp-relay.service for
+# how the Go server is granted read access and hot-reloads renewals.

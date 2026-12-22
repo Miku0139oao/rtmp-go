@@ -1,0 +1,912 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"rtmp-relay/internal/auth"
+	"rtmp-relay/internal/db"
+	"rtmp-relay/internal/rtmp"
+)
+
+type testEnv struct {
+	t      *testing.T
+	db     *db.DB
+	hub    *rtmp.Hub
+	relays *rtmp.RelayManager
+	router *Router
+	srv    *httptest.Server
+	tokens *auth.TokenManager
+	client *http.Client
+
+	admin, alice, bob          *db.User
+	adminTok, aliceTok, bobTok string
+}
+
+func mustCreateUser(t *testing.T, d *db.DB, username, hash, role string) *db.User {
+	t.Helper()
+	u, err := d.CreateUser(context.Background(), username, hash, role)
+	if err != nil {
+		t.Fatalf("create user %s: %v", username, err)
+	}
+	return u
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	database, err := db.Open(filepath.Join(t.TempDir(), "api.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	hub := rtmp.NewHub()
+	relays := rtmp.NewRelayManager(hub, rtmp.RelayManagerOptions{
+		BaseBackoff: 60 * time.Millisecond,
+		MaxBackoff:  150 * time.Millisecond,
+		DialTimeout: time.Second,
+		QueueSize:   32,
+	})
+	tokens := auth.NewTokenManager("api-test-secret", time.Hour)
+	router := NewRouter(Options{
+		PublicDomain: "stream.test",
+		RTMPEnabled:  true,
+		RTMPPort:     1935,
+		RTMPSEnabled: true,
+		RTMPSPort:    1936,
+	}, database, hub, relays, tokens)
+	srv := httptest.NewServer(router)
+	jar, _ := cookiejar.New(nil)
+	e := &testEnv{
+		t: t, db: database, hub: hub, relays: relays, router: router, srv: srv, tokens: tokens,
+		client: &http.Client{Jar: jar, Timeout: 10 * time.Second},
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		router.Close()
+		relays.StopAll()
+		hub.KickAll()
+		database.Close()
+	})
+	hash, err := auth.HashPassword("password123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	e.admin = mustCreateUser(t, database, "admin", hash, db.RoleAdmin)
+	e.alice = mustCreateUser(t, database, "alice", hash, db.RoleUser)
+	e.bob = mustCreateUser(t, database, "bob", hash, db.RoleUser)
+	e.adminTok, _ = tokens.Generate(e.admin)
+	e.aliceTok, _ = tokens.Generate(e.alice)
+	e.bobTok, _ = tokens.Generate(e.bob)
+	return e
+}
+
+func (e *testEnv) do(method, path, token string, body any) (int, map[string]any, http.Header) {
+	e.t.Helper()
+	raw, headers := e.doRaw(method, path, token, body)
+	var m map[string]any
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	return headers.status, m, headers.header
+}
+
+type rawResp struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (e *testEnv) doRaw(method, path, token string, body any) ([]byte, rawResp) {
+	e.t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		switch b := body.(type) {
+		case string:
+			rdr = strings.NewReader(b)
+		default:
+			data, err := json.Marshal(body)
+			if err != nil {
+				e.t.Fatalf("marshal body: %v", err)
+			}
+			rdr = bytes.NewReader(data)
+		}
+	}
+	req, err := http.NewRequest(method, e.srv.URL+path, rdr)
+	if err != nil {
+		e.t.Fatalf("NewRequest %s %s: %v", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		e.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	return data, rawResp{status: resp.StatusCode, header: resp.Header, body: data}
+}
+
+func num(t *testing.T, m map[string]any, key string) float64 {
+	t.Helper()
+	v, ok := m[key].(float64)
+	if !ok {
+		t.Fatalf("field %q is not a number in %v", key, m)
+	}
+	return v
+}
+
+func str(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key].(string)
+	if !ok {
+		t.Fatalf("field %q is not a string in %v", key, m)
+	}
+	return v
+}
+
+func TestAuthEndpoints(t *testing.T) {
+	e := newTestEnv(t)
+
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("me without token: status %d, want 401", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/streams", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("streams without token: status %d, want 401", status)
+	}
+	if status, _, _ := e.do("POST", "/api/v1/auth/login", "", "not-json"); status != http.StatusBadRequest {
+		t.Fatalf("login bad JSON: status %d, want 400", status)
+	}
+	if status, m, _ := e.do("POST", "/api/v1/auth/login", "", map[string]any{"username": "alice", "password": "wrong-pass"}); status != http.StatusUnauthorized || m["error"] == "" {
+		t.Fatalf("login wrong password: status %d body %v, want 401", status, m)
+	}
+
+	// Successful login sets the HttpOnly cookie and returns token + user.
+	status, m, hdr := e.do("POST", "/api/v1/auth/login", "", map[string]any{"username": "alice", "password": "password123"})
+	if status != http.StatusOK {
+		t.Fatalf("login alice: status %d body %v", status, m)
+	}
+	if tok := str(t, m, "token"); tok == "" {
+		t.Fatal("login did not return a token")
+	}
+	user := m["user"].(map[string]any)
+	if user["username"] != "alice" || user["role"] != "user" {
+		t.Fatalf("login user = %v", user)
+	}
+	setCookie := hdr.Get("Set-Cookie")
+	if !strings.Contains(setCookie, auth.CookieName+"=") || !strings.Contains(strings.ToLower(setCookie), "httponly") {
+		t.Fatalf("login Set-Cookie = %q, want HttpOnly %s cookie", setCookie, auth.CookieName)
+	}
+
+	// The cookie jar now authenticates /auth/me without an Authorization header.
+	status, m, _ = e.do("GET", "/api/v1/auth/me", "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("me via cookie: status %d body %v", status, m)
+	}
+	if m["user"].(map[string]any)["username"] != "alice" {
+		t.Fatalf("me via cookie user = %v", m["user"])
+	}
+
+	// Server info.
+	status, m, _ = e.do("GET", "/api/v1/server-info", e.aliceTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("server-info: status %d", status)
+	}
+	if m["public_domain"] != "stream.test" || m["rtmp_enabled"] != true || num(t, m, "rtmp_port") != 1935 || m["rtmps_enabled"] != true || num(t, m, "rtmps_port") != 1936 {
+		t.Fatalf("server-info = %v", m)
+	}
+
+	// Logout clears the cookie.
+	if status, m, _ := e.do("POST", "/api/v1/auth/logout", "", nil); status != http.StatusOK || m["ok"] != true {
+		t.Fatalf("logout: status %d body %v", status, m)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("me after logout: status %d, want 401", status)
+	}
+
+	// Disabled accounts cannot log in.
+	hash, _ := auth.HashPassword("password123")
+	ghost := mustCreateUser(t, e.db, "ghost", hash, db.RoleUser)
+	ghost.IsActive = false
+	if _, err := e.db.UpdateUser(context.Background(), ghost); err != nil {
+		t.Fatalf("deactivate ghost: %v", err)
+	}
+	if status, m, _ := e.do("POST", "/api/v1/auth/login", "", map[string]any{"username": "ghost", "password": "password123"}); status != http.StatusForbidden || m["error"] == "" {
+		t.Fatalf("login disabled account: status %d body %v, want 403", status, m)
+	}
+}
+
+func TestUsersAdminAndDeactivationKicksStreams(t *testing.T) {
+	e := newTestEnv(t)
+
+	if status, _, _ := e.do("GET", "/api/v1/users", e.aliceTok, nil); status != http.StatusForbidden {
+		t.Fatalf("GET /users as user: status %d, want 403", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/users", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("GET /users anonymous: status %d, want 401", status)
+	}
+	raw, resp := e.doRaw("GET", "/api/v1/users", e.adminTok, nil)
+	if resp.status != http.StatusOK {
+		t.Fatalf("GET /users as admin: status %d", resp.status)
+	}
+	if strings.Contains(string(raw), "password_hash") || strings.Contains(string(raw), "$2a$") {
+		t.Fatalf("users response leaked password hashes: %s", raw)
+	}
+	var list struct {
+		Users []db.User `json:"users"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil || len(list.Users) != 3 {
+		t.Fatalf("users list = %d users (err %v), want 3", len(list.Users), err)
+	}
+
+	// Create validations.
+	badCreates := []map[string]any{
+		{"username": "ab", "password": "carolpass1", "role": "user"},
+		{"username": "bad name", "password": "carolpass1", "role": "user"},
+		{"username": "carol", "password": "short", "role": "user"},
+		{"username": "carol", "password": "carolpass1", "role": "superuser"},
+	}
+	for i, body := range badCreates {
+		if status, _, _ := e.do("POST", "/api/v1/users", e.adminTok, body); status != http.StatusBadRequest {
+			t.Fatalf("bad create #%d: status %d, want 400", i, status)
+		}
+	}
+	status, m, _ := e.do("POST", "/api/v1/users", e.adminTok, map[string]any{"username": "carol", "password": "carolpass1", "role": "user"})
+	if status != http.StatusCreated {
+		t.Fatalf("create carol: status %d body %v", status, m)
+	}
+	carolID := int64(num(t, m["user"].(map[string]any), "id"))
+	if status, _, _ := e.do("POST", "/api/v1/users", e.adminTok, map[string]any{"username": "carol", "password": "carolpass1"}); status != http.StatusConflict {
+		t.Fatalf("duplicate user: status %d, want 409", status)
+	}
+
+	// Self-protection.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), e.adminTok, map[string]any{"is_active": false}); status != http.StatusBadRequest {
+		t.Fatalf("admin self-deactivate: status %d, want 400", status)
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), e.adminTok, map[string]any{"role": "user"}); status != http.StatusBadRequest {
+		t.Fatalf("admin self-demote: status %d, want 400", status)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/users/"+itoa(e.admin.ID), e.adminTok, nil); status != http.StatusBadRequest {
+		t.Fatalf("admin self-delete: status %d, want 400", status)
+	}
+
+	// Password reset changes the login password.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(carolID), e.adminTok, map[string]any{"password": "newcarolpass"}); status != http.StatusOK {
+		t.Fatalf("reset carol password: status %d", status)
+	}
+	client2 := &http.Client{Timeout: 5 * time.Second}
+	login := func(username, password string) int {
+		body, _ := json.Marshal(map[string]string{"username": username, "password": password})
+		r, err := client2.Post(e.srv.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("login request: %v", err)
+		}
+		r.Body.Close()
+		return r.StatusCode
+	}
+	if code := login("carol", "carolpass1"); code != http.StatusUnauthorized {
+		t.Fatalf("login with old password: status %d, want 401", code)
+	}
+	if code := login("carol", "newcarolpass"); code != http.StatusOK {
+		t.Fatalf("login with new password: status %d, want 200", code)
+	}
+
+	// Deactivating bob kicks his live stream and invalidates his token.
+	var kicked atomic.Bool
+	stream, _ := e.hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "bobkey", StreamKeyID: 99, UserID: e.bob.ID, Username: "bob"}, func() { kicked.Store(true) })
+	defer e.hub.Unregister(stream)
+	status, m, _ = e.do("PUT", "/api/v1/users/"+itoa(e.bob.ID), e.adminTok, map[string]any{"is_active": false})
+	if status != http.StatusOK || m["user"].(map[string]any)["is_active"] != false {
+		t.Fatalf("deactivate bob: status %d body %v", status, m)
+	}
+	if !kicked.Load() {
+		t.Fatal("deactivating bob did not kick his live stream")
+	}
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", e.bobTok, nil); status != http.StatusUnauthorized {
+		t.Fatalf("deactivated bob's token: status %d, want 401", status)
+	}
+	// Reactivate bob: his existing token works again (middleware reloads the user from DB).
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.bob.ID), e.adminTok, map[string]any{"is_active": true}); status != http.StatusOK {
+		t.Fatalf("reactivate bob: status %d", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/auth/me", e.bobTok, nil); status != http.StatusOK {
+		t.Fatalf("reactivated bob's token: status %d, want 200", status)
+	}
+
+	// Last-admin guard across admins: create a second admin, demote the first via the second, then the second is protected.
+	status, m, _ = e.do("POST", "/api/v1/users", e.adminTok, map[string]any{"username": "dave", "password": "davepass123", "role": "admin"})
+	if status != http.StatusCreated {
+		t.Fatalf("create admin dave: status %d", status)
+	}
+	dave := m["user"].(map[string]any)
+	daveID := int64(num(t, dave, "id"))
+	// dave logs in.
+	body, _ := json.Marshal(map[string]string{"username": "dave", "password": "davepass123"})
+	resp2, err := client2.Post(e.srv.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("login dave: %v", err)
+	}
+	var daveLogin map[string]any
+	_ = json.NewDecoder(resp2.Body).Decode(&daveLogin)
+	resp2.Body.Close()
+	daveTok := daveLogin["token"].(string)
+
+	// dave (not self) demotes admin -> allowed because two active admins exist.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), daveTok, map[string]any{"role": "user"}); status != http.StatusOK {
+		t.Fatalf("dave demotes admin: status %d, want 200", status)
+	}
+	// Restore admin role using dave; then dave is self-protected and cannot be demoted/deactivated.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), daveTok, map[string]any{"role": "admin"}); status != http.StatusOK {
+		t.Fatalf("dave restores admin: status %d", status)
+	}
+	// Make dave the only active admin, then admin (as another admin token? admin is active too).
+	// Deactivate admin via dave, leaving dave as the only active admin.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(e.admin.ID), daveTok, map[string]any{"is_active": false}); status != http.StatusOK {
+		t.Fatalf("dave deactivates admin: status %d", status)
+	}
+	// Now another admin can't easily exist; dave self-guard and last-admin guard both reject deactivation.
+	if status, _, _ := e.do("PUT", "/api/v1/users/"+itoa(daveID), daveTok, map[string]any{"is_active": false}); status != http.StatusBadRequest {
+		t.Fatalf("last admin self-deactivate: status %d, want 400", status)
+	}
+	// Deleting oneself is rejected; deleting a regular user works.
+	if status, _, _ := e.do("DELETE", "/api/v1/users/"+itoa(carolID), daveTok, nil); status != http.StatusOK {
+		t.Fatalf("delete carol: status %d, want 200", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/users", e.adminTok, nil); status != http.StatusUnauthorized {
+		t.Fatalf("deactivated admin token: status %d, want 401", status)
+	}
+}
+
+func itoa(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+func createKey(t *testing.T, e *testEnv, token string, body map[string]any) map[string]any {
+	t.Helper()
+	status, m, _ := e.do("POST", "/api/v1/stream-keys", token, body)
+	if status != http.StatusCreated {
+		t.Fatalf("create stream key %v: status %d body %v", body, status, m)
+	}
+	return m["stream_key"].(map[string]any)
+}
+
+func TestStreamKeyOwnershipAndRelaySecrets(t *testing.T) {
+	e := newTestEnv(t)
+
+	status, m, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, map[string]any{})
+	if status != http.StatusCreated {
+		t.Fatalf("create default key: status %d body %v", status, m)
+	}
+	k1 := m["stream_key"].(map[string]any)
+	if k1["app_name"] != "live" || !strings.HasPrefix(k1["stream_key"].(string), "sk_") || k1["is_live"] != false || k1["username"] != "alice" {
+		t.Fatalf("unexpected default stream key: %v", k1)
+	}
+	k1ID := int64(num(t, k1, "id"))
+
+	k2 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_custom_key", "title": "Main stream"})
+	k2ID := int64(num(t, k2, "id"))
+
+	if status, _, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, map[string]any{"stream_key": "alice_custom_key"}); status != http.StatusConflict {
+		t.Fatalf("duplicate stream key: status %d, want 409", status)
+	}
+	for i, body := range []map[string]any{
+		{"app_name": "bad app"},
+		{"stream_key": "ab"},
+		{"stream_key": "has/slash"},
+	} {
+		if status, _, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, body); status != http.StatusBadRequest {
+			t.Fatalf("invalid stream key #%d: status %d, want 400", i, status)
+		}
+	}
+
+	// Listing respects ownership.
+	status, m, _ = e.do("GET", "/api/v1/stream-keys", e.aliceTok, nil)
+	if status != http.StatusOK || len(m["stream_keys"].([]any)) != 2 {
+		t.Fatalf("alice stream keys: status %d body %v", status, m)
+	}
+	status, m, _ = e.do("GET", "/api/v1/stream-keys", e.bobTok, nil)
+	if status != http.StatusOK || len(m["stream_keys"].([]any)) != 0 {
+		t.Fatalf("bob stream keys: status %d body %v", status, m)
+	}
+	status, m, _ = e.do("GET", "/api/v1/stream-keys", e.adminTok, nil)
+	if status != http.StatusOK || len(m["stream_keys"].([]any)) != 2 {
+		t.Fatalf("admin stream keys: status %d body %v", status, m)
+	}
+
+	// Bob cannot touch Alice's keys or relays.
+	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k1ID), e.bobTok, map[string]any{"title": "hacked"}); status != http.StatusNotFound {
+		t.Fatalf("bob updates alice key: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob deletes alice key: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob lists alice relays: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.bobTok, map[string]any{"platform": "custom", "name": "x", "rtmp_url": "rtmp://h/app", "stream_secret": "secret"}); status != http.StatusNotFound {
+		t.Fatalf("bob creates relay on alice key: status %d, want 404", status)
+	}
+
+	// Create relay: secret is masked to the last 4 characters.
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "YT Main", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "stream_secret": "yt-secret-abcd",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create relay: status %d body %v", status, m)
+	}
+	relay := m["relay"].(map[string]any)
+	relayID := int64(num(t, relay, "id"))
+	if relay["stream_secret"] != "••••••••abcd" {
+		t.Fatalf("relay secret not masked: %v", relay["stream_secret"])
+	}
+	if relay["state"] != "offline" || relay["is_enabled"] != true {
+		t.Fatalf("offline relay state = %v enabled=%v", relay["state"], relay["is_enabled"])
+	}
+
+	// List is masked; reveal endpoint returns the full secret to owner/admin only.
+	_, m, _ = e.do("GET", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, nil)
+	relays := m["relays"].([]any)
+	if len(relays) != 1 || relays[0].(map[string]any)["stream_secret"] != "••••••••abcd" {
+		t.Fatalf("relays list = %v", m)
+	}
+	status, m, _ = e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.aliceTok, nil)
+	if status != http.StatusOK || m["stream_secret"] != "yt-secret-abcd" {
+		t.Fatalf("reveal secret as owner: status %d body %v", status, m)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("reveal secret as bob: status %d, want 404", status)
+	}
+	if status, m, _ := e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.adminTok, nil); status != http.StatusOK || m["stream_secret"] != "yt-secret-abcd" {
+		t.Fatalf("reveal secret as admin: status %d body %v", status, m)
+	}
+
+	// Invalid relay payloads.
+	invalid := []map[string]any{
+		{"platform": "tiktok", "name": "x", "rtmp_url": "rtmp://h/app", "stream_secret": "secret"},
+		{"platform": "custom", "name": "x", "rtmp_url": "https://h/app", "stream_secret": "secret"},
+		{"platform": "custom", "name": "x", "rtmp_url": "rtmp://h", "stream_secret": "secret"},
+		{"platform": "custom", "name": "x", "rtmp_url": "rtmp://h/app", "stream_secret": ""},
+		{"platform": "custom", "name": "", "rtmp_url": "rtmp://h/app", "stream_secret": "secret"},
+	}
+	for i, body := range invalid {
+		if status, _, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, body); status != http.StatusBadRequest {
+			t.Fatalf("invalid relay #%d: status %d, want 400", i, status)
+		}
+	}
+	// rtmps:// and query-style secrets are accepted.
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "bilibili", "name": "Bilibili", "rtmp_url": "rtmps://live-push.bilivideo.com/live-bvc/", "stream_secret": "?streamname=abc&key=xyz9876",
+	})
+	if status != http.StatusCreated || m["relay"].(map[string]any)["stream_secret"] != "••••••••9876" {
+		t.Fatalf("create rtmps/query-style relay: status %d body %v", status, m)
+	}
+	relay2ID := int64(num(t, m["relay"].(map[string]any), "id"))
+
+	// Update: omitted secret keeps the existing one; new secret replaces it.
+	status, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.aliceTok, map[string]any{"name": "YT Renamed"})
+	if status != http.StatusOK || m["relay"].(map[string]any)["name"] != "YT Renamed" || m["relay"].(map[string]any)["stream_secret"] != "••••••••abcd" {
+		t.Fatalf("update relay name: status %d body %v", status, m)
+	}
+	_, m, _ = e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.aliceTok, nil)
+	if m["stream_secret"] != "yt-secret-abcd" {
+		t.Fatalf("secret changed by blank update: %v", m["stream_secret"])
+	}
+	_, m, _ = e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.aliceTok, map[string]any{"stream_secret": "new-secret-wxyz"})
+	if m["relay"].(map[string]any)["stream_secret"] != "••••••••wxyz" {
+		t.Fatalf("updated secret mask = %v", m["relay"])
+	}
+	_, m, _ = e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.aliceTok, nil)
+	if m["stream_secret"] != "new-secret-wxyz" {
+		t.Fatalf("secret not updated: %v", m["stream_secret"])
+	}
+	if status, _, _ := e.do("PUT", "/api/v1/relays/"+itoa(relayID), e.aliceTok, map[string]any{"rtmp_url": "ftp://bad/app"}); status != http.StatusBadRequest {
+		t.Fatalf("invalid relay update: status %d, want 400", status)
+	}
+
+	// Toggle and restart while offline.
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, nil)
+	if status != http.StatusOK || m["relay"].(map[string]any)["is_enabled"] != false || m["relay"].(map[string]any)["state"] != "disabled" {
+		t.Fatalf("toggle relay off: status %d body %v", status, m)
+	}
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": true})
+	if status != http.StatusOK || m["relay"].(map[string]any)["is_enabled"] != true || m["relay"].(map[string]any)["state"] != "offline" {
+		t.Fatalf("toggle relay on: status %d body %v", status, m)
+	}
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/restart", e.aliceTok, nil)
+	if status != http.StatusOK || m["ok"] != true || m["restarted"] != false {
+		t.Fatalf("restart offline relay: status %d body %v", status, m)
+	}
+
+	// Admin may manage Alice's relays; Bob may not delete.
+	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(relayID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob deletes alice relay: status %d, want 404", status)
+	}
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.adminTok, map[string]any{
+		"platform": "twitch", "name": "Admin-added", "rtmp_url": "rtmp://live.twitch.tv/app", "stream_secret": "twitch-secret-0001",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("admin creates relay on alice key: status %d body %v", status, m)
+	}
+	adminRelayID := int64(num(t, m["relay"].(map[string]any), "id"))
+	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(adminRelayID), e.adminTok, nil); status != http.StatusOK {
+		t.Fatalf("admin deletes relay: status %d", status)
+	}
+
+	// Delete key cascades relays.
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("delete stream key: status %d", status)
+	}
+	if status, _, _ := e.do("GET", "/api/v1/relays/"+itoa(relayID)+"/secret", e.aliceTok, nil); status != http.StatusNotFound {
+		t.Fatalf("relay survived stream key delete: status %d, want 404", status)
+	}
+	// k2 still exists; owner-scoped update works.
+	status, m, _ = e.do("PUT", "/api/v1/stream-keys/"+itoa(k2ID), e.aliceTok, map[string]any{"title": "Renamed", "is_enabled": false})
+	if status != http.StatusOK || m["stream_key"].(map[string]any)["title"] != "Renamed" || m["stream_key"].(map[string]any)["is_enabled"] != false {
+		t.Fatalf("update k2: status %d body %v", status, m)
+	}
+	_ = relay2ID
+}
+
+// --- mock RTMP platform for live relay tests ---
+
+type mockTarget struct {
+	addr   string
+	hub    *rtmp.Hub
+	starts chan *rtmp.Stream
+}
+
+func newMockTarget(t *testing.T) *mockTarget {
+	t.Helper()
+	hub := rtmp.NewHub()
+	srv := rtmp.NewServer(hub)
+	srv.Authorize = func(ctx context.Context, app, key string) (*rtmp.PublishCredentials, error) {
+		return &rtmp.PublishCredentials{StreamKeyID: 1, UserID: 1, Username: "mock", Allowed: true}, nil
+	}
+	starts := make(chan *rtmp.Stream, 16)
+	srv.OnPublishStart = func(s *rtmp.Stream) { starts <- s }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock target: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		srv.Close()
+		hub.KickAll()
+	})
+	return &mockTarget{addr: ln.Addr().String(), hub: hub, starts: starts}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestStreamsHotRelayControlsWebSocketAndFLV(t *testing.T) {
+	e := newTestEnv(t)
+	mock := newMockTarget(t)
+
+	// Two relays: A enabled, B disabled.
+	key := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_live_key", "title": "Alice Live"})
+	keyID := int64(num(t, key, "id"))
+
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(keyID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Mock A", "rtmp_url": "rtmp://" + mock.addr + "/live", "stream_secret": "mockA", "is_enabled": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create relay A: status %d body %v", status, m)
+	}
+	relayA := m["relay"].(map[string]any)
+	relayAID := int64(num(t, relayA, "id"))
+
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(keyID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "twitch", "name": "Mock B", "rtmp_url": "rtmp://" + mock.addr + "/live", "stream_secret": "mockB", "is_enabled": false,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create relay B: status %d body %v", status, m)
+	}
+	relayBID := int64(num(t, m["relay"].(map[string]any), "id"))
+
+	// Simulate the ingest server lifecycle: register a live stream and start relays.
+	var kicked atomic.Bool
+	stream, _ := e.hub.Register(rtmp.PublishInfo{
+		StreamKeyID: keyID, UserID: e.alice.ID, Username: "alice",
+		App: "live", StreamKey: "alice_live_key", Title: "Alice Live", RemoteAddr: "127.0.0.1:5555",
+	}, func() { kicked.Store(true) })
+	defer e.hub.Unregister(stream)
+
+	// Publish a little media so codec info and bitrate are populated.
+	hubPublish := func(pkt rtmp.Packet) { e.hub.Publish(stream, pkt) }
+	meta, _ := rtmp.EncodeAMF0("onMetaData", rtmp.ECMAArray{"width": float64(1920), "height": float64(1080), "videocodecid": float64(7), "audiocodecid": float64(10)})
+	hubPublish(rtmp.Packet{TypeID: rtmp.MsgDataAMF0, Payload: meta})
+	hubPublish(rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}, IsSeqHeader: true})
+	hubPublish(rtmp.Packet{TypeID: rtmp.MsgAudio, Payload: []byte{0xAF, 0x00, 0x12, 0x10}, IsSeqHeader: true})
+	for i := 0; i < 20; i++ {
+		p := []byte{0x27, 0x01, 0x00, 0x00, 0x00}
+		p = append(p, bytes.Repeat([]byte{byte(i)}, 500)...)
+		hubPublish(rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: uint32(i * 40), Payload: p})
+	}
+
+	// Start the relay session exactly like main.OnPublishStart does.
+	e.relays.StartStream(stream, []rtmp.RelayTargetConfig{
+		{ID: relayAID, StreamKeyID: keyID, Platform: "youtube", Name: "Mock A", RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockA", Enabled: true},
+		{ID: relayBID, StreamKeyID: keyID, Platform: "twitch", Name: "Mock B", RTMPURL: "rtmp://" + mock.addr + "/live", StreamSecret: "mockB", Enabled: false},
+	})
+	defer e.relays.StopStream(stream)
+
+	select {
+	case <-mock.starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock platform did not receive relay A publish")
+	}
+
+	// GET /streams visibility and merged relay states.
+	var aliceStream map[string]any
+	waitUntil(t, 3*time.Second, "relay A connected in GET /streams", func() bool {
+		status, m, _ := e.do("GET", "/api/v1/streams", e.aliceTok, nil)
+		if status != http.StatusOK {
+			return false
+		}
+		list := m["streams"].([]any)
+		if len(list) != 1 {
+			return false
+		}
+		aliceStream = list[0].(map[string]any)
+		for _, rv := range aliceStream["relays"].([]any) {
+			r := rv.(map[string]any)
+			if int64(r["id"].(float64)) == relayAID && r["state"] == "connected" {
+				return true
+			}
+		}
+		return false
+	})
+	if aliceStream["title"] != "Alice Live" || aliceStream["username"] != "alice" || aliceStream["video_codec"] != "H.264" || aliceStream["audio_codec"] != "AAC" {
+		t.Fatalf("stream view = %v", aliceStream)
+	}
+	if num(t, aliceStream, "width") != 1920 || num(t, aliceStream, "height") != 1080 {
+		t.Fatalf("stream dimensions = %v x %v", aliceStream["width"], aliceStream["height"])
+	}
+	if len(aliceStream["relays"].([]any)) != 2 {
+		t.Fatalf("stream relays = %v", aliceStream["relays"])
+	}
+	for _, rv := range aliceStream["relays"].([]any) {
+		r := rv.(map[string]any)
+		if int64(r["id"].(float64)) == relayBID && r["state"] != "disabled" {
+			t.Fatalf("disabled relay B state = %v, want disabled", r["state"])
+		}
+		if !strings.HasPrefix(r["stream_secret"].(string), "••") {
+			t.Fatalf("stream relay secret not masked: %v", r["stream_secret"])
+		}
+	}
+	streamID := uint64(num(t, aliceStream, "id"))
+
+	// Bob sees no streams; admin sees Alice's stream.
+	_, m, _ = e.do("GET", "/api/v1/streams", e.bobTok, nil)
+	if len(m["streams"].([]any)) != 0 {
+		t.Fatalf("bob sees streams: %v", m["streams"])
+	}
+	_, m, _ = e.do("GET", "/api/v1/streams", e.adminTok, nil)
+	if len(m["streams"].([]any)) != 1 {
+		t.Fatalf("admin streams = %v", m["streams"])
+	}
+
+	// --- WebSocket: initial + live stats payload ---
+	wsBase := "ws" + strings.TrimPrefix(e.srv.URL, "http")
+	if _, resp, err := websocket.DefaultDialer.Dial(wsBase+"/api/v1/ws", nil); err == nil {
+		t.Fatal("unauthenticated WebSocket dial succeeded")
+	} else if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated WebSocket status = %v, want 401", resp)
+	}
+	type wsMsg struct {
+		Type        string       `json:"type"`
+		Timestamp   time.Time    `json:"timestamp"`
+		InboundBps  float64      `json:"inbound_bps"`
+		OutboundBps float64      `json:"outbound_bps"`
+		Streams     []StreamView `json:"streams"`
+	}
+	readWS := func(conn *websocket.Conn) wsMsg {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("ws read: %v", err)
+		}
+		var msg wsMsg
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatalf("ws json: %v (%s)", err, data)
+		}
+		return msg
+	}
+	wsAlice, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/v1/ws?token="+e.aliceTok, nil)
+	if err != nil {
+		t.Fatalf("ws dial alice: %v", err)
+	}
+	defer wsAlice.Close()
+	first := readWS(wsAlice)
+	if first.Type != "stats" || first.Timestamp.IsZero() || len(first.Streams) != 1 || first.Streams[0].StreamKey != "alice_live_key" {
+		t.Fatalf("ws initial message = %+v", first)
+	}
+	// Keep publishing while reading ticks; expect positive inbound bitrate and FPS.
+	gotStats := false
+	for i := 0; i < 4 && !gotStats; i++ {
+		p := append([]byte{0x27, 0x01, 0x00, 0x00, 0x00}, bytes.Repeat([]byte{0x7E}, 1000)...)
+		hubPublish(rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: uint32(1000 + i*40), Payload: p})
+		msg := readWS(wsAlice)
+		if msg.Type == "stats" && len(msg.Streams) == 1 {
+			s := msg.Streams[0]
+			if s.BitrateKbps > 0 && s.FPS > 0 && msg.InboundBps > 0 {
+				gotStats = true
+			}
+			if len(s.Relays) != 2 {
+				t.Fatalf("ws stream relays = %d, want 2", len(s.Relays))
+			}
+		}
+	}
+	if !gotStats {
+		t.Fatal("WebSocket never reported positive inbound bitrate/FPS")
+	}
+	// Bob's socket is filtered to his own (empty) stream list.
+	wsBob, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/v1/ws?token="+e.bobTok, nil)
+	if err != nil {
+		t.Fatalf("ws dial bob: %v", err)
+	}
+	defer wsBob.Close()
+	bobMsg := readWS(wsBob)
+	if len(bobMsg.Streams) != 0 || bobMsg.InboundBps != 0 {
+		t.Fatalf("bob ws saw other users' streams: %+v", bobMsg)
+	}
+
+	// --- HTTP-FLV route auth and streaming header ---
+	flvURL := e.srv.URL + "/live/live/alice_live_key.flv"
+	noAuth, err := http.Get(flvURL)
+	if err != nil {
+		t.Fatalf("flv no-auth GET: %v", err)
+	}
+	noAuth.Body.Close()
+	if noAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("flv without auth: status %d, want 401", noAuth.StatusCode)
+	}
+	badKey, err := http.Get(e.srv.URL + "/live/live/does_not_exist.flv?token=" + e.aliceTok)
+	if err != nil {
+		t.Fatalf("flv missing stream GET: %v", err)
+	}
+	badKey.Body.Close()
+	if badKey.StatusCode != http.StatusNotFound {
+		t.Fatalf("flv missing stream: status %d, want 404", badKey.StatusCode)
+	}
+	ctx, cancelFLV := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, flvURL+"?token="+e.aliceTok, nil)
+	flvResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("flv GET: %v", err)
+	}
+	if flvResp.StatusCode != http.StatusOK {
+		t.Fatalf("flv with token: status %d", flvResp.StatusCode)
+	}
+	var flvHdr [13]byte
+	if _, err := io.ReadFull(flvResp.Body, flvHdr[:]); err != nil {
+		t.Fatalf("read FLV header: %v", err)
+	}
+	if string(flvHdr[:3]) != "FLV" {
+		t.Fatalf("FLV magic = %q", flvHdr[:3])
+	}
+	if ct := flvResp.Header.Get("Content-Type"); ct != "video/x-flv" {
+		t.Fatalf("FLV Content-Type = %q", ct)
+	}
+	waitUntil(t, time.Second, "FLV viewer counted", func() bool {
+		_, m, _ := e.do("GET", "/api/v1/streams", e.aliceTok, nil)
+		list := m["streams"].([]any)
+		return len(list) == 1 && num(t, list[0].(map[string]any), "viewers") >= 1
+	})
+	cancelFLV()
+	flvResp.Body.Close()
+
+	// --- Hot toggle, restart, and kick ---
+	// Disable A while live -> worker stops immediately, state becomes disabled.
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayAID)+"/toggle", e.aliceTok, map[string]any{"enabled": false})
+	if status != http.StatusOK || m["relay"].(map[string]any)["state"] != "disabled" {
+		t.Fatalf("hot disable A: status %d body %v", status, m)
+	}
+	waitUntil(t, 2*time.Second, "worker A removed", func() bool { return len(e.relays.Snapshot(keyID)) == 0 })
+	// Re-enable A -> worker reconnects to mock.
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayAID)+"/toggle", e.aliceTok, map[string]any{"enabled": true})
+	if status != http.StatusOK {
+		t.Fatalf("hot enable A: status %d body %v", status, m)
+	}
+	if st := m["relay"].(map[string]any)["state"]; st != "connecting" && st != "connected" {
+		t.Fatalf("re-enabled A state = %v, want connecting/connected", st)
+	}
+	select {
+	case <-mock.starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock platform did not receive re-enabled relay A")
+	}
+	waitUntil(t, 2*time.Second, "worker A connected again", func() bool {
+		snaps := e.relays.Snapshot(keyID)
+		return len(snaps) == 1 && snaps[0].TargetID == relayAID && snaps[0].State == rtmp.RelayStateConnected
+	})
+
+	// Enable B while live -> second worker appears.
+	status, _, _ = e.do("POST", "/api/v1/relays/"+itoa(relayBID)+"/toggle", e.aliceTok, map[string]any{"enabled": true})
+	if status != http.StatusOK {
+		t.Fatalf("hot enable B: status %d", status)
+	}
+	select {
+	case <-mock.starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock platform did not receive hot-enabled relay B")
+	}
+	waitUntil(t, 2*time.Second, "two workers connected", func() bool {
+		snaps := e.relays.Snapshot(keyID)
+		if len(snaps) != 2 {
+			return false
+		}
+		return snaps[0].State == rtmp.RelayStateConnected && snaps[1].State == rtmp.RelayStateConnected
+	})
+
+	// Force restart of A -> new publish to mock, restarted=true.
+	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayAID)+"/restart", e.aliceTok, nil)
+	if status != http.StatusOK || m["restarted"] != true {
+		t.Fatalf("restart A: status %d body %v", status, m)
+	}
+	select {
+	case <-mock.starts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock platform did not receive forced-restarted relay A")
+	}
+	waitUntil(t, 2*time.Second, "worker A reconnected after restart", func() bool {
+		for _, s := range e.relays.Snapshot(keyID) {
+			if s.TargetID == relayAID && s.State == rtmp.RelayStateConnected {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Bob cannot kick Alice's stream; Alice can.
+	if status, _, _ := e.do("DELETE", "/api/v1/streams/"+uitoa(streamID), e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob kicks alice stream: status %d, want 404", status)
+	}
+	status, m, _ = e.do("DELETE", "/api/v1/streams/"+uitoa(streamID), e.aliceTok, nil)
+	if status != http.StatusOK || m["ok"] != true {
+		t.Fatalf("alice kicks stream: status %d body %v", status, m)
+	}
+	if !kicked.Load() {
+		t.Fatal("kick did not invoke the stream's close function")
+	}
+	// Simulate the server cleanup that follows the closed connection.
+	e.hub.Unregister(stream)
+	e.relays.StopStream(stream)
+	_, m, _ = e.do("GET", "/api/v1/streams", e.aliceTok, nil)
+	if len(m["streams"].([]any)) != 0 {
+		t.Fatalf("streams after kick = %v", m["streams"])
+	}
+}
+
+func uitoa(n uint64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}

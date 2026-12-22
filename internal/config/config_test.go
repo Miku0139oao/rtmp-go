@@ -1,0 +1,82 @@
+package config
+
+import (
+	"testing"
+)
+
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
+		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
+		"ADMIN_USERNAME", "ADMIN_PASSWORD",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	clearEnv(t)
+	cfg := Load()
+	if cfg.HTTPAddr != "127.0.0.1:8080" || !cfg.RTMPEnabled || cfg.RTMPPort != 1935 || cfg.RTMPSEnabled || cfg.RTMPSPort != 1936 {
+		t.Fatalf("unexpected network defaults: %+v", cfg)
+	}
+	if cfg.DBPath != "./data/rtmp-relay.db" || cfg.AdminUsername != "admin" {
+		t.Fatalf("unexpected storage/admin defaults: %+v", cfg)
+	}
+	if !cfg.JWTSecretGenerated || len(cfg.JWTSecret) != 64 {
+		t.Fatalf("JWT secret not auto-generated: generated=%v len=%d", cfg.JWTSecretGenerated, len(cfg.JWTSecret))
+	}
+	if !cfg.AdminPasswordGenerated || len(cfg.AdminPassword) != 16 {
+		t.Fatalf("admin password not auto-generated: generated=%v len=%d", cfg.AdminPasswordGenerated, len(cfg.AdminPassword))
+	}
+	cfg2 := Load()
+	if cfg2.JWTSecret == cfg.JWTSecret || cfg2.AdminPassword == cfg.AdminPassword {
+		t.Fatal("auto-generated secrets must differ between loads")
+	}
+}
+
+func TestLoadOverrides(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("HTTP_ADDR", "0.0.0.0:9000")
+	t.Setenv("RTMP_ENABLED", "false")
+	t.Setenv("RTMP_PORT", "19350")
+	t.Setenv("RTMPS_ENABLED", "true")
+	t.Setenv("RTMPS_PORT", "19360")
+	t.Setenv("TLS_CERT_FILE", "/etc/caddy/cert.crt")
+	t.Setenv("TLS_KEY_FILE", "/etc/caddy/cert.key")
+	t.Setenv("PUBLIC_DOMAIN", "stream.example.com")
+	t.Setenv("DB_PATH", "/var/lib/rtmp-relay/db.sqlite")
+	t.Setenv("JWT_SECRET", "fixed-secret")
+	t.Setenv("ADMIN_USERNAME", "root")
+	t.Setenv("ADMIN_PASSWORD", "fixed-password")
+
+	cfg := Load()
+	if cfg.HTTPAddr != "0.0.0.0:9000" || cfg.RTMPEnabled || cfg.RTMPPort != 19350 || !cfg.RTMPSEnabled || cfg.RTMPSPort != 19360 {
+		t.Fatalf("network overrides not applied: %+v", cfg)
+	}
+	if cfg.TLSCertFile != "/etc/caddy/cert.crt" || cfg.TLSKeyFile != "/etc/caddy/cert.key" || cfg.PublicDomain != "stream.example.com" {
+		t.Fatalf("TLS/domain overrides not applied: %+v", cfg)
+	}
+	if cfg.DBPath != "/var/lib/rtmp-relay/db.sqlite" || cfg.JWTSecret != "fixed-secret" || cfg.JWTSecretGenerated {
+		t.Fatalf("storage/JWT overrides not applied: %+v", cfg)
+	}
+	if cfg.AdminUsername != "root" || cfg.AdminPassword != "fixed-password" || cfg.AdminPasswordGenerated {
+		t.Fatalf("admin overrides not applied: %+v", cfg)
+	}
+}
+
+func TestLoadInvalidValuesFallBack(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("RTMP_PORT", "not-a-port")
+	t.Setenv("RTMPS_PORT", "70000")
+	t.Setenv("RTMP_ENABLED", "definitely")
+	t.Setenv("RTMPS_ENABLED", "0")
+	cfg := Load()
+	if cfg.RTMPPort != 1935 || cfg.RTMPSPort != 1936 {
+		t.Fatalf("invalid ports not defaulted: rtmp=%d rtmps=%d", cfg.RTMPPort, cfg.RTMPSPort)
+	}
+	if !cfg.RTMPEnabled || cfg.RTMPSEnabled {
+		t.Fatalf("bool parsing wrong: rtmp=%v rtmps=%v", cfg.RTMPEnabled, cfg.RTMPSEnabled)
+	}
+}

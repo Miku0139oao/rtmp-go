@@ -1,0 +1,145 @@
+package db
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var (
+	// ErrNotFound is returned when a row does not exist.
+	ErrNotFound = errors.New("not found")
+	// ErrConflict is returned on unique constraint violations.
+	ErrConflict = errors.New("conflict")
+)
+
+// DB wraps the pure-Go SQLite database.
+type DB struct {
+	sql *sql.DB
+}
+
+// migrations are applied in order; PRAGMA user_version tracks progress.
+var migrations = []string{
+	// v1: initial schema
+	`
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'user',
+    is_active     BOOLEAN NOT NULL DEFAULT 1,
+    created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS stream_keys (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    app_name   TEXT NOT NULL DEFAULT 'live',
+    stream_key TEXT UNIQUE NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    is_enabled BOOLEAN NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS relay_targets (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    stream_key_id INTEGER NOT NULL REFERENCES stream_keys(id) ON DELETE CASCADE,
+    platform      TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    rtmp_url      TEXT NOT NULL,
+    stream_secret TEXT NOT NULL,
+    is_enabled    BOOLEAN NOT NULL DEFAULT 1,
+    created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_stream_keys_user_id ON stream_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_relay_targets_stream_key_id ON relay_targets(stream_key_id);
+`,
+}
+
+// Open opens (creating if needed) the SQLite database and applies migrations.
+func Open(path string) (*DB, error) {
+	if path == "" {
+		return nil, errors.New("db: empty path")
+	}
+	if !strings.HasPrefix(path, "file:") && path != ":memory:" {
+		dir := filepath.Dir(path)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("db: create directory: %w", err)
+			}
+		}
+	}
+	dsn := path
+	if !strings.HasPrefix(dsn, "file:") {
+		dsn = "file:" + filepath.ToSlash(dsn)
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	dsn += sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+
+	sqlDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("db: open: %w", err)
+	}
+	// modernc.org/sqlite is safe with one writer; serialising through a single
+	// connection avoids SQLITE_BUSY under bursty API traffic.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetConnMaxLifetime(0)
+
+	if err := sqlDB.Ping(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("db: ping: %w", err)
+	}
+	d := &DB{sql: sqlDB}
+	if err := d.migrate(); err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// Close closes the database.
+func (d *DB) Close() error { return d.sql.Close() }
+
+func (d *DB) migrate() error {
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("db: read user_version: %w", err)
+	}
+	for i := version; i < len(migrations); i++ {
+		tx, err := d.sql.Begin()
+		if err != nil {
+			return fmt.Errorf("db: begin migration %d: %w", i+1, err)
+		}
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("db: migration %d: %w", i+1, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("db: set user_version %d: %w", i+1, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("db: commit migration %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+func isUniqueErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+}
+
+func now() time.Time { return time.Now().UTC() }

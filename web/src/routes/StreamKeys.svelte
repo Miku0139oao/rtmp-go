@@ -1,0 +1,1356 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { api, ApiError } from '../lib/api';
+  import Card from '../lib/components/Card.svelte';
+  import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
+  import CopyButton from '../lib/components/CopyButton.svelte';
+  import Icon from '../lib/components/Icon.svelte';
+  import Modal from '../lib/components/Modal.svelte';
+  import PlatformBadge from '../lib/components/PlatformBadge.svelte';
+  import StatusBadge from '../lib/components/StatusBadge.svelte';
+  import Toggle from '../lib/components/Toggle.svelte';
+  import {
+    buildServerUrls,
+    formatBitrate,
+    maskSecret,
+    validateAppName,
+    validateRtmpUrl
+  } from '../lib/format';
+  import { authStore } from '../lib/stores/auth.svelte';
+  import { relaysStore } from '../lib/stores/relays.svelte';
+  import { streamsStore } from '../lib/stores/streams.svelte';
+  import { toast } from '../lib/stores/toast.svelte';
+  import {
+    PLATFORM_PRESETS,
+    type Platform,
+    type Relay,
+    type ServerInfo,
+    type StreamKey,
+    type User
+  } from '../lib/types';
+
+  // Server info
+  let serverInfo = $state<ServerInfo | null>(null);
+  let serverInfoLoading = $state(true);
+  let serverInfoError = $state<string | null>(null);
+
+  // Keys
+  let keys = $state<StreamKey[]>([]);
+  let keysLoading = $state(true);
+  let keysError = $state<string | null>(null);
+  let selectedKeyId = $state<number | null>(null);
+  let revealedKeyIds = $state<Record<number, boolean>>({});
+  let keyTogglePendingIds = $state<Record<number, boolean>>({});
+
+  // Admin user list for owner selector
+  let users = $state<User[]>([]);
+
+  // Relays for selected key
+  let relays = $state<Relay[]>([]);
+  let relaysLoading = $state(false);
+  let relaysError = $state<string | null>(null);
+
+  // Revealed relay secrets (auto-hide after 30s or key switch/unmount)
+  let revealedSecrets = $state<Record<number, string>>({});
+  let secretLoadingIds = $state<Record<number, boolean>>({});
+  const secretTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  // Key modal state
+  let keyModalOpen = $state(false);
+  let editingKey = $state<StreamKey | null>(null);
+  let keyAppName = $state('live');
+  let keyTitle = $state('');
+  let keyCustomSecret = $state('');
+  let keyEnabled = $state(true);
+  let keyOwnerId = $state<string>('');
+  let keyFormError = $state<string | null>(null);
+  let keySubmitting = $state(false);
+
+  // Key delete / disable confirm
+  let deleteKeyTarget = $state<StreamKey | null>(null);
+  let deletingKey = $state(false);
+  let disableKeyTarget = $state<StreamKey | null>(null);
+
+  // Relay modal state
+  let relayModalOpen = $state(false);
+  let editingRelay = $state<Relay | null>(null);
+  let relayPlatform = $state<Platform>('youtube');
+  let relayName = $state('');
+  let relayUrl = $state('');
+  let relaySecret = $state('');
+  let relayShowSecret = $state(false);
+  let relayEnabled = $state(true);
+  let relayNameTouched = $state(false);
+  let relayFormError = $state<string | null>(null);
+  let relayUrlError = $state<string | null>(null);
+  let relaySubmitting = $state(false);
+
+  // Relay delete confirm
+  let deleteRelayTarget = $state<Relay | null>(null);
+  let deletingRelay = $state(false);
+
+  const selectedKey = $derived(keys.find((k) => k.id === selectedKeyId) ?? null);
+
+  // Keep live stream map reactive from WS updates
+  const liveStreamByKeyId = $derived.by(() => {
+    const map = new Map<number, (typeof streamsStore.items)[number]>();
+    for (const s of streamsStore.items) {
+      map.set(s.stream_key_id, s);
+    }
+    return map;
+  });
+
+  const selectedLiveStream = $derived(
+    selectedKey ? liveStreamByKeyId.get(selectedKey.id) ?? null : null
+  );
+
+  // Merge live WS relay runtime stats into displayed relay list
+  const displayRelays = $derived.by(() => {
+    const live = selectedLiveStream;
+    if (!live) return relays;
+    const liveMap = new Map<number, Relay>();
+    for (const r of live.relays) {
+      liveMap.set(r.id, r);
+    }
+    return relays.map((r) => {
+      const runtime = liveMap.get(r.id);
+      return runtime ? { ...r, ...runtime } : r;
+    });
+  });
+
+  const obsUrls = $derived.by(() => {
+    if (!serverInfo) return null;
+    return buildServerUrls(serverInfo, selectedKey?.app_name || 'live');
+  });
+
+  function clearAllRevealedSecrets() {
+    for (const timer of secretTimers.values()) {
+      clearTimeout(timer);
+    }
+    secretTimers.clear();
+    revealedSecrets = {};
+  }
+
+  function hideSecret(relayId: number) {
+    const timer = secretTimers.get(relayId);
+    if (timer) {
+      clearTimeout(timer);
+      secretTimers.delete(relayId);
+    }
+    if (relayId in revealedSecrets) {
+      const next = { ...revealedSecrets };
+      delete next[relayId];
+      revealedSecrets = next;
+    }
+  }
+
+  async function toggleRevealSecret(relay: Relay) {
+    if (relay.id in revealedSecrets) {
+      hideSecret(relay.id);
+      return;
+    }
+    secretLoadingIds = { ...secretLoadingIds, [relay.id]: true };
+    try {
+      const fullSecret = await relaysStore.revealSecret(relay.id);
+      revealedSecrets = { ...revealedSecrets, [relay.id]: fullSecret };
+      const existing = secretTimers.get(relay.id);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => hideSecret(relay.id), 30_000);
+      secretTimers.set(relay.id, timer);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '無法讀取完整推流碼');
+    } finally {
+      const next = { ...secretLoadingIds };
+      delete next[relay.id];
+      secretLoadingIds = next;
+    }
+  }
+
+  async function loadServerInfo() {
+    serverInfoLoading = true;
+    serverInfoError = null;
+    try {
+      serverInfo = await api.getServerInfo();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      serverInfoError = err instanceof Error ? err.message : '無法取得伺服器推流位址設定';
+    } finally {
+      serverInfoLoading = false;
+    }
+  }
+
+  async function loadKeys(preserveSelection = true) {
+    if (keys.length === 0) keysLoading = true;
+    keysError = null;
+    try {
+      const res = await api.listStreamKeys();
+      keys = Array.isArray(res.stream_keys) ? res.stream_keys : [];
+      if (keys.length === 0) {
+        selectedKeyId = null;
+        relays = [];
+      } else if (!preserveSelection || !keys.some((k) => k.id === selectedKeyId)) {
+        selectedKeyId = keys[0].id;
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      keysError = err instanceof Error ? err.message : '無法載入推流金鑰清單';
+    } finally {
+      keysLoading = false;
+    }
+  }
+
+  async function loadRelays(keyId: number) {
+    relaysLoading = true;
+    relaysError = null;
+    try {
+      const res = await api.listRelays(keyId);
+      if (selectedKeyId !== keyId) return;
+      relays = Array.isArray(res.relays) ? res.relays : [];
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      if (selectedKeyId !== keyId) return;
+      relaysError = err instanceof Error ? err.message : '無法載入轉推目標清單';
+    } finally {
+      if (selectedKeyId === keyId) {
+        relaysLoading = false;
+      }
+    }
+  }
+
+  async function loadUsersIfAdmin() {
+    if (!authStore.isAdmin) return;
+    try {
+      const res = await api.listUsers();
+      users = Array.isArray(res.users) ? res.users : [];
+    } catch {
+      // Non-blocking fallback: owner selector simply stays empty
+    }
+  }
+
+  onMount(() => {
+    // Initial loads must run once: these functions read reactive state (keys,
+    // auth, streams) that they also write, which would re-trigger an $effect
+    // and hammer the API in a loop.
+    loadServerInfo();
+    loadKeys(true);
+    loadUsersIfAdmin();
+    streamsStore.fetch();
+    return () => {
+      clearAllRevealedSecrets();
+    };
+  });
+
+  $effect(() => {
+    const id = selectedKeyId;
+    clearAllRevealedSecrets();
+    if (id !== null) {
+      loadRelays(id);
+    } else {
+      relays = [];
+    }
+  });
+
+  // Key actions
+  function openCreateKeyModal() {
+    editingKey = null;
+    keyAppName = 'live';
+    keyTitle = '';
+    keyCustomSecret = '';
+    keyEnabled = true;
+    keyOwnerId = authStore.user ? String(authStore.user.id) : '';
+    keyFormError = null;
+    keyModalOpen = true;
+  }
+
+  function openEditKeyModal(item: StreamKey) {
+    editingKey = item;
+    keyAppName = item.app_name;
+    keyTitle = item.title;
+    keyCustomSecret = item.stream_key;
+    keyEnabled = item.is_enabled;
+    keyOwnerId = String(item.user_id);
+    keyFormError = null;
+    keyModalOpen = true;
+  }
+
+  async function submitKeyForm(event: SubmitEvent) {
+    event.preventDefault();
+    keyFormError = null;
+
+    const appErr = validateAppName(keyAppName);
+    if (appErr) {
+      keyFormError = appErr;
+      return;
+    }
+
+    keySubmitting = true;
+    try {
+      if (editingKey) {
+        const res = await api.updateStreamKey(editingKey.id, {
+          app_name: keyAppName.trim(),
+          title: keyTitle.trim(),
+          stream_key: keyCustomSecret.trim() || undefined,
+          is_enabled: keyEnabled
+        });
+        keys = keys.map((k) => (k.id === res.stream_key.id ? res.stream_key : k));
+        toast.success('已儲存推流金鑰變更');
+      } else {
+        const payload: {
+          app_name?: string;
+          title?: string;
+          stream_key?: string;
+          is_enabled?: boolean;
+          user_id?: number;
+        } = {
+          app_name: keyAppName.trim(),
+          title: keyTitle.trim(),
+          is_enabled: keyEnabled
+        };
+        if (keyCustomSecret.trim()) {
+          payload.stream_key = keyCustomSecret.trim();
+        }
+        if (authStore.isAdmin && keyOwnerId) {
+          const parsed = Number(keyOwnerId);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            payload.user_id = parsed;
+          }
+        }
+        const res = await api.createStreamKey(payload);
+        keys = [res.stream_key, ...keys];
+        selectedKeyId = res.stream_key.id;
+        toast.success('已建立新的推流金鑰');
+      }
+      keyModalOpen = false;
+      await loadKeys(true);
+    } catch (err) {
+      keyFormError = err instanceof Error ? err.message : '儲存推流金鑰失敗';
+    } finally {
+      keySubmitting = false;
+    }
+  }
+
+  function requestToggleKey(item: StreamKey, nextEnabled: boolean) {
+    const isLive = liveStreamByKeyId.has(item.id) || item.is_live;
+    if (!nextEnabled && isLive) {
+      disableKeyTarget = item;
+      return;
+    }
+    executeToggleKey(item, nextEnabled);
+  }
+
+  async function executeToggleKey(item: StreamKey, nextEnabled: boolean) {
+    keyTogglePendingIds = { ...keyTogglePendingIds, [item.id]: true };
+    try {
+      const res = await api.updateStreamKey(item.id, { is_enabled: nextEnabled });
+      keys = keys.map((k) => (k.id === res.stream_key.id ? res.stream_key : k));
+      toast.success(
+        nextEnabled ? `已啟用推流金鑰「${item.title || item.stream_key}」` : `已停用推流金鑰「${item.title || item.stream_key}」`
+      );
+      if (selectedKeyId === item.id) {
+        await loadRelays(item.id);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新推流金鑰狀態失敗');
+    } finally {
+      const next = { ...keyTogglePendingIds };
+      delete next[item.id];
+      keyTogglePendingIds = next;
+      disableKeyTarget = null;
+    }
+  }
+
+  async function confirmDeleteKey() {
+    if (!deleteKeyTarget) return;
+    const target = deleteKeyTarget;
+    deletingKey = true;
+    try {
+      await api.deleteStreamKey(target.id);
+      keys = keys.filter((k) => k.id !== target.id);
+      if (selectedKeyId === target.id) {
+        selectedKeyId = keys[0]?.id ?? null;
+      }
+      toast.success(`已刪除推流金鑰「${target.title || target.stream_key}」`);
+      deleteKeyTarget = null;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '刪除推流金鑰失敗');
+    } finally {
+      deletingKey = false;
+    }
+  }
+
+  // Relay actions
+  function applyPreset(platform: Platform) {
+    relayPlatform = platform;
+    relayUrlError = null;
+    const preset = PLATFORM_PRESETS.find((p) => p.id === platform);
+    if (!preset) return;
+    if (platform === 'custom') {
+      if (!editingRelay) {
+        relayUrl = '';
+        if (!relayNameTouched) relayName = '';
+      }
+    } else {
+      relayUrl = preset.defaultUrl;
+      if (!editingRelay && !relayNameTouched) {
+        relayName = preset.defaultName;
+      }
+    }
+  }
+
+  function openCreateRelayModal() {
+    if (!selectedKey) return;
+    editingRelay = null;
+    relayPlatform = 'youtube';
+    const preset = PLATFORM_PRESETS.find((p) => p.id === 'youtube');
+    relayName = preset?.defaultName ?? '';
+    relayUrl = preset?.defaultUrl ?? '';
+    relaySecret = '';
+    relayShowSecret = false;
+    relayEnabled = true;
+    relayNameTouched = false;
+    relayFormError = null;
+    relayUrlError = null;
+    relayModalOpen = true;
+  }
+
+  function openEditRelayModal(relay: Relay) {
+    editingRelay = relay;
+    relayPlatform = relay.platform;
+    relayName = relay.name;
+    relayUrl = relay.rtmp_url;
+    relaySecret = '';
+    relayShowSecret = false;
+    relayEnabled = relay.is_enabled;
+    relayNameTouched = true;
+    relayFormError = null;
+    relayUrlError = null;
+    relayModalOpen = true;
+  }
+
+  async function submitRelayForm(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedKey) return;
+    relayFormError = null;
+    relayUrlError = null;
+
+    const trimmedName = relayName.trim();
+    if (!trimmedName) {
+      relayFormError = '請輸入轉推目標名稱';
+      return;
+    }
+
+    const urlErr = validateRtmpUrl(relayUrl);
+    if (urlErr) {
+      relayUrlError = urlErr;
+      return;
+    }
+
+    if (!editingRelay && !relaySecret.trim()) {
+      relayFormError = '請輸入平台推流碼（Stream Key / Secret）';
+      return;
+    }
+
+    relaySubmitting = true;
+    try {
+      if (editingRelay) {
+        const payload: {
+          platform: Platform;
+          name: string;
+          rtmp_url: string;
+          is_enabled: boolean;
+          stream_secret?: string;
+        } = {
+          platform: relayPlatform,
+          name: trimmedName,
+          rtmp_url: relayUrl.trim(),
+          is_enabled: relayEnabled
+        };
+        if (relaySecret.trim()) {
+          payload.stream_secret = relaySecret.trim();
+        }
+        await api.updateRelay(editingRelay.id, payload);
+        hideSecret(editingRelay.id);
+        toast.success(`已更新轉推目標「${trimmedName}」`);
+      } else {
+        await api.createRelay(selectedKey.id, {
+          platform: relayPlatform,
+          name: trimmedName,
+          rtmp_url: relayUrl.trim(),
+          stream_secret: relaySecret.trim(),
+          is_enabled: relayEnabled
+        });
+        toast.success(`已新增轉推目標「${trimmedName}」`);
+      }
+      relayModalOpen = false;
+      await Promise.all([loadRelays(selectedKey.id), loadKeys(true)]);
+    } catch (err) {
+      relayFormError = err instanceof Error ? err.message : '儲存轉推目標失敗';
+    } finally {
+      relaySubmitting = false;
+    }
+  }
+
+  async function handleToggleRelay(relay: Relay, nextEnabled: boolean) {
+    if (!selectedKey) return;
+    try {
+      const updated = await relaysStore.toggle(relay.id, nextEnabled);
+      relays = relays.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
+      toast.success(
+        updated.is_enabled ? `已啟用轉推「${relay.name}」` : `已停用轉推「${relay.name}」`
+      );
+      await Promise.all([loadRelays(selectedKey.id), loadKeys(true)]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切換轉推開關失敗');
+    }
+  }
+
+  async function handleRestartRelay(relay: Relay) {
+    try {
+      const res = await relaysStore.restart(relay.id);
+      if (res.restarted) {
+        toast.success(`已觸發「${relay.name}」強制重連`);
+      } else {
+        toast.warning(`「${relay.name}」目前未在線或已停用，未執行重連`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '強制重連失敗');
+    }
+  }
+
+  async function confirmDeleteRelay() {
+    if (!deleteRelayTarget || !selectedKey) return;
+    const target = deleteRelayTarget;
+    deletingRelay = true;
+    try {
+      await api.deleteRelay(target.id);
+      hideSecret(target.id);
+      toast.success(`已刪除轉推目標「${target.name}」`);
+      deleteRelayTarget = null;
+      await Promise.all([loadRelays(selectedKey.id), loadKeys(true)]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '刪除轉推目標失敗');
+    } finally {
+      deletingRelay = false;
+    }
+  }
+</script>
+
+<div class="space-y-6">
+  <!-- Header -->
+  <div class="flex flex-wrap items-end justify-between gap-3">
+    <div>
+      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">推流金鑰與轉推</h1>
+      <p class="mt-1 text-sm text-zinc-400">
+        管理 OBS 推流設定、來源金鑰，以及每個金鑰對應的多平台 RTMP / RTMPS 轉推目標。
+      </p>
+    </div>
+
+    <button
+      type="button"
+      onclick={openCreateKeyModal}
+      class="inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+    >
+      <Icon name="plus" size={17} />
+      <span>新增推流金鑰</span>
+    </button>
+  </div>
+
+  <!-- OBS Server Settings Panel -->
+  <Card padding="p-5 sm:p-6">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <div
+          class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-zinc-800/80 text-sky-400"
+        >
+          <Icon name="server" size={18} />
+        </div>
+        <div>
+          <h2 class="text-base font-semibold tracking-tight text-zinc-50">OBS 推流設定</h2>
+          <p class="text-xs text-zinc-400">
+            目前顯示 App 名稱：
+            <span class="font-mono-num text-zinc-200">{selectedKey?.app_name || 'live'}</span>
+          </p>
+        </div>
+      </div>
+
+      {#if serverInfoError}
+        <button
+          type="button"
+          onclick={loadServerInfo}
+          class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 text-xs text-rose-200 hover:bg-rose-500/20"
+        >
+          <Icon name="refresh" size={13} />
+          <span>重試讀取</span>
+        </button>
+      {/if}
+    </div>
+
+    {#if serverInfoLoading}
+      <div class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div class="h-16 animate-pulse rounded-xl bg-zinc-900"></div>
+        <div class="h-16 animate-pulse rounded-xl bg-zinc-900"></div>
+      </div>
+    {:else if serverInfoError}
+      <div
+        role="alert"
+        class="mt-4 flex items-center gap-2 rounded-xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+      >
+        <Icon name="alert" size={15} class="text-rose-400" />
+        <span>{serverInfoError}</span>
+      </div>
+    {:else if serverInfo && obsUrls}
+      <div class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-2">
+        {#if obsUrls.rtmp}
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/8 bg-zinc-950/70 px-4 py-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 text-xs font-medium text-zinc-300">
+                <span>明文 RTMP</span>
+                <span class="font-mono-num rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">
+                  TCP {serverInfo.rtmp_port}
+                </span>
+              </div>
+              <div class="font-mono-num mt-1 break-all text-sm text-sky-300">{obsUrls.rtmp}</div>
+            </div>
+            <CopyButton value={obsUrls.rtmp} label="複製" variant="subtle" />
+          </div>
+        {/if}
+
+        {#if obsUrls.rtmps}
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-950/20 px-4 py-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-emerald-200">
+                <Icon name="lock" size={13} class="text-emerald-400" />
+                <span>加密 RTMPS</span>
+                <span class="font-mono-num rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                  連接埠 {serverInfo.rtmps_port}（非 443）
+                </span>
+              </div>
+              <div class="font-mono-num mt-1 break-all text-sm text-emerald-300">
+                {obsUrls.rtmps}
+              </div>
+            </div>
+            <CopyButton value={obsUrls.rtmps} label="複製" variant="subtle" />
+          </div>
+        {/if}
+
+        {#if !obsUrls.rtmp && !obsUrls.rtmps}
+          <div class="rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 lg:col-span-2">
+            伺服器目前未啟用 RTMP 或 RTMPS 接收入口，請聯絡系統管理員檢查設定。
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Unified bitrate advice callout -->
+    <div
+      class="mt-4 flex items-start gap-2.5 rounded-xl border border-sky-500/20 bg-sky-500/8 px-4 py-3 text-xs leading-relaxed text-zinc-200"
+    >
+      <Icon name="info" size={16} class="mt-0.5 shrink-0 text-sky-400" />
+      <p>
+        推流端（如 OBS）統一輸出 <span class="font-mono-num font-medium text-white">1080p 60fps、6000 kbps、關鍵影格間隔 GOP 2s、音訊 AAC 128–160 kbps</span>，所有平台原畫直通不轉碼。
+      </p>
+    </div>
+  </Card>
+
+  <!-- Keys & Relays Error -->
+  {#if keysError}
+    <div
+      role="alert"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-5 py-4 text-sm text-rose-200"
+    >
+      <div class="flex items-center gap-2.5">
+        <Icon name="alert" size={18} class="text-rose-400" />
+        <span>{keysError}</span>
+      </div>
+      <button
+        type="button"
+        onclick={() => loadKeys(true)}
+        class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 hover:bg-rose-500/25"
+      >
+        <Icon name="refresh" size={14} />
+        <span>重試</span>
+      </button>
+    </div>
+  {/if}
+
+  <!-- Master-Detail Layout -->
+  {#if keysLoading && keys.length === 0}
+    <div class="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(320px,380px)_1fr]">
+      <div class="space-y-3">
+        {#each [1, 2, 3] as n (n)}
+          <div class="h-28 animate-pulse rounded-2xl bg-zinc-900"></div>
+        {/each}
+      </div>
+      <div class="h-72 animate-pulse rounded-2xl bg-zinc-900"></div>
+    </div>
+  {:else if keys.length === 0}
+    <Card padding="p-10 sm:p-14">
+      <div class="flex flex-col items-center justify-center text-center">
+        <div
+          class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900 text-zinc-400"
+        >
+          <Icon name="keys" size={26} />
+        </div>
+        <h2 class="text-base font-semibold text-zinc-100">尚未建立任何推流金鑰</h2>
+        <p class="mt-2 max-w-md text-sm text-zinc-400">
+          建立第一組推流金鑰後，即可將其填入 OBS 並為各直播平台配置轉推目標。
+        </p>
+        <button
+          type="button"
+          onclick={openCreateKeyModal}
+          class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+        >
+          <Icon name="plus" size={16} />
+          <span>新增推流金鑰</span>
+        </button>
+      </div>
+    </Card>
+  {:else}
+    <div class="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(320px,390px)_1fr] lg:items-start">
+      <!-- Left: Stream Key List -->
+      <section aria-label="推流金鑰清單" class="space-y-3">
+        <div class="flex items-center justify-between px-1">
+          <h2 class="text-sm font-semibold text-zinc-200">
+            推流金鑰 <span class="font-mono-num text-zinc-400">({keys.length})</span>
+          </h2>
+          <button
+            type="button"
+            onclick={() => loadKeys(true)}
+            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-xs text-zinc-400 hover:bg-white/6 hover:text-zinc-100"
+          >
+            <Icon name="refresh" size={13} />
+            <span>更新</span>
+          </button>
+        </div>
+
+        <div class="space-y-2.5">
+          {#each keys as item (item.id)}
+            {const isSelected = $derived(selectedKeyId === item.id)}
+            {const isLive = $derived(liveStreamByKeyId.has(item.id) || item.is_live)}
+            {const revealed = $derived(Boolean(revealedKeyIds[item.id]))}
+            {const toggling = $derived(Boolean(keyTogglePendingIds[item.id]))}
+
+            <div
+              class={`rounded-2xl border p-4 transition-colors ${
+                isSelected
+                  ? 'border-emerald-500/45 bg-zinc-900/95 shadow-[inset_0_1px_0_rgba(16,185,129,0.12)]'
+                  : 'border-white/9 bg-zinc-900/55 hover:border-white/18'
+              }`}
+            >
+              <div class="flex items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onclick={() => (selectedKeyId = item.id)}
+                  class="min-w-0 flex-1 cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 rounded-lg"
+                >
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="truncate text-sm font-semibold text-zinc-50">
+                      {item.title || item.stream_key}
+                    </span>
+                    {#if isLive}
+                      <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                        LIVE
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
+                    <span class="font-mono-num text-zinc-300">app: {item.app_name}</span>
+                    {#if authStore.isAdmin}
+                      <span class="text-zinc-500">·</span>
+                      <span>擁有者 {item.username}</span>
+                    {/if}
+                  </div>
+                </button>
+
+                <Toggle
+                  size="sm"
+                  checked={item.is_enabled}
+                  loading={toggling}
+                  label={`啟用或停用金鑰「${item.title || item.stream_key}」`}
+                  onchange={(next) => requestToggleKey(item, next)}
+                />
+              </div>
+
+              <!-- Masked stream key row -->
+              <div class="mt-3 flex items-center gap-1 rounded-xl border border-white/8 bg-zinc-950/70 px-2.5 py-1.5">
+                <span class="font-mono-num min-w-0 flex-1 truncate text-xs text-zinc-200">
+                  {revealed ? item.stream_key : maskSecret(item.stream_key)}
+                </span>
+                <button
+                  type="button"
+                  onclick={() =>
+                    (revealedKeyIds = { ...revealedKeyIds, [item.id]: !revealedKeyIds[item.id] })}
+                  aria-label={revealed ? '隱藏推流金鑰' : '顯示推流金鑰'}
+                  title={revealed ? '隱藏金鑰' : '顯示金鑰'}
+                  class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 hover:bg-white/8 hover:text-white max-sm:h-9 max-sm:w-9"
+                >
+                  <Icon name={revealed ? 'eye-off' : 'eye'} size={14} />
+                </button>
+                <CopyButton
+                  value={item.stream_key}
+                  label="複製推流金鑰"
+                  compact
+                  class="h-7! min-h-[28px]! w-7! min-w-[28px]! p-0! max-sm:h-9! max-sm:w-9!"
+                />
+              </div>
+
+              <!-- Footer counts & actions -->
+              <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-2.5 text-xs">
+                <button
+                  type="button"
+                  onclick={() => (selectedKeyId = item.id)}
+                  class="font-mono-num cursor-pointer text-zinc-400 hover:text-zinc-200"
+                >
+                  轉推 {item.enabled_relay_count} 啟用 / {item.relay_count} 總計
+                </button>
+
+                <div class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onclick={() => openEditKeyModal(item)}
+                    aria-label={`編輯「${item.title || item.stream_key}」`}
+                    class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-zinc-300 hover:bg-white/8 hover:text-white max-sm:min-h-[36px]"
+                  >
+                    <Icon name="edit" size={13} />
+                    <span>編輯</span>
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => (deleteKeyTarget = item)}
+                    aria-label={`刪除「${item.title || item.stream_key}」`}
+                    class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg px-2 text-rose-300 hover:bg-rose-500/12 hover:text-rose-200 max-sm:min-h-[36px]"
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>刪除</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          {/each}
+        </div>
+      </section>
+
+      <!-- Right: Relays for Selected Key -->
+      <section aria-label="轉推目標清單" class="min-w-0">
+        <Card padding="p-0" class="overflow-hidden">
+          {#if selectedKey}
+            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 px-5 py-4 sm:px-6">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h2 class="truncate text-base font-semibold tracking-tight text-zinc-50">
+                    {selectedKey.title || selectedKey.stream_key} 的轉推目標
+                  </h2>
+                  {#if selectedLiveStream}
+                    <span class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                      <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                      直播中（可即時熱切換）
+                    </span>
+                  {/if}
+                </div>
+                <p class="font-mono-num mt-0.5 text-xs text-zinc-400">
+                  {selectedKey.app_name} · {displayRelays.length} 個轉推目標
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onclick={openCreateRelayModal}
+                class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              >
+                <Icon name="plus" size={15} />
+                <span>新增轉推目標</span>
+              </button>
+            </div>
+
+            <div class="p-5 sm:p-6">
+              {#if relaysError}
+                <div
+                  role="alert"
+                  class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200"
+                >
+                  <span>{relaysError}</span>
+                  <button
+                    type="button"
+                    onclick={() => loadRelays(selectedKey.id)}
+                    class="inline-flex min-h-[32px] cursor-pointer items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/15 px-2.5 text-xs hover:bg-rose-500/25"
+                  >
+                    <Icon name="refresh" size={12} />
+                    <span>重試</span>
+                  </button>
+                </div>
+              {:else if relaysLoading}
+                <div class="space-y-3">
+                  {#each [1, 2] as n (n)}
+                    <div class="h-32 animate-pulse rounded-xl bg-zinc-900/90"></div>
+                  {/each}
+                </div>
+              {:else if displayRelays.length === 0}
+                <div
+                  class="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/10 bg-zinc-950/40 px-6 py-12 text-center"
+                >
+                  <div
+                    class="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/10 bg-zinc-900 text-zinc-400"
+                  >
+                    <Icon name="share" size={22} />
+                  </div>
+                  <h3 class="text-sm font-semibold text-zinc-100">尚未設定轉推目標</h3>
+                  <p class="mt-1.5 max-w-sm text-xs leading-relaxed text-zinc-400">
+                    新增抖音、Bilibili、YouTube、Twitch 或自訂 RTMP(S) 目標，開播後將自動原畫直通轉推。
+                  </p>
+                  <button
+                    type="button"
+                    onclick={openCreateRelayModal}
+                    class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    <Icon name="plus" size={14} />
+                    <span>新增第一個轉推目標</span>
+                  </button>
+                </div>
+              {:else}
+                <div class="space-y-3.5">
+                  {#each displayRelays as relay (relay.id)}
+                    {const fullSecret = $derived(revealedSecrets[relay.id])}
+                    {const secretLoading = $derived(Boolean(secretLoadingIds[relay.id]))}
+                    {const toggling = $derived(relaysStore.isToggling(relay.id))}
+                    {const restarting = $derived(relaysStore.isRestarting(relay.id))}
+                    {const isLive = $derived(selectedLiveStream !== null)}
+
+                    <div class="rounded-xl border border-white/9 bg-zinc-950/60 p-4 sm:p-5">
+                      <div class="flex flex-wrap items-start justify-between gap-3">
+                        <div class="min-w-0 space-y-1.5">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <PlatformBadge platform={relay.platform} />
+                            <h3 class="truncate text-sm font-semibold text-zinc-100">
+                              {relay.name}
+                            </h3>
+                            <StatusBadge state={relay.state} />
+                          </div>
+                          <div class="font-mono-num break-all text-xs text-zinc-400">
+                            {relay.rtmp_url}
+                          </div>
+                        </div>
+
+                        <div class="flex items-center gap-2.5">
+                          <Toggle
+                            size="sm"
+                            checked={relay.is_enabled}
+                            loading={toggling}
+                            label={`啟用或停用轉推「${relay.name}」`}
+                            onchange={(next) => handleToggleRelay(relay, next)}
+                          />
+                        </div>
+                      </div>
+
+                      <!-- Secret Reveal Row -->
+                      <div class="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-white/8 bg-zinc-900/75 px-3 py-2">
+                        <span class="text-[11px] font-medium text-zinc-400">推流碼</span>
+                        <span class="font-mono-num min-w-0 flex-1 break-all text-xs text-zinc-200">
+                          {fullSecret !== undefined ? fullSecret : relay.stream_secret}
+                        </span>
+
+                        <div class="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={secretLoading}
+                            onclick={() => toggleRevealSecret(relay)}
+                            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-zinc-800/80 px-2.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 max-sm:min-h-[36px]"
+                          >
+                            <Icon
+                              name={secretLoading ? 'spinner' : fullSecret !== undefined ? 'eye-off' : 'eye'}
+                              size={12}
+                            />
+                            <span>{fullSecret !== undefined ? '隱藏' : '顯示'}</span>
+                          </button>
+
+                          {#if fullSecret !== undefined}
+                            <CopyButton
+                              value={fullSecret}
+                              label="複製推流碼"
+                              compact
+                              variant="subtle"
+                              class="h-[30px]! min-h-[30px]! w-[30px]! min-w-[30px]! p-0! max-sm:h-9! max-sm:w-9!"
+                            />
+                          {/if}
+                        </div>
+                      </div>
+
+                      {#if fullSecret !== undefined}
+                        <p class="mt-1.5 text-[11px] text-amber-300/90">
+                          已顯示完整推流碼，將於 30 秒後或切換金鑰時自動隱藏。
+                        </p>
+                      {/if}
+
+                      <!-- Live telemetry when streaming -->
+                      {#if isLive}
+                        <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-400">
+                          <span class="font-mono-num">
+                            碼率 <span class="text-purple-300">{formatBitrate(relay.bitrate_kbps)}</span>
+                          </span>
+                          <span class="font-mono-num">
+                            丟包 <span class={relay.dropped_frames > 0 ? 'text-amber-300' : 'text-zinc-200'}>{relay.dropped_frames}</span>
+                          </span>
+                          <span class="font-mono-num">
+                            重連 <span class="text-zinc-200">{relay.reconnect_count}</span>
+                          </span>
+                        </div>
+                      {/if}
+
+                      {#if relay.last_error}
+                        <div
+                          title={relay.last_error}
+                          class="mt-2.5 flex items-start gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+                        >
+                          <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-rose-400" />
+                          <span class="min-w-0 flex-1 break-words">{relay.last_error}</span>
+                        </div>
+                      {/if}
+
+                      <!-- Footer actions -->
+                      <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
+                        <div class="flex items-center gap-2">
+                          {#if isLive}
+                            <button
+                              type="button"
+                              disabled={restarting || !relay.is_enabled}
+                              onclick={() => handleRestartRelay(relay)}
+                              class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
+                            >
+                              <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
+                              <span>強制重連</span>
+                            </button>
+                          {/if}
+                        </div>
+
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onclick={() => openEditRelayModal(relay)}
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-zinc-300 hover:bg-white/8 hover:text-white max-sm:min-h-[40px]"
+                          >
+                            <Icon name="edit" size={13} />
+                            <span>編輯</span>
+                          </button>
+                          <button
+                            type="button"
+                            onclick={() => (deleteRelayTarget = relay)}
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-500/12 hover:text-rose-200 max-sm:min-h-[40px]"
+                          >
+                            <Icon name="trash" size={13} />
+                            <span>刪除</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </Card>
+      </section>
+    </div>
+  {/if}
+</div>
+
+<!-- Create / Edit Stream Key Modal -->
+<Modal
+  open={keyModalOpen}
+  title={editingKey ? '編輯推流金鑰' : '新增推流金鑰'}
+  description={editingKey
+    ? '更新 App 名稱、標題或自訂金鑰。若停用正在直播的金鑰，系統將中斷推流。'
+    : '推流金鑰留空時，伺服器將自動產生安全隨機金鑰。'}
+  onclose={() => {
+    if (!keySubmitting) keyModalOpen = false;
+  }}
+  dismissible={!keySubmitting}
+>
+  <form id="stream-key-form" onsubmit={submitKeyForm} class="space-y-4" novalidate>
+    {#if keyFormError}
+      <div
+        role="alert"
+        class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+      >
+        <Icon name="alert" size={15} class="mt-0.5 text-rose-400" />
+        <span>{keyFormError}</span>
+      </div>
+    {/if}
+
+    <div class="space-y-1.5">
+      <label for="sk-title" class="block text-sm font-medium text-zinc-200">名稱 / 標題</label>
+      <input
+        id="sk-title"
+        type="text"
+        bind:value={keyTitle}
+        placeholder="例如：主頻道直播"
+        data-autofocus
+        class="block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+      />
+    </div>
+
+    <div class="space-y-1.5">
+      <label for="sk-app" class="block text-sm font-medium text-zinc-200">App 名稱</label>
+      <input
+        id="sk-app"
+        type="text"
+        bind:value={keyAppName}
+        placeholder="live"
+        class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+      />
+    </div>
+
+    <div class="space-y-1.5">
+      <label for="sk-secret" class="block text-sm font-medium text-zinc-200">
+        {editingKey ? '推流金鑰' : '自訂推流金鑰（選填）'}
+      </label>
+      <input
+        id="sk-secret"
+        type="text"
+        autocomplete="off"
+        spellcheck="false"
+        bind:value={keyCustomSecret}
+        placeholder={editingKey ? '輸入推流金鑰' : '留空由系統自動產生'}
+        class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+      />
+    </div>
+
+    {#if authStore.isAdmin && !editingKey && users.length > 0}
+      <div class="space-y-1.5">
+        <label for="sk-owner" class="block text-sm font-medium text-zinc-200">擁有者帳號</label>
+        <select
+          id="sk-owner"
+          bind:value={keyOwnerId}
+          class="block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+        >
+          {#each users as u (u.id)}
+            <option value={String(u.id)}>
+              {u.username}（{u.role === 'admin' ? '管理員' : '使用者'}）
+            </option>
+          {/each}
+        </select>
+      </div>
+    {/if}
+
+    <div class="flex items-center justify-between rounded-xl border border-white/8 bg-zinc-900/60 px-4 py-3">
+      <div>
+        <div class="text-sm font-medium text-zinc-200">啟用此推流金鑰</div>
+        <div class="text-xs text-zinc-400">關閉後將禁止此金鑰推流。</div>
+      </div>
+      <Toggle
+        checked={keyEnabled}
+        label="啟用推流金鑰"
+        onchange={(next) => (keyEnabled = next)}
+      />
+    </div>
+  </form>
+
+  {#snippet footer()}
+    <button
+      type="button"
+      disabled={keySubmitting}
+      onclick={() => (keyModalOpen = false)}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+    >
+      取消
+    </button>
+    <button
+      type="submit"
+      form="stream-key-form"
+      disabled={keySubmitting}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+    >
+      {#if keySubmitting}
+        <Icon name="spinner" size={16} />
+      {/if}
+      <span>{editingKey ? '儲存變更' : '建立金鑰'}</span>
+    </button>
+  {/snippet}
+</Modal>
+
+<!-- Create / Edit Relay Modal -->
+<Modal
+  open={relayModalOpen}
+  title={editingRelay ? '編輯轉推目標' : '新增轉推目標'}
+  description="支援 rtmp:// 與 rtmps:// 位址，可透過平台預設按鈕快速填入伺服器。"
+  size="lg"
+  onclose={() => {
+    if (!relaySubmitting) relayModalOpen = false;
+  }}
+  dismissible={!relaySubmitting}
+>
+  <form id="relay-form" onsubmit={submitRelayForm} class="space-y-4" novalidate>
+    {#if relayFormError}
+      <div
+        role="alert"
+        class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+      >
+        <Icon name="alert" size={15} class="mt-0.5 text-rose-400" />
+        <span>{relayFormError}</span>
+      </div>
+    {/if}
+
+    <!-- Platform presets -->
+    <div class="space-y-2">
+      <span class="block text-sm font-medium text-zinc-200">平台預設</span>
+      <div class="flex flex-wrap gap-2" role="group" aria-label="選擇轉推平台">
+        {#each PLATFORM_PRESETS as preset (preset.id)}
+          {const selected = $derived(relayPlatform === preset.id)}
+          <button
+            type="button"
+            onclick={() => applyPreset(preset.id)}
+            aria-pressed={selected}
+            class={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 ${
+              selected
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                : 'border-white/10 bg-zinc-900/80 text-zinc-300 hover:border-white/20 hover:text-white'
+            }`}
+          >
+            <span class="font-mono-num text-[10px] opacity-80">{preset.shortCode}</span>
+            <span>{preset.label}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="space-y-1.5">
+      <label for="relay-name" class="block text-sm font-medium text-zinc-200">目標名稱</label>
+      <input
+        id="relay-name"
+        type="text"
+        data-autofocus
+        bind:value={relayName}
+        oninput={() => (relayNameTouched = true)}
+        placeholder="例如：YouTube 主頻道"
+        class="block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+      />
+    </div>
+
+    <div class="space-y-1.5">
+      <label for="relay-url" class="block text-sm font-medium text-zinc-200">
+        RTMP(S) 伺服器位址
+      </label>
+      <input
+        id="relay-url"
+        type="url"
+        autocomplete="off"
+        spellcheck="false"
+        bind:value={relayUrl}
+        oninput={() => (relayUrlError = null)}
+        placeholder="rtmp://a.rtmp.youtube.com/live2 或 rtmps://..."
+        class={`font-mono-num block min-h-[42px] w-full rounded-xl border bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 ${
+          relayUrlError
+            ? 'border-rose-500/60 focus:border-rose-400 focus:ring-rose-400/25'
+            : 'border-white/12 focus:border-emerald-400/60 focus:ring-emerald-400/25'
+        }`}
+      />
+      {#if relayUrlError}
+        <p class="text-xs text-rose-300">{relayUrlError}</p>
+      {/if}
+    </div>
+
+    <div class="space-y-1.5">
+      <label for="relay-secret" class="block text-sm font-medium text-zinc-200">
+        推流碼（Stream Secret）
+      </label>
+      <div class="relative">
+        <input
+          id="relay-secret"
+          type={relayShowSecret ? 'text' : 'password'}
+          autocomplete="new-password"
+          spellcheck="false"
+          bind:value={relaySecret}
+          placeholder={editingRelay ? '留空表示不變更' : '貼上平台提供的推流金鑰 / 串流碼'}
+          class="font-mono-num block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:font-sans placeholder:text-zinc-500 focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25"
+        />
+        <button
+          type="button"
+          onclick={() => (relayShowSecret = !relayShowSecret)}
+          aria-label={relayShowSecret ? '隱藏推流碼' : '顯示推流碼'}
+          class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 hover:text-zinc-100"
+        >
+          <Icon name={relayShowSecret ? 'eye-off' : 'eye'} size={16} />
+        </button>
+      </div>
+    </div>
+
+    <div class="flex items-center justify-between rounded-xl border border-white/8 bg-zinc-900/60 px-4 py-3">
+      <div>
+        <div class="text-sm font-medium text-zinc-200">啟用此轉推目標</div>
+        <div class="text-xs text-zinc-400">直播中切換可即時啟停轉推，不中斷來源推流。</div>
+      </div>
+      <Toggle
+        checked={relayEnabled}
+        label="啟用轉推目標"
+        onchange={(next) => (relayEnabled = next)}
+      />
+    </div>
+  </form>
+
+  {#snippet footer()}
+    <button
+      type="button"
+      disabled={relaySubmitting}
+      onclick={() => (relayModalOpen = false)}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+    >
+      取消
+    </button>
+    <button
+      type="submit"
+      form="relay-form"
+      disabled={relaySubmitting}
+      class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-60"
+    >
+      {#if relaySubmitting}
+        <Icon name="spinner" size={16} />
+      {/if}
+      <span>{editingRelay ? '儲存變更' : '新增目標'}</span>
+    </button>
+  {/snippet}
+</Modal>
+
+<!-- Delete Stream Key Confirm -->
+<ConfirmDialog
+  open={deleteKeyTarget !== null}
+  title="確認刪除推流金鑰"
+  message={deleteKeyTarget
+    ? `確定要刪除「${deleteKeyTarget.title || deleteKeyTarget.stream_key}」嗎？此操作將立即中斷正在進行的推流，並永久移除其所有轉推目標。`
+    : ''}
+  confirmLabel="確認刪除"
+  busy={deletingKey}
+  onconfirm={confirmDeleteKey}
+  oncancel={() => {
+    if (!deletingKey) deleteKeyTarget = null;
+  }}
+/>
+
+<!-- Disable Live Stream Key Confirm -->
+<ConfirmDialog
+  open={disableKeyTarget !== null}
+  title="確認停用直播中的金鑰"
+  message={disableKeyTarget
+    ? `「${disableKeyTarget.title || disableKeyTarget.stream_key}」目前正在直播中。停用後將立即踢出推流並中斷所有轉推，確定要繼續嗎？`
+    : ''}
+  confirmLabel="停用並中斷"
+  tone="warning"
+  busy={disableKeyTarget ? Boolean(keyTogglePendingIds[disableKeyTarget.id]) : false}
+  onconfirm={() => {
+    if (disableKeyTarget) executeToggleKey(disableKeyTarget, false);
+  }}
+  oncancel={() => (disableKeyTarget = null)}
+/>
+
+<!-- Delete Relay Confirm -->
+<ConfirmDialog
+  open={deleteRelayTarget !== null}
+  title="確認刪除轉推目標"
+  message={deleteRelayTarget
+    ? `確定要移除轉推目標「${deleteRelayTarget.name}」嗎？若目前正在轉推，將立即停止該平台輸出。`
+    : ''}
+  confirmLabel="確認刪除"
+  busy={deletingRelay}
+  onconfirm={confirmDeleteRelay}
+  oncancel={() => {
+    if (!deletingRelay) deleteRelayTarget = null;
+  }}
+/>

@@ -1,0 +1,20 @@
+# Build output
+/bin/
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+web/node_modules/
+web/.svelte-kit/
+web/.vite/
+web/*.timestamp-*.mjs
+
+# Local tooling / logs
+/.agy/
+*.log
+.env
+
+# Playwright CLI scratch
+/.playwright-cli/

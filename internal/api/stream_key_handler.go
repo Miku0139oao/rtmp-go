@@ -1,0 +1,278 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"rtmp-relay/internal/auth"
+	"rtmp-relay/internal/db"
+)
+
+var (
+	appNameRe   = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,32}$`)
+	streamKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{4,64}$`)
+)
+
+func validateAppName(app string) string {
+	if !appNameRe.MatchString(app) {
+		return "app_name must be 1-32 characters using letters, digits, '_', '.' or '-'"
+	}
+	return ""
+}
+
+func validateStreamKey(key string) string {
+	if !streamKeyRe.MatchString(key) {
+		return "stream_key must be 4-64 characters using letters, digits, '_', '.' or '-'"
+	}
+	return ""
+}
+
+func validateTitle(title string) string {
+	if utf8.RuneCountInString(title) > 200 {
+		return "title must be at most 200 characters"
+	}
+	return ""
+}
+
+func generateStreamKey() (string, error) {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "sk_" + hex.EncodeToString(b), nil
+}
+
+// loadStreamKeyOwned loads a stream key and enforces owner-or-admin access.
+// Non-owned keys are reported as 404 so their existence is not leaked.
+func (rt *Router) loadStreamKeyOwned(ctx context.Context, caller *db.User, id int64) (*db.StreamKey, int, string) {
+	k, err := rt.db.GetStreamKey(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, http.StatusNotFound, "stream key not found"
+		}
+		return nil, http.StatusInternalServerError, "failed to load stream key"
+	}
+	if !auth.IsAdmin(caller) && k.UserID != caller.ID {
+		return nil, http.StatusNotFound, "stream key not found"
+	}
+	return k, 0, ""
+}
+
+func (rt *Router) streamKeyView(k *db.StreamKey) *db.StreamKey {
+	cp := *k
+	cp.IsLive = rt.hub.FindByStreamKeyID(cp.ID) != nil
+	return &cp
+}
+
+func (rt *Router) handleListStreamKeys(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	var owner *int64
+	if !auth.IsAdmin(caller) {
+		id := caller.ID
+		owner = &id
+	}
+	keys, err := rt.db.ListStreamKeys(r.Context(), owner)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list stream keys")
+		return
+	}
+	if keys == nil {
+		keys = []db.StreamKey{}
+	}
+	for i := range keys {
+		keys[i].IsLive = rt.hub.FindByStreamKeyID(keys[i].ID) != nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stream_keys": keys})
+}
+
+func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	var req struct {
+		AppName   *string `json:"app_name"`
+		StreamKey *string `json:"stream_key"`
+		Title     *string `json:"title"`
+		IsEnabled *bool   `json:"is_enabled"`
+		UserID    *int64  `json:"user_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	appName := "live"
+	if req.AppName != nil {
+		appName = db.NormalizeApp(*req.AppName)
+		if appName == "" {
+			appName = "live"
+		}
+	}
+	if msg := validateAppName(appName); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	title := ""
+	if req.Title != nil {
+		title = strings.TrimSpace(*req.Title)
+		if msg := validateTitle(title); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+	}
+	enabled := true
+	if req.IsEnabled != nil {
+		enabled = *req.IsEnabled
+	}
+	ownerID := caller.ID
+	if auth.IsAdmin(caller) && req.UserID != nil && *req.UserID > 0 {
+		owner, err := rt.db.GetUserByID(r.Context(), *req.UserID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, "owner user not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "failed to load owner")
+			return
+		}
+		ownerID = owner.ID
+	}
+
+	key := ""
+	if req.StreamKey != nil {
+		key = strings.TrimSpace(*req.StreamKey)
+		if key != "" {
+			if msg := validateStreamKey(key); msg != "" {
+				writeErr(w, http.StatusBadRequest, msg)
+				return
+			}
+		}
+	}
+
+	var created *db.StreamKey
+	var err error
+	if key == "" {
+		for attempt := 0; attempt < 4; attempt++ {
+			gen, gerr := generateStreamKey()
+			if gerr != nil {
+				writeErr(w, http.StatusInternalServerError, "failed to generate stream key")
+				return
+			}
+			created, err = rt.db.CreateStreamKey(r.Context(), ownerID, appName, gen, title, enabled)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, db.ErrConflict) {
+				break
+			}
+		}
+	} else {
+		created, err = rt.db.CreateStreamKey(r.Context(), ownerID, appName, key, title, enabled)
+	}
+	if err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeErr(w, http.StatusConflict, "stream_key already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to create stream key")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"stream_key": rt.streamKeyView(created)})
+}
+
+func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	k, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, id)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	var req struct {
+		AppName   *string `json:"app_name"`
+		StreamKey *string `json:"stream_key"`
+		Title     *string `json:"title"`
+		IsEnabled *bool   `json:"is_enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	oldApp, oldKey := k.AppName, k.StreamKey
+	if req.AppName != nil {
+		app := db.NormalizeApp(*req.AppName)
+		if msg := validateAppName(app); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+		k.AppName = app
+	}
+	if req.StreamKey != nil {
+		key := strings.TrimSpace(*req.StreamKey)
+		if msg := validateStreamKey(key); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+		k.StreamKey = key
+	}
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if msg := validateTitle(title); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+		k.Title = title
+	}
+	if req.IsEnabled != nil {
+		k.IsEnabled = *req.IsEnabled
+	}
+	updated, err := rt.db.UpdateStreamKey(r.Context(), k)
+	if err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeErr(w, http.StatusConflict, "stream_key already exists")
+			return
+		}
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "stream key not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to update stream key")
+		return
+	}
+	// Disabling the key or changing its publish path disconnects a live publisher.
+	if !updated.IsEnabled || updated.AppName != oldApp || updated.StreamKey != oldKey {
+		rt.hub.KickStreamKey(updated.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stream_key": rt.streamKeyView(updated)})
+}
+
+func (rt *Router) handleDeleteStreamKey(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, id); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	// Kick a live publisher first; its cleanup stops the relay session.
+	rt.hub.KickStreamKey(id)
+	if err := rt.db.DeleteStreamKey(r.Context(), id); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "stream key not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to delete stream key")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}

@@ -1,0 +1,228 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"rtmp-relay/internal/auth"
+	"rtmp-relay/internal/db"
+)
+
+var usernameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{3,32}$`)
+
+func validateUsername(s string) string {
+	if !usernameRe.MatchString(s) {
+		return "username must be 3-32 characters using letters, digits, '_', '.' or '-'"
+	}
+	return ""
+}
+
+func validatePassword(s string) string {
+	if utf8.RuneCountInString(s) < 8 {
+		return "password must be at least 8 characters"
+	}
+	if len(s) > 72 {
+		return "password must be at most 72 bytes"
+	}
+	return ""
+}
+
+func validRole(s string) bool { return s == db.RoleAdmin || s == db.RoleUser }
+
+func (rt *Router) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := rt.db.ListUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to list users")
+		return
+	}
+	if users == nil {
+		users = []db.User{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (rt *Router) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Role     string `json:"role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if msg := validateUsername(req.Username); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	if msg := validatePassword(req.Password); msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	if req.Role == "" {
+		req.Role = db.RoleUser
+	}
+	if !validRole(req.Role) {
+		writeErr(w, http.StatusBadRequest, "role must be 'admin' or 'user'")
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to hash password")
+		return
+	}
+	u, err := rt.db.CreateUser(r.Context(), req.Username, hash, req.Role)
+	if err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeErr(w, http.StatusConflict, "username already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to create user")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
+}
+
+func (rt *Router) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		Username *string `json:"username"`
+		Password *string `json:"password"`
+		Role     *string `json:"role"`
+		IsActive *bool   `json:"is_active"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u, err := rt.db.GetUserByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load user")
+		return
+	}
+	wasActiveAdmin := u.Role == db.RoleAdmin && u.IsActive
+
+	if req.Username != nil {
+		name := strings.TrimSpace(*req.Username)
+		if msg := validateUsername(name); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+		u.Username = name
+	}
+	if req.Role != nil {
+		if !validRole(*req.Role) {
+			writeErr(w, http.StatusBadRequest, "role must be 'admin' or 'user'")
+			return
+		}
+		u.Role = *req.Role
+	}
+	if req.IsActive != nil {
+		u.IsActive = *req.IsActive
+	}
+	if req.Password != nil {
+		if msg := validatePassword(*req.Password); msg != "" {
+			writeErr(w, http.StatusBadRequest, msg)
+			return
+		}
+		hash, err := auth.HashPassword(*req.Password)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to hash password")
+			return
+		}
+		u.PasswordHash = hash
+	}
+
+	// Self-protection: an admin must not lock themselves out.
+	if u.ID == caller.ID && (u.Role != db.RoleAdmin || !u.IsActive) {
+		writeErr(w, http.StatusBadRequest, "you cannot deactivate or demote your own account")
+		return
+	}
+	// Never allow the system to end up without an active admin.
+	if wasActiveAdmin && (u.Role != db.RoleAdmin || !u.IsActive) {
+		n, err := rt.db.CountActiveAdmins(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to check admins")
+			return
+		}
+		if n <= 1 {
+			writeErr(w, http.StatusBadRequest, "cannot remove the last active admin")
+			return
+		}
+	}
+
+	updated, err := rt.db.UpdateUser(r.Context(), u)
+	if err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeErr(w, http.StatusConflict, "username already exists")
+			return
+		}
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to update user")
+		return
+	}
+	if req.IsActive != nil && !*req.IsActive {
+		// Disabling an account synchronously cuts its live streams and relays.
+		rt.hub.KickUser(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+}
+
+func (rt *Router) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	if id == caller.ID {
+		writeErr(w, http.StatusBadRequest, "you cannot delete your own account")
+		return
+	}
+	u, err := rt.db.GetUserByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to load user")
+		return
+	}
+	if u.Role == db.RoleAdmin && u.IsActive {
+		n, err := rt.db.CountActiveAdmins(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to check admins")
+			return
+		}
+		if n <= 1 {
+			writeErr(w, http.StatusBadRequest, "cannot delete the last active admin")
+			return
+		}
+	}
+	rt.hub.KickUser(id)
+	if err := rt.db.DeleteUser(r.Context(), id); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to delete user")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}

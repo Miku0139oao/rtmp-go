@@ -1,0 +1,198 @@
+import type {
+  CreateRelayInput,
+  CreateStreamKeyInput,
+  CreateUserInput,
+  LoginResponse,
+  MeResponse,
+  Relay,
+  ServerInfo,
+  Stream,
+  StreamKey,
+  UpdateRelayInput,
+  UpdateStreamKeyInput,
+  UpdateUserInput,
+  User
+} from './types';
+
+const API_BASE = '/api/v1';
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+interface RequestOptions extends Omit<RequestInit, 'body'> {
+  body?: unknown;
+  skipAuthRedirect?: boolean;
+}
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { body, skipAuthRedirect = false, headers: rawHeaders, ...rest } = options;
+  const headers = new Headers(rawHeaders);
+  headers.set('Accept', 'application/json');
+
+  let serializedBody: BodyInit | undefined;
+  if (body !== undefined) {
+    headers.set('Content-Type', 'application/json');
+    serializedBody = JSON.stringify(body);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...rest,
+      headers,
+      body: serializedBody,
+      credentials: 'include'
+    });
+  } catch {
+    throw new ApiError(0, '無法連線到伺服器，請確認網路與後端服務狀態');
+  }
+
+  const contentType = response.headers.get('content-type') ?? '';
+  let data: unknown = null;
+  if (contentType.includes('application/json')) {
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+  } else {
+    const text = await response.text().catch(() => '');
+    data = text ? { error: text } : null;
+  }
+
+  if (!response.ok) {
+    const message =
+      data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+        ? data.error
+        : `請求失敗 (${response.status})`;
+
+    if (response.status === 401 && !skipAuthRedirect && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    throw new ApiError(response.status, message);
+  }
+
+  return data as T;
+}
+
+export const api = {
+  // Auth
+  login(username: string, password: string): Promise<LoginResponse> {
+    return request<LoginResponse>('/auth/login', {
+      method: 'POST',
+      body: { username, password },
+      skipAuthRedirect: true
+    });
+  },
+  logout(): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>('/auth/logout', {
+      method: 'POST',
+      skipAuthRedirect: true
+    });
+  },
+  me(skipAuthRedirect = true): Promise<MeResponse> {
+    return request<MeResponse>('/auth/me', { skipAuthRedirect });
+  },
+
+  // Server info
+  getServerInfo(): Promise<ServerInfo> {
+    return request<ServerInfo>('/server-info');
+  },
+
+  // Streams
+  listStreams(): Promise<{ streams: Stream[] }> {
+    return request<{ streams: Stream[] }>('/streams');
+  },
+  kickStream(id: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/streams/${id}`, { method: 'DELETE' });
+  },
+
+  // Stream Keys
+  listStreamKeys(): Promise<{ stream_keys: StreamKey[] }> {
+    return request<{ stream_keys: StreamKey[] }>('/stream-keys');
+  },
+  createStreamKey(input: CreateStreamKeyInput): Promise<{ stream_key: StreamKey }> {
+    return request<{ stream_key: StreamKey }>('/stream-keys', {
+      method: 'POST',
+      body: input
+    });
+  },
+  updateStreamKey(id: number, input: UpdateStreamKeyInput): Promise<{ stream_key: StreamKey }> {
+    return request<{ stream_key: StreamKey }>(`/stream-keys/${id}`, {
+      method: 'PUT',
+      body: input
+    });
+  },
+  deleteStreamKey(id: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/stream-keys/${id}`, { method: 'DELETE' });
+  },
+
+  // Relays
+  listRelays(streamKeyId: number): Promise<{ relays: Relay[] }> {
+    return request<{ relays: Relay[] }>(`/stream-keys/${streamKeyId}/relays`);
+  },
+  getRelaySecret(id: number): Promise<{ id: number; stream_secret: string }> {
+    return request<{ id: number; stream_secret: string }>(`/relays/${id}/secret`);
+  },
+  createRelay(streamKeyId: number, input: CreateRelayInput): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/stream-keys/${streamKeyId}/relays`, {
+      method: 'POST',
+      body: input
+    });
+  },
+  updateRelay(id: number, input: UpdateRelayInput): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/relays/${id}`, {
+      method: 'PUT',
+      body: input
+    });
+  },
+  deleteRelay(id: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/relays/${id}`, { method: 'DELETE' });
+  },
+  toggleRelay(id: number, enabled?: boolean): Promise<{ relay: Relay }> {
+    const body = enabled === undefined ? {} : { enabled };
+    return request<{ relay: Relay }>(`/relays/${id}/toggle`, {
+      method: 'POST',
+      body
+    });
+  },
+  restartRelay(id: number): Promise<{ ok: boolean; restarted: boolean }> {
+    return request<{ ok: boolean; restarted: boolean }>(`/relays/${id}/restart`, {
+      method: 'POST'
+    });
+  },
+
+  // Users (admin only)
+  listUsers(): Promise<{ users: User[] }> {
+    return request<{ users: User[] }>('/users');
+  },
+  createUser(input: CreateUserInput): Promise<{ user: User }> {
+    return request<{ user: User }>('/users', {
+      method: 'POST',
+      body: input
+    });
+  },
+  updateUser(id: number, input: UpdateUserInput): Promise<{ user: User }> {
+    return request<{ user: User }>(`/users/${id}`, {
+      method: 'PUT',
+      body: input
+    });
+  },
+  deleteUser(id: number): Promise<{ ok: boolean }> {
+    return request<{ ok: boolean }>(`/users/${id}`, { method: 'DELETE' });
+  }
+};
