@@ -28,6 +28,7 @@
     { path: '/stream-keys', labelKey: 'nav.streamKeys', icon: 'keys' },
     { path: '/security', labelKey: 'nav.security', icon: 'shield' },
     { path: '/access-log', labelKey: 'nav.accessLog', icon: 'log', adminOnly: true },
+    { path: '/alerts', labelKey: 'nav.alerts', icon: 'bell', adminOnly: true },
     { path: '/users', labelKey: 'nav.users', icon: 'users', adminOnly: true }
   ];
 

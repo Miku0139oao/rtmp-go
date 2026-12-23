@@ -18,7 +18,7 @@
   import { router } from '../lib/stores/router.svelte';
   import { statsStore } from '../lib/stores/stats.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
-  import { getRelayStateMeta } from '../lib/types';
+  import { getRelayErrorClassBadge, getRelayStateMeta } from '../lib/types';
 
   let nowMs = $state(Date.now());
 
@@ -446,21 +446,56 @@
                     <div class="flex flex-wrap items-center gap-1.5">
                       {#each stream.relays as relay (relay.id)}
                         {const rmeta = $derived(getRelayStateMeta(relay.state))}
+                        {const errorClassBadge = $derived(getRelayErrorClassBadge(relay))}
+                        {const tooltipSuffix = $derived.by(() => {
+                          const parts: string[] = [];
+                          if (relay.state === 'error') {
+                            parts.push(t('relay.autoReconnectStopped'));
+                          }
+                          if (errorClassBadge) {
+                            parts.push(errorClassBadge.label);
+                          }
+                          if (relay.last_error) {
+                            parts.push(relay.last_error);
+                          }
+                          return parts.length > 0 ? ` — ${parts.join(' · ')}` : '';
+                        })}
                         <span
                           title={t('dashboard.relayTooltip', {
                             name: relay.name,
                             state: rmeta.label,
-                            error: relay.last_error ? ` — ${relay.last_error}` : ''
+                            error: tooltipSuffix
                           })}
-                          class={`inline-flex items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
+                          class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
                             relay.state === 'awaiting_secret'
                               ? 'border-sky-500/30 bg-sky-500/10'
-                              : 'border-white/8 bg-zinc-900/90'
+                              : relay.state === 'error'
+                                ? 'border-rose-500/35 bg-rose-500/10'
+                                : relay.state === 'reconnecting'
+                                  ? 'border-amber-500/30 bg-amber-500/10'
+                                  : 'border-white/8 bg-zinc-900/90'
                           }`}
                         >
                           <PlatformBadge platform={relay.platform} compact />
                           <span class={`h-1.5 w-1.5 shrink-0 rounded-full ${rmeta.dotClass}`} aria-hidden="true"></span>
-                          <span class={`max-w-[90px] truncate ${relay.state === 'awaiting_secret' ? 'text-sky-200' : 'text-zinc-300'}`}>{rmeta.label}</span>
+                          <span
+                            class={`max-w-[90px] truncate ${
+                              relay.state === 'awaiting_secret'
+                                ? 'text-sky-200'
+                                : relay.state === 'error'
+                                  ? 'text-rose-200'
+                                  : relay.state === 'reconnecting'
+                                    ? 'text-amber-200'
+                                    : 'text-zinc-300'
+                            }`}
+                          >
+                            {rmeta.label}
+                          </span>
+                          {#if relay.state === 'error' && errorClassBadge}
+                            <span class="rounded border border-rose-400/30 bg-rose-500/20 px-1 py-0 text-[10px] font-medium whitespace-nowrap text-rose-100">
+                              {errorClassBadge.label}
+                            </span>
+                          {/if}
                         </span>
                       {/each}
                     </div>
@@ -558,16 +593,42 @@
               <div class="flex flex-wrap items-center gap-1.5">
                 {#each stream.relays as relay (relay.id)}
                   {const rmeta = $derived(getRelayStateMeta(relay.state))}
+                  {const errorClassBadge = $derived(getRelayErrorClassBadge(relay))}
                   <span
-                    class={`inline-flex items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
+                    class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
                       relay.state === 'awaiting_secret'
                         ? 'border-sky-500/30 bg-sky-500/10'
-                        : 'border-white/8 bg-zinc-900/90'
+                        : relay.state === 'error'
+                          ? 'border-rose-500/35 bg-rose-500/10'
+                          : relay.state === 'reconnecting'
+                            ? 'border-amber-500/30 bg-amber-500/10'
+                            : 'border-white/8 bg-zinc-900/90'
                     }`}
                   >
                     <PlatformBadge platform={relay.platform} compact />
                     <span class={`h-1.5 w-1.5 shrink-0 rounded-full ${rmeta.dotClass}`} aria-hidden="true"></span>
-                    <span class={relay.state === 'awaiting_secret' ? 'text-sky-200' : 'text-zinc-300'}>{rmeta.label}</span>
+                    <span
+                      class={
+                        relay.state === 'awaiting_secret'
+                          ? 'text-sky-200'
+                          : relay.state === 'error'
+                            ? 'text-rose-200'
+                            : relay.state === 'reconnecting'
+                              ? 'text-amber-200'
+                              : 'text-zinc-300'
+                      }
+                    >
+                      {rmeta.label}
+                    </span>
+                    {#if relay.state === 'error' && errorClassBadge}
+                      <span class="rounded border border-rose-400/30 bg-rose-500/20 px-1 py-0 text-[10px] font-medium whitespace-nowrap text-rose-100">
+                        {errorClassBadge.label}
+                      </span>
+                    {:else if relay.state === 'reconnecting' && errorClassBadge}
+                      <span class="rounded border border-amber-400/30 bg-amber-500/15 px-1 py-0 text-[10px] font-medium whitespace-nowrap text-amber-200">
+                        {errorClassBadge.label}
+                      </span>
+                    {/if}
                   </span>
                 {/each}
               </div>

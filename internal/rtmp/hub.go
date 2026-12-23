@@ -57,6 +57,13 @@ type Stream struct {
 	bytesIn     atomic.Uint64
 	videoFrames atomic.Uint64
 	audioFrames atomic.Uint64
+	// lastMediaUnix holds the UnixNano of the most recent audio/video packet
+	// (sequence headers excluded); 0 before the first media packet.
+	lastMediaUnix atomic.Int64
+	// intentional is set when the server itself closes the publisher (admin
+	// kick, key rotation/disable, account deactivation, replacement publish) so
+	// lifecycle alerts can skip server-initiated stops.
+	intentional atomic.Bool
 
 	mu          sync.Mutex
 	subscribers map[*Subscriber]struct{}
@@ -83,6 +90,24 @@ type Stream struct {
 
 // StartedAt returns the stream start time (UTC).
 func (s *Stream) StartedAt() time.Time { return s.startedAt }
+
+// LastMediaAt returns the time of the most recent audio/video packet, or the
+// zero time if none has been published yet.
+func (s *Stream) LastMediaAt() time.Time {
+	ns := s.lastMediaUnix.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns).UTC()
+}
+
+// MarkIntentionalStop records that the server is closing the publisher
+// connection (admin kick, key rotation, account deactivation, replacement
+// publish) rather than the publisher disconnecting on its own.
+func (s *Stream) MarkIntentionalStop() { s.intentional.Store(true) }
+
+// IntentionalStop reports whether MarkIntentionalStop was called.
+func (s *Stream) IntentionalStop() bool { return s.intentional.Load() }
 
 // Kick closes the publisher's connection once. The handler then unregisters the stream.
 func (s *Stream) Kick() {
@@ -187,6 +212,9 @@ func (h *Hub) Publish(s *Stream, pkt Packet) {
 		return
 	}
 	s.bytesIn.Add(uint64(len(pkt.Payload)))
+	if pkt.IsMedia() && !pkt.IsSeqHeader {
+		s.lastMediaUnix.Store(time.Now().UnixNano())
+	}
 	switch pkt.TypeID {
 	case msgVideo:
 		if !pkt.IsSeqHeader {
@@ -488,6 +516,7 @@ func (h *Hub) FindByUserID(userID int64) []*Stream {
 func (h *Hub) KickUser(userID int64) int {
 	streams := h.FindByUserID(userID)
 	for _, s := range streams {
+		s.MarkIntentionalStop()
 		s.Kick()
 		h.Unregister(s)
 	}
@@ -501,6 +530,7 @@ func (h *Hub) KickStreamKey(streamKeyID int64) int {
 	if s == nil {
 		return 0
 	}
+	s.MarkIntentionalStop()
 	s.Kick()
 	h.Unregister(s)
 	return 1
@@ -510,6 +540,7 @@ func (h *Hub) KickStreamKey(streamKeyID int64) int {
 func (h *Hub) KickAll() int {
 	streams := h.ActiveStreams()
 	for _, s := range streams {
+		s.MarkIntentionalStop()
 		s.Kick()
 	}
 	return len(streams)

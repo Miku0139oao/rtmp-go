@@ -32,6 +32,9 @@ func (rt *Router) handleKickStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "stream not found")
 		return
 	}
+	// Mark first so the ingest lifecycle knows this disconnect was requested by
+	// the operator and suppresses the ingest.disconnected alert.
+	stream.MarkIntentionalStop()
 	stream.Kick()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

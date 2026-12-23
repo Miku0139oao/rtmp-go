@@ -36,6 +36,8 @@ type RelayView struct {
 	DroppedFrames     uint64    `json:"dropped_frames"`
 	ReconnectCount    uint64    `json:"reconnect_count"`
 	LastError         string    `json:"last_error"`
+	LastErrorClass    string    `json:"last_error_class"`
+	RetryExhausted    bool      `json:"retry_exhausted"`
 	BytesSent         uint64    `json:"bytes_sent"`
 	BitrateKbps       float64   `json:"bitrate_kbps"`
 	QueueLen          int       `json:"queue_len"`
@@ -108,6 +110,8 @@ func (rt *Router) makeRelayView(t db.RelayTarget, boundKeyIDs []int64, runtime *
 		v.DroppedFrames = runtime.DroppedFrames
 		v.ReconnectCount = runtime.ReconnectCount
 		v.LastError = runtime.LastError
+		v.LastErrorClass = runtime.ErrorClass
+		v.RetryExhausted = runtime.RetryExhausted
 		v.BytesSent = runtime.BytesSent
 		v.QueueLen = runtime.QueueLen
 		v.BitrateKbps = bitrateKbps

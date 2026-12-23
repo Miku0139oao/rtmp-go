@@ -115,6 +115,82 @@ func dialCertCN(t *testing.T, ln net.Listener) string {
 	return certs[0].Subject.CommonName
 }
 
+func TestCertReloaderOnReloadErrorCallback(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	c1, k1 := generateCert(t, "first.example.com", time.Now().Add(-time.Hour))
+	writeCertPair(t, certFile, keyFile, c1, k1, base)
+
+	reloader, err := NewCertReloader(certFile, keyFile)
+	if err != nil {
+		t.Fatalf("NewCertReloader: %v", err)
+	}
+	var mu sync.Mutex
+	var errs []error
+	reloader.OnReloadError = func(err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		GetCertificate: reloader.GetCertificate,
+		MinVersion:     tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.(*tls.Conn).Handshake()
+			}(c)
+		}
+	}()
+	if cn := dialCertCN(t, ln); cn != "first.example.com" {
+		t.Fatalf("initial CN = %q", cn)
+	}
+	mu.Lock()
+	if len(errs) != 0 {
+		t.Fatalf("unexpected reload errors before failure: %v", errs)
+	}
+	mu.Unlock()
+
+	// Break the certificate and bump its mtime: the handshake keeps serving the
+	// previous certificate and the callback fires exactly once for this error.
+	if err := os.WriteFile(certFile, []byte("not a certificate"), 0o644); err != nil {
+		t.Fatalf("write broken cert: %v", err)
+	}
+	brokenAt := base.Add(time.Minute)
+	_ = os.Chtimes(certFile, brokenAt, brokenAt)
+	dialCertCN(t, ln)
+	dialCertCN(t, ln)
+	mu.Lock()
+	if len(errs) != 1 {
+		t.Fatalf("reload error callbacks = %d, want 1 (deduplicated per distinct error)", len(errs))
+	}
+	mu.Unlock()
+
+	// Recover with a new valid pair; no further error callbacks fire.
+	c2, k2 := generateCert(t, "second.example.com", time.Now().Add(-time.Minute))
+	writeCertPair(t, certFile, keyFile, c2, k2, base.Add(2*time.Minute))
+	if cn := dialCertCN(t, ln); cn != "second.example.com" {
+		t.Fatalf("CN after recovery = %q, want second.example.com", cn)
+	}
+	mu.Lock()
+	if len(errs) != 1 {
+		t.Fatalf("reload error callbacks after recovery = %d, want 1", len(errs))
+	}
+	mu.Unlock()
+}
+
 func TestCertReloaderHotReload(t *testing.T) {
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "cert.pem")

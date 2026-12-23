@@ -19,6 +19,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"rtmp-relay/internal/alert"
 	"rtmp-relay/internal/auth"
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/rtmp"
@@ -67,6 +68,11 @@ func newTestEnvWith(t *testing.T, mutate func(*Options)) *testEnv {
 		AllowPrivateNetworks: true, // tests relay to a mock server on 127.0.0.1
 	})
 	tokens := auth.NewTokenManager("api-test-secret", time.Hour)
+	alerts := alert.NewManager(database, alert.Options{
+		Cooldown:             -1,
+		AllowPrivateNetworks: true, // tests deliver webhooks to httptest servers on 127.0.0.1
+		Logf:                 t.Logf,
+	})
 	opts := Options{
 		PublicDomain:              "stream.test",
 		RTMPEnabled:               true,
@@ -74,6 +80,8 @@ func newTestEnvWith(t *testing.T, mutate func(*Options)) *testEnv {
 		RTMPSEnabled:              true,
 		RTMPSPort:                 1936,
 		RelayAllowPrivateNetworks: true,
+		Alerts:                    alerts,
+		AlertAllowPrivateNetworks: true,
 	}
 	if mutate != nil {
 		mutate(&opts)
@@ -90,6 +98,7 @@ func newTestEnvWith(t *testing.T, mutate func(*Options)) *testEnv {
 		router.Close()
 		relays.StopAll()
 		hub.KickAll()
+		alerts.Close()
 		database.Close()
 	})
 	hash, err := auth.HashPassword("password123")
@@ -951,6 +960,9 @@ func TestStreamsHotRelayControlsWebSocketAndFLV(t *testing.T) {
 	}
 	if !kicked.Load() {
 		t.Fatal("kick did not invoke the stream's close function")
+	}
+	if !stream.IntentionalStop() {
+		t.Fatal("operator kick was not marked as an intentional stop")
 	}
 	// Simulate the server cleanup that follows the closed connection.
 	e.hub.Unregister(stream)

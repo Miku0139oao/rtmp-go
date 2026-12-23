@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"rtmp-relay/internal/alert"
 	"rtmp-relay/internal/api"
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/rtmp"
@@ -33,7 +34,10 @@ type relayLifecycle struct {
 	// cleanup is clearing it. Always taken after the per-key stripe lock.
 	cleanupMu    sync.Mutex
 	shuttingDown atomic.Bool
-	logf         func(format string, args ...any)
+	// alertNotify, when set, receives ingest lifecycle alerts (currently
+	// ingest.disconnected). It must be non-blocking.
+	alertNotify func(alert.Event)
+	logf        func(format string, args ...any)
 }
 
 func newRelayLifecycle(hub *rtmp.Hub, database *db.DB, relays *rtmp.RelayManager, locker *api.StreamKeyLocker) *relayLifecycle {
@@ -119,6 +123,7 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 				RTMPURL:      t.RTMPURL,
 				StreamSecret: t.StreamSecret,
 				Enabled:      t.IsEnabled,
+				IsOneTime:    t.IsOneTime,
 			})
 		}
 		// A new broadcast takes over cleanup for this key. Carry over entries
@@ -164,6 +169,13 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	var startSecrets map[int64]string
 	if hasEntry {
 		startSecrets = v.(map[int64]string)
+	}
+	// A publisher that disconnected on its own (not an admin kick, a
+	// replacement publish or server shutdown) is worth an alert regardless of
+	// the one-time secret bookkeeping below. This runs before the replacement
+	// check so a reconnect that registers in between cannot silence the alert.
+	if !s.IntentionalStop() && lc.alertNotify != nil {
+		lc.alertNotify(ingestDisconnectedEvent(s, time.Now().UTC()))
 	}
 	if cur := lc.hub.FindByStreamKeyID(keyID); cur != nil && cur != s {
 		// A newer stream replaced s while this broadcast was ending. If that

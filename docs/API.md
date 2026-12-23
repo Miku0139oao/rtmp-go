@@ -199,6 +199,7 @@ and bindings.
   "is_enabled": true, "is_one_time": false, "created_at": "2026-12-22T10:00:00Z",
   "state": "connected",
   "dropped_frames": 0, "reconnect_count": 1, "last_error": "",
+  "last_error_class": "", "retry_exhausted": false,
   "bytes_sent": 123456, "bitrate_kbps": 5980.5, "queue_len": 0
 }
 ```
@@ -216,6 +217,25 @@ and bindings.
   to, sorted ascending (`[]` when bound to none; the library can contain
   unbound targets after unbinding them from all keys).
 - `state`: `connected` | `connecting` | `reconnecting` | `error` | `disabled` | `offline` | `awaiting_secret`.
+  `error` means the worker stopped auto-reconnecting and stays in that state
+  until it is force-restarted (`POST /api/v1/relays/{id}/restart`) or the
+  target is retargeted/toggled.
+- `last_error_class`: `""` | `"retryable"` | `"permanent"` — classification of
+  `last_error` (empty until the first error). `retryable`: dial/TCP/TLS
+  failures, timeouts, DNS errors, EOF, dropped connections. `permanent`:
+  invalid target URL, an address refused by the SSRF guard, or an explicit
+  platform rejection during the handshake (`NetStream.Publish.BadName`,
+  `NetConnection.Connect.Rejected`, a publish/connect `_error`, or an
+  `onStatus` error). A permanent error is never retried automatically.
+- `retry_exhausted`: `true` when the worker gave up reconnecting (it then has
+  `state: "error"` and `last_error_class: "permanent"` for permanent errors, or
+  `"retryable"` when `RELAY_MAX_RETRIES` consecutive failed attempts occurred;
+  default 10, `0` = unlimited). A failed attempt is either a failed connect or a
+  connection that dropped before staying up for 30 seconds, so a platform that
+  accepts publish and immediately closes still exhausts retries; a connection
+  that stayed up for at least 30 seconds resets the streak and the backoff.
+  `last_error` is sanitized and never contains the target's stream secret or
+  the normalized stream name/query built from it.
   `offline` = enabled target but no bound stream is live; `disabled` = `is_enabled == false`;
   `awaiting_secret` = enabled one-time target whose secret has not been set yet and
   no worker exists for it (no worker is started until a secret is provided; if a
@@ -382,7 +402,8 @@ text frame immediately on connect and then every second:
   every tick, so a demoted user stops receiving it) and omitted otherwise.
 - `streams` uses the same `Stream` shape as `GET /streams` (including `relays`
   with `state`, `dropped_frames`, `reconnect_count`, `last_error`,
-  `bitrate_kbps`, `bytes_sent`, `queue_len`).
+  `last_error_class`, `retry_exhausted`, `bitrate_kbps`, `bytes_sent`,
+  `queue_len`).
 - For a non-admin connection, only that user's streams are included and the
   totals are computed over those streams. Reconnect with backoff when the socket
   closes; show a "reconnecting" indicator in the UI.
@@ -396,6 +417,117 @@ text frame immediately on connect and then every second:
   - `401` not logged in, `404` stream not live.
   - `stream_key` may contain URL-safe characters; always `encodeURIComponent`
     each path segment. Cookie is sent automatically for same-origin requests.
+
+## Webhooks / Alerting (admin only; non-admin → `403`)
+
+Admins can register outbound webhooks that are notified when something goes
+wrong while streaming. Delivery is asynchronous through a bounded queue on a
+dedicated background worker (it never blocks ingest or relays); a full queue
+drops the event and increments a dropped counter. Requests time out after 10
+seconds and are subject to an SSRF guard: loopback, private and link-local
+addresses are refused at save time and again after DNS resolution at delivery
+time (set `ALERT_ALLOW_PRIVATE_NETWORKS=true` only for tests). Redirects are
+followed only when they stay on the same scheme and host, at most 3 hops, and
+without a `Referer` header, so webhook URL tokens and alert bodies never reach
+another origin or travel in plaintext after HTTPS. Identical
+`(webhook, event, dedupe key)` notifications are suppressed for
+`ALERT_COOLDOWN_SEC` seconds (default 60; `0` disables). On shutdown the
+in-flight request is canceled and queued events are dropped.
+
+Event names:
+
+- `ingest.disconnected` — a publisher disconnected unexpectedly (network drop,
+  encoder crash). Not emitted for a clean publisher-initiated unpublish
+  (`FCUnpublish`/`closeStream`/`deleteStream`), an admin kick, stream-key
+  rotation/disable/delete, account deactivation/deletion, post-connect
+  authorization revocation, a replacement publish, or a server shutdown.
+- `ingest.stalled` — a live publisher's connection is open but no audio/video
+  packets arrived for `ALERT_STALL_SEC` seconds (default 15; `0` disables).
+- `relay.disconnected` — a relay worker lost its connection to the platform.
+- `relay.retry_exhausted` — a relay worker stopped auto-reconnecting: either a
+  permanent error (invalid URL, blocked address, explicit platform rejection)
+  or `RELAY_MAX_RETRIES` consecutive failed attempts (default 10; `0` =
+  unlimited), where a failed attempt is a failed connect or a connection that
+  dropped before staying up for 30 seconds.
+- `tls.reload_failed` — the RTMPS certificate could not be loaded at startup,
+  during a background retry, or while hot-reloading on a TLS handshake. Port
+  bind failures are logged but do not emit this event.
+
+Webhook payloads and API responses never contain stream keys, relay stream
+secrets, webhook URLs, bot tokens or signing secrets. Payload text (the
+`sanitize` boundary) redacts any occurrence of the relay secret and URL
+credentials.
+
+`Webhook`:
+
+```json
+{
+  "id": 1, "name": "Ops Discord", "kind": "discord",
+  "url": "https://discord.com/••••••••",
+  "secret": "", "has_secret": false,
+  "bot_token": "", "chat_id": "",
+  "events": ["ingest.disconnected", "ingest.stalled", "relay.disconnected", "relay.retry_exhausted", "tls.reload_failed"],
+  "is_enabled": true,
+  "created_at": "2026-12-23T01:00:00Z", "updated_at": "2026-12-23T01:00:00Z"
+}
+```
+
+- `kind` (immutable after creation):
+  - `generic` — POSTs the JSON payload below to `url` (http/https). Every
+    request carries `X-RTMP-Relay-Event: <event name>`. An optional signing
+    `secret` adds `X-RTMP-Relay-Signature: sha256=<hex HMAC-SHA256 of the raw
+    request body>`.
+  - `discord` — POSTs `{"username": "RTMP Relay", "content": "**title**\nmessage",
+    "allowed_mentions": {"parse": []}}` to the Discord webhook `url`.
+  - `telegram` — `bot_token` + `chat_id`; calls
+    `https://api.telegram.org/bot<bot_token>/sendMessage` with
+    `{"chat_id", "text", "disable_web_page_preview": true}`. `url` is `""`.
+- `url`: **masked** as `scheme://host/••••••••` in every response. `secret` and
+  `bot_token` are masked (last 4 characters visible) and `has_secret` reports
+  whether a signing secret is stored. `chat_id` is not a secret and is returned
+  as-is.
+- `events`: any subset (possibly empty) of the event names above. Unknown event
+  names → `400`.
+
+Generic payload:
+
+```json
+{
+  "event": "relay.retry_exhausted",
+  "severity": "error",
+  "title": "Relay stopped retrying: YouTube Main",
+  "message": "Relay target \"YouTube Main\" (youtube) stopped reconnecting after a permanent error that retrying cannot fix: rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
+  "timestamp": "2026-12-23T01:02:03Z",
+  "data": { "relay_id": 7, "relay_name": "YouTube Main", "platform": "youtube",
+            "stream_key_id": 3, "stream_key_title": "Main OBS", "username": "admin",
+            "error": "rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
+            "error_class": "permanent", "retry_exhausted": true,
+            "consecutive_failures": 0, "reconnect_count": 0, "is_one_time": false }
+}
+```
+
+For a retryable exhaustion the message reads
+`Relay target "<name>" (<platform>) stopped reconnecting after <N> consecutive failed reconnect attempts: <error>`
+and `consecutive_failures` is `N`. One-time targets append a hint to update the
+stream secret before the next broadcast.
+
+`severity` is `warning` or `error`; `data` holds only non-secret identifiers
+and the sanitized error message. Other events use the same envelope with:
+`ingest.disconnected` (`stream_key_id`, `stream_key_title`, `app`, `username`,
+`duration_seconds`, `remote_addr`), `ingest.stalled` (those ids plus
+`stalled_seconds`, `last_media_seconds_ago`), `relay.disconnected` (the relay
+fields above with `error_class: "retryable"`, `retry_exhausted: false`,
+`consecutive_failures: 0`, `reconnect_count`), and `tls.reload_failed`
+(`stage`: `startup` | `background_retry` | `hot_reload`, `error`). Test
+notifications use `event: "webhook.test"`, `severity: "info"`, `data: {}`.
+
+Endpoints:
+
+- `GET /api/v1/webhooks` → `{ "webhooks": [Webhook] }` (ascending id order)
+- `POST /api/v1/webhooks` — body `{ "name", "kind", "url"?, "secret"?, "bot_token"?, "chat_id"?, "events"?, "is_enabled"? }` (`events` defaults to all events, `is_enabled` defaults to `true`; `url` required for `generic`/`discord`, `bot_token` and `chat_id` required for `telegram`; `name` 1–64 chars; at most 32 webhooks) → `201 { "webhook": Webhook }`
+- `PUT /api/v1/webhooks/{id}` — body any subset of `{ "name", "url", "secret", "bot_token", "chat_id", "events", "is_enabled", "clear_secret" }`; an omitted/empty `url`, `secret` or `bot_token` keeps the stored value; `clear_secret: true` removes the signing secret (generic only); `kind` cannot be changed → `200 { "webhook": Webhook }`
+- `DELETE /api/v1/webhooks/{id}` → `200 { "ok": true }`
+- `POST /api/v1/webhooks/{id}/test` — sends a `webhook.test` notification synchronously, ignoring `is_enabled`, `events` and cooldown → `200 { "ok": true }`, or `502 { "error": "test notification failed: <sanitized reason>" }`
 
 ## Static WebUI
 
