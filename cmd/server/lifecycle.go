@@ -170,6 +170,13 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	if hasEntry {
 		startSecrets = v.(map[int64]string)
 	}
+	// A publisher that disconnected on its own (not an admin kick, a
+	// replacement publish or server shutdown) is worth an alert regardless of
+	// the one-time secret bookkeeping below. This runs before the replacement
+	// check so a reconnect that registers in between cannot silence the alert.
+	if !s.IntentionalStop() && lc.alertNotify != nil {
+		lc.alertNotify(ingestDisconnectedEvent(s, time.Now().UTC()))
+	}
 	if cur := lc.hub.FindByStreamKeyID(keyID); cur != nil && cur != s {
 		// A newer stream replaced s while this broadcast was ending. If that
 		// stream already took its snapshot, merge entries it does not know
@@ -190,12 +197,6 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 			}
 		}
 		return
-	}
-	// A publisher that disconnected on its own (not an admin kick, a
-	// replacement publish or server shutdown) is worth an alert regardless of
-	// the one-time secret bookkeeping below.
-	if !s.IntentionalStop() && lc.alertNotify != nil {
-		lc.alertNotify(ingestDisconnectedEvent(s, time.Now().UTC()))
 	}
 	if !hasEntry {
 		p, ok := lc.pendingSecrets.LoadAndDelete(keyID)

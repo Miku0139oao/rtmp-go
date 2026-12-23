@@ -208,7 +208,10 @@ func main() {
 			if logFailure {
 				log.Printf("WARNING: RTMPS disabled for now, cannot listen on :%d: %v (%s)", cfg.RTMPSPort, err, rtmpsFailureNote())
 			}
-			notifyTLSFailure(stage, err)
+			// A bind/port failure is not a certificate problem, so it must not
+			// emit tls.reload_failed (and must not set tlsAlerted, which would
+			// mask a later real certificate failure). The background retry keeps
+			// logging it every 15 seconds until the port is free.
 			return false
 		}
 		reloader.OnReloadError = func(err error) {

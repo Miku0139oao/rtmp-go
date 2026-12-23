@@ -107,7 +107,8 @@ type Options struct {
 	// blocks: events arriving at a full queue are dropped and counted.
 	QueueSize int
 	// Cooldown suppresses repeated notifications for the same
-	// (webhook, event type, dedupe key) (default 60s; 0 disables).
+	// (webhook, event type, dedupe key). Zero uses the default (60s); a
+	// negative value disables the cooldown.
 	Cooldown time.Duration
 	// Timeout bounds each outbound HTTP request (default 10s).
 	Timeout time.Duration
@@ -142,6 +143,11 @@ type Manager struct {
 	now    func() time.Time
 	logf   func(format string, args ...any)
 
+	// ctx is canceled by Close so in-flight requests are aborted and no further
+	// webhooks or queued events are dispatched during shutdown.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu        sync.Mutex
 	cooldowns map[string]time.Time
 
@@ -174,10 +180,13 @@ func NewManager(database *db.DB, opts Options) *Manager {
 	if opts.Logf == nil {
 		opts.Logf = logPrintf
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		db:        database,
 		opts:      opts,
 		queue:     make(chan Event, opts.QueueSize),
+		ctx:       ctx,
+		cancel:    cancel,
 		now:       opts.Now,
 		logf:      opts.Logf,
 		cooldowns: make(map[string]time.Time),
@@ -193,10 +202,12 @@ func NewManager(database *db.DB, opts Options) *Manager {
 	return m
 }
 
-// Close stops the delivery worker. Pending events still in the queue are
-// dropped; already-running requests finish first.
+// Close stops the delivery worker: queued events are dropped, in-flight
+// requests are canceled and no further webhooks are dispatched for the event
+// being processed. It returns once the worker goroutine has exited.
 func (m *Manager) Close() {
 	m.stopOnce.Do(func() {
+		m.cancel()
 		close(m.stopCh)
 		<-m.done
 	})
@@ -235,6 +246,12 @@ func (m *Manager) Stats() Stats {
 func (m *Manager) loop() {
 	defer close(m.done)
 	for {
+		// Prefer shutdown over queued work so Close does not drain the queue.
+		select {
+		case <-m.stopCh:
+			return
+		default:
+		}
 		select {
 		case <-m.stopCh:
 			return
@@ -245,23 +262,35 @@ func (m *Manager) loop() {
 }
 
 func (m *Manager) dispatch(ev Event) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if m.ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
 	webhooks, err := m.db.ListEnabledWebhooksForEvent(ctx, ev.Type)
 	cancel()
 	if err != nil {
+		if m.ctx.Err() != nil {
+			return
+		}
 		m.failed.Add(1)
 		m.logf("alert: load webhooks for %s: %v", ev.Type, err)
 		return
 	}
 	for _, wh := range webhooks {
+		if m.ctx.Err() != nil {
+			return
+		}
 		if !m.allow(wh.ID, ev) {
 			m.suppressed.Add(1)
 			continue
 		}
-		reqCtx, reqCancel := context.WithTimeout(context.Background(), m.opts.Timeout+time.Second)
+		reqCtx, reqCancel := context.WithTimeout(m.ctx, m.opts.Timeout+time.Second)
 		sendErr := m.send(reqCtx, wh, ev)
 		reqCancel()
 		if sendErr != nil {
+			if m.ctx.Err() != nil {
+				return
+			}
 			m.failed.Add(1)
 			m.logf("alert: webhook %d (%s, %s) delivery failed for %s: %v", wh.ID, wh.Name, wh.Kind, ev.Type, sendErr)
 			continue
@@ -582,10 +611,22 @@ func NewHTTPClient(allowPrivate bool, timeout time.Duration) *http.Client {
 			if len(via) >= 3 {
 				return errors.New("too many redirects")
 			}
+			// Webhook URLs usually embed a credential (path or query token), and
+			// Go attaches the previous URL as Referer before calling this hook.
+			// Only same-origin redirects are followed so the token, the alert
+			// body and the signature headers never reach another host or travel
+			// in plaintext after HTTPS. The safe dialer still vets every hop.
 			sch := strings.ToLower(req.URL.Scheme)
 			if sch != "http" && sch != "https" {
 				return fmt.Errorf("unsupported redirect scheme %q", req.URL.Scheme)
 			}
+			if len(via) > 0 {
+				orig := via[0].URL
+				if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+					return errors.New("refusing cross-origin redirect")
+				}
+			}
+			req.Header.Del("Referer")
 			return nil
 		},
 	}

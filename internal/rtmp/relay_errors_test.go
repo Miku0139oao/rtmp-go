@@ -122,6 +122,58 @@ func TestSanitizeErrorTextRedactsSecretsAndURLs(t *testing.T) {
 	if !strings.Contains(got, `"https://discord.com/••••••••"`) {
 		t.Fatalf("webhook host not preserved: %q", got)
 	}
+
+	// A secret that collides with the URL scheme must not disable URL masking
+	// and leave the URL token exposed.
+	got = SanitizeErrorText(`Post "https://hooks.example.com/hook/TOKEN123?x=SECRET": dial tcp`, "https")
+	if strings.Contains(got, "TOKEN123") || strings.Contains(got, "SECRET") || strings.Contains(got, "/hook/") {
+		t.Fatalf("scheme-colliding secret leaked the URL token: %q", got)
+	}
+}
+
+func TestSanitizeErrorTextCoversNormalizedRelaySecretForms(t *testing.T) {
+	cases := []struct {
+		name   string
+		base   string
+		secret string
+		msgs   []string
+		leaks  []string
+	}{
+		{
+			name: "leading ampersand query secret", base: "rtmp://live.example.com/live", secret: "&key=SECRET",
+			msgs:  []string{"rtmp: publish rejected: NetStream.Publish.BadName (stream ?key=SECRET already in use)", "key=SECRET invalid"},
+			leaks: []string{"SECRET"},
+		},
+		{
+			name: "leading slash secret with query", base: "rtmp://live.example.com/live", secret: "/abc123?token=T0P",
+			msgs: []string{
+				"rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream name abc123?token=T0P)",
+				"rtmp: publish rejected: NetStream.Publish.BadName (token=T0P)",
+			},
+			leaks: []string{"T0P", "abc123"},
+		},
+		{
+			name: "escaped slash in stream name", base: "rtmp://live.example.com/live", secret: "a/b?token=SECRET",
+			msgs:  []string{"rtmp: publish rejected: NetStream.Publish.BadName (/live/a%2Fb?token=SECRET)"},
+			leaks: []string{"SECRET", "a%2Fb"},
+		},
+		{
+			name: "base url query token", base: "rtmp://live.example.com/live?token=BASESECRET", secret: "abc",
+			msgs:  []string{"rtmp: publish rejected: NetStream.Publish.BadName (stream abc?token=BASESECRET)"},
+			leaks: []string{"BASESECRET"},
+		},
+	}
+	for _, tc := range cases {
+		secrets := relayErrorSecrets(tc.base, tc.secret)
+		for _, msg := range tc.msgs {
+			got := SanitizeErrorText(msg, secrets...)
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("%s: sanitized text still leaks %q: %q", tc.name, leak, got)
+				}
+			}
+		}
+	}
 }
 
 func TestPublishRejectedBadNameIsPermanent(t *testing.T) {
@@ -395,4 +447,89 @@ func TestRelayWorkerEmitsDisconnectedEventAndRecovers(t *testing.T) {
 		return len(snaps) == 1 && snaps[0].State == RelayStateConnected &&
 			snaps[0].LastError == "" && snaps[0].ErrorClass == "" && !snaps[0].RetryExhausted
 	})
+}
+
+func TestRelayWorkerExhaustsFlappingConnections(t *testing.T) {
+	// The platform accepts publish and immediately closes the connection, so
+	// every handshake "succeeds" yet the relay never stays up. These
+	// short-lived connections must count toward MaxRetries instead of retrying
+	// forever.
+	hub := NewHub()
+	stream, _ := hub.Register(PublishInfo{
+		StreamKeyID: 41, UserID: 3, Username: "dave", App: "live", StreamKey: "k3", Title: "Flap",
+	}, func() {})
+	defer hub.Unregister(stream)
+
+	plat := newMockPlatform(t)
+	stopKicker := make(chan struct{})
+	kickerDone := make(chan struct{})
+	go func() {
+		defer close(kickerDone)
+		for {
+			select {
+			case s := <-plat.starts:
+				s.Kick()
+			case <-stopKicker:
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stopKicker)
+		<-kickerDone
+	}()
+
+	rec := &relayEventRecorder{}
+	mgr := NewRelayManager(hub, RelayManagerOptions{
+		AllowPrivateNetworks: true,
+		BaseBackoff:          5 * time.Millisecond,
+		MaxBackoff:           10 * time.Millisecond,
+		DialTimeout:          time.Second,
+		QueueSize:            32,
+		MaxRetries:           3,
+		OnEvent:              rec.onEvent,
+	})
+	target := RelayTargetConfig{
+		ID: 7, StreamKeyID: 41, Platform: "twitch", Name: "Flappy",
+		RTMPURL: "rtmp://" + plat.addr + "/live", StreamSecret: "flap-secret-value", Enabled: true,
+	}
+	mgr.StartStream(stream, func() []RelayTargetConfig { return []RelayTargetConfig{target} })
+	defer mgr.StopStream(stream)
+
+	waitFor(t, 5*time.Second, "worker to give up on flapping connections", func() bool {
+		snaps := mgr.Snapshot(41)
+		return len(snaps) == 1 && snaps[0].State == RelayStateError
+	})
+	snap := mgr.Snapshot(41)[0]
+	if snap.ErrorClass != RelayErrorClassRetryable || !snap.RetryExhausted {
+		t.Fatalf("snapshot = %+v, want retryable + retry_exhausted", snap)
+	}
+	if snap.ReconnectCount != 3 {
+		t.Fatalf("reconnect count = %d, want 3 (MaxRetries)", snap.ReconnectCount)
+	}
+	if strings.Contains(snap.LastError, "flap-secret-value") {
+		t.Fatalf("last error leaks the secret: %q", snap.LastError)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	if after := mgr.Snapshot(41)[0]; after.State != RelayStateError || after.ReconnectCount != 3 {
+		t.Fatalf("worker kept reconnecting after exhaustion: %+v", after)
+	}
+	var disconnected, exhausted int
+	var lastExhausted RelayEvent
+	for _, ev := range rec.snapshot() {
+		switch ev.Kind {
+		case RelayEventDisconnected:
+			disconnected++
+		case RelayEventRetryExhausted:
+			exhausted++
+			lastExhausted = ev
+		}
+	}
+	if disconnected != 3 || exhausted != 1 {
+		t.Fatalf("events disconnected=%d exhausted=%d, want 3 and 1", disconnected, exhausted)
+	}
+	if lastExhausted.ErrorClass != RelayErrorClassRetryable || !lastExhausted.RetryExhausted || lastExhausted.ConsecutiveFailures != 3 {
+		t.Fatalf("retry_exhausted event = %+v", lastExhausted)
+	}
 }

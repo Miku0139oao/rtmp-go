@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -283,7 +284,7 @@ func TestValidateURLAndSSRFGuard(t *testing.T) {
 		Timeout:              2 * time.Second,
 		Logf: func(format string, args ...any) {
 			logMu.Lock()
-			logs = append(logs, format)
+			logs = append(logs, fmt.Sprintf(format, args...))
 			logMu.Unlock()
 		},
 	})
@@ -439,7 +440,7 @@ func TestDeliveryTimeoutAndNoSecretLeakInLogs(t *testing.T) {
 		AllowPrivateNetworks: true,
 		Logf: func(format string, args ...any) {
 			mu.Lock()
-			logs = append(logs, format)
+			logs = append(logs, fmt.Sprintf(format, args...))
 			mu.Unlock()
 		},
 	})
@@ -514,5 +515,138 @@ func TestSendTestIgnoresFiltersAndSkipsUnsubscribed(t *testing.T) {
 	case ev := <-hits:
 		t.Fatalf("unexpected extra delivery: %q", ev)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestNewManagerCooldownDefaults(t *testing.T) {
+	database := newTestDB(t)
+	zero := NewManager(database, Options{Cooldown: 0, Logf: func(string, ...any) {}})
+	defer zero.Close()
+	if zero.opts.Cooldown != defaultCooldown {
+		t.Fatalf("Cooldown 0 = %s, want default %s", zero.opts.Cooldown, defaultCooldown)
+	}
+	disabled := NewManager(database, Options{Cooldown: -1, Logf: func(string, ...any) {}})
+	defer disabled.Close()
+	if disabled.opts.Cooldown != 0 {
+		t.Fatalf("negative Cooldown = %s, want 0 (disabled)", disabled.opts.Cooldown)
+	}
+}
+
+func TestRedirectPolicySameOriginOnlyAndNoReferer(t *testing.T) {
+	// Same-origin redirect: followed, but Go's automatic Referer must be stripped.
+	var gotReferer, gotBody string
+	same := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/final", http.StatusTemporaryRedirect)
+		case "/final":
+			b, _ := io.ReadAll(r.Body)
+			gotReferer = r.Header.Get("Referer")
+			gotBody = string(b)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer same.Close()
+
+	// Cross-origin redirect: refused; the other server must never see a request.
+	otherHit := make(chan string, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHit <- r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer other.Close()
+	cross := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/landing", http.StatusTemporaryRedirect)
+	}))
+	defer cross.Close()
+
+	client := NewHTTPClient(true, 2*time.Second)
+	mgr := &Manager{client: client, opts: Options{Timeout: 2 * time.Second}, logf: func(string, ...any) {}}
+
+	// Same-origin redirect succeeds without leaking the URL as Referer.
+	okWH := db.AlertWebhook{Kind: KindGeneric, URL: same.URL + "/start?token=SECRETPATH", Secret: "sig"}
+	if err := mgr.SendTest(context.Background(), okWH); err != nil {
+		t.Fatalf("same-origin redirect SendTest: %v", err)
+	}
+	if gotReferer != "" {
+		t.Fatalf("redirect sent Referer %q, want none", gotReferer)
+	}
+	if !strings.Contains(gotBody, EventTest) {
+		t.Fatalf("redirect target body = %q", gotBody)
+	}
+
+	// Cross-origin redirect is refused and the token/body never reach the other host.
+	badWH := db.AlertWebhook{Kind: KindGeneric, URL: cross.URL + "/hook/URLSECRETTOKEN", Secret: "sig"}
+	err := mgr.SendTest(context.Background(), badWH)
+	if err == nil {
+		t.Fatal("cross-origin redirect unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), "URLSECRETTOKEN") || strings.Contains(err.Error(), "/hook/") {
+		t.Fatalf("cross-origin redirect error leaks webhook URL: %v", err)
+	}
+	select {
+	case p := <-otherHit:
+		t.Fatalf("cross-origin redirect delivered a request to %q", p)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestManagerCloseCancelsInFlightAndDropsQueue(t *testing.T) {
+	hit := make(chan string, 4)
+	block := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(block) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit <- r.URL.Path
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	defer release()
+
+	database := newTestDB(t)
+	for i, path := range []string{"/first", "/second"} {
+		mustCreateWebhook(t, database, &db.AlertWebhook{
+			Name: fmt.Sprintf("Hook %d", i), Kind: KindGeneric, URL: srv.URL + path,
+			Events: []string{EventIngestStalled}, IsEnabled: true,
+		})
+	}
+	mgr := NewManager(database, Options{
+		QueueSize:            4,
+		Cooldown:             -1,
+		AllowPrivateNetworks: true,
+		Timeout:              5 * time.Second,
+		Logf:                 func(string, ...any) {},
+	})
+	// First event blocks in the first webhook request; the rest sit in the queue.
+	mgr.Notify(Event{Type: EventIngestStalled, Title: "first", DedupeKey: "1"})
+	select {
+	case p := <-hit:
+		if p != "/first" {
+			t.Fatalf("first request went to %q", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker never started the first delivery")
+	}
+	for i := 0; i < 3; i++ {
+		mgr.Notify(Event{Type: EventIngestStalled, Title: "queued", DedupeKey: "q"})
+	}
+
+	begin := time.Now()
+	mgr.Close()
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Fatalf("Close took %s with an in-flight request and full queue", elapsed)
+	}
+	// The in-flight request was canceled; the second webhook and the queued
+	// events must not be dispatched after Close.
+	select {
+	case p := <-hit:
+		t.Fatalf("request %q was dispatched after Close began", p)
+	case <-time.After(150 * time.Millisecond):
 	}
 }

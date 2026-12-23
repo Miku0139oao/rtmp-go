@@ -28,6 +28,12 @@ const (
 	defaultRelayDialTimeout = 10 * time.Second
 	defaultRelayMaxRetries  = 10
 	sessionSubBuffer        = 1024
+	// relayStableConnectionReset is how long a relay connection must stay up
+	// before it counts as healthy: a drop after at least this long starts a
+	// fresh consecutive-failure streak and resets the reconnect backoff, while
+	// shorter-lived connections (including a platform that accepts publish and
+	// immediately closes) count toward MaxRetries.
+	relayStableConnectionReset = 30 * time.Second
 )
 
 // Relay lifecycle event kinds delivered through RelayManagerOptions.OnEvent.
@@ -93,7 +99,8 @@ type RelayManagerOptions struct {
 	// AllowPrivateNetworks permits relay targets on loopback/private/link-local
 	// addresses. Off by default so non-admin users cannot use relays for SSRF.
 	AllowPrivateNetworks bool
-	// MaxRetries is the maximum number of consecutive failed connect attempts
+	// MaxRetries is the maximum number of consecutive failed attempts (a failed
+	// connect, or a connection that drops before staying up for 30 seconds)
 	// before a worker stops reconnecting and stays in the error state. Zero
 	// uses the default (10); negative values mean unlimited retries.
 	MaxRetries int
@@ -775,14 +782,15 @@ func (w *relayWorker) connect() (*Client, error) {
 }
 
 // run keeps the relay connection alive: transient failures (dial/TCP/TLS
-// errors, timeouts, DNS errors, EOF, dropped connections) are retried with
-// exponential backoff up to MaxRetries consecutive failed connect attempts;
-// permanent errors (invalid URL, SSRF-blocked address, explicit platform
-// rejection) stop the worker immediately. In both cases the worker ends in the
-// "error" state with RetryExhausted set until it is force-restarted.
+// errors, timeouts, DNS errors, EOF, dropped connections, short-lived
+// connections) are retried with exponential backoff up to MaxRetries
+// consecutive failed attempts; permanent errors (invalid URL, SSRF-blocked
+// address, explicit platform rejection) stop the worker immediately. In both
+// cases the worker ends in the "error" state with RetryExhausted set until it
+// is force-restarted or the target is retargeted.
 func (w *relayWorker) run() {
 	backoff := w.opts.BaseBackoff
-	failures := 0 // consecutive failed connect attempts since the last successful connect
+	failures := 0 // consecutive failed attempts (connect failure or short-lived connection)
 	firstAttempt := true
 	for {
 		if w.stopped() {
@@ -798,7 +806,7 @@ func (w *relayWorker) run() {
 				return
 			}
 			class := RelayErrorClass(err)
-			msg := SanitizeErrorText(err.Error(), cfg.StreamSecret)
+			msg := SanitizeErrorText(err.Error(), relayErrorSecrets(cfg.RTMPURL, cfg.StreamSecret)...)
 			log.Printf("relay: target %d (%s): connect failed (%s): %s", cfg.ID, cfg.Name, class, msg)
 			if class == RelayErrorClassPermanent {
 				w.setFailure(RelayStateError, class, msg, true)
@@ -828,9 +836,8 @@ func (w *relayWorker) run() {
 			return
 		}
 		firstAttempt = false
-		failures = 0
-		backoff = w.opts.BaseBackoff
 		w.setConnected()
+		connectedAt := time.Now()
 
 		pumpErr := w.pump(client)
 		client.Close()
@@ -840,14 +847,30 @@ func (w *relayWorker) run() {
 		if pumpErr == nil {
 			pumpErr = errors.New("connection closed")
 		}
+		// A connection that stayed up for a while counts as healthy: the next
+		// drop starts a fresh failure streak and resets the backoff. Short-lived
+		// connections (for example a platform that accepts publish and closes
+		// immediately) keep counting so a flapping target cannot reconnect
+		// forever.
+		if time.Since(connectedAt) >= relayStableConnectionReset {
+			failures = 0
+			backoff = w.opts.BaseBackoff
+		}
 		class := RelayErrorClass(pumpErr)
-		msg := SanitizeErrorText(pumpErr.Error(), cfg.StreamSecret)
+		msg := SanitizeErrorText(pumpErr.Error(), relayErrorSecrets(cfg.RTMPURL, cfg.StreamSecret)...)
+		failures++
 		w.reconnectCount.Add(1)
 		log.Printf("relay: target %d (%s): connection lost (%s): %s", cfg.ID, cfg.Name, class, msg)
-		w.emit(RelayEventDisconnected, msg, class, false, 0)
+		w.emit(RelayEventDisconnected, msg, class, false, failures)
 		if class == RelayErrorClassPermanent {
 			w.setFailure(RelayStateError, class, msg, true)
-			w.emit(RelayEventRetryExhausted, msg, class, true, 0)
+			w.emit(RelayEventRetryExhausted, msg, class, true, failures)
+			return
+		}
+		if w.opts.MaxRetries > 0 && failures >= w.opts.MaxRetries {
+			w.setFailure(RelayStateError, class, msg, true)
+			log.Printf("relay: target %d (%s): giving up after %d consecutive failed attempts", cfg.ID, cfg.Name, failures)
+			w.emit(RelayEventRetryExhausted, msg, class, true, failures)
 			return
 		}
 		w.setFailure(RelayStateReconnecting, class, msg, false)

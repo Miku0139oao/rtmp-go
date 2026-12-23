@@ -81,16 +81,18 @@ func TestLifecycleSkipsAlertForIntentionalStopShutdownAndReplacement(t *testing.
 	lc.onPublishEnd(shutdown)
 	lc.shuttingDown.Store(false)
 
-	// 3. A replacement publish suppresses the old stream's alert; only the
-	// replacement's own unexpected end alerts.
+	// 3. A replacement publish marks the old stream intentional (as the RTMP
+	// handler does), so its end is not alerted; only the replacement's own
+	// unexpected end alerts.
 	first := registerTestStream(hub, keyID)
 	lc.onPublishStart(first)
 	// Register a second stream under the same key: hub.Register returns first
-	// as replaced. The handler kicks the old stream, which ends here.
+	// as replaced. The handler marks then kicks the old stream.
 	second, old := hub.Register(first.Info, func() {})
 	if old != first {
 		t.Fatal("expected the first stream to be replaced")
 	}
+	first.MarkIntentionalStop()
 	lc.onPublishEnd(first)
 	if got := collector.snapshot(); len(got) != 0 {
 		t.Fatalf("alerts after intentional/shutdown/replacement end = %+v, want none", got)
@@ -103,6 +105,28 @@ func TestLifecycleSkipsAlertForIntentionalStopShutdownAndReplacement(t *testing.
 	if len(got) != 1 || got[0].Type != alert.EventIngestDisconnected {
 		t.Fatalf("alerts after replacement ended unexpectedly = %+v, want one ingest.disconnected", got)
 	}
+}
+
+func TestLifecycleAlertsUnexpectedDisconnectEvenWhenReplacementRaces(t *testing.T) {
+	lc, _, hub, keyID, _ := newLifecycleTest(t)
+	collector := &alertCollector{}
+	lc.alertNotify = collector.notify
+
+	// Stream A drops unexpectedly (not marked intentional) and a reconnect B
+	// registers before A's cleanup runs: A must still produce the alert.
+	first := registerTestStream(hub, keyID)
+	lc.onPublishStart(first)
+	second, old := hub.Register(first.Info, func() {})
+	if old != first {
+		t.Fatal("expected the first stream to be replaced")
+	}
+	lc.onPublishEnd(first)
+
+	got := collector.snapshot()
+	if len(got) != 1 || got[0].Type != alert.EventIngestDisconnected {
+		t.Fatalf("alerts after raced unexpected disconnect = %+v, want one ingest.disconnected", got)
+	}
+	hub.Unregister(second)
 }
 
 func TestStallMonitorEmitsOncePerStall(t *testing.T) {

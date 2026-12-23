@@ -229,9 +229,13 @@ and bindings.
   `onStatus` error). A permanent error is never retried automatically.
 - `retry_exhausted`: `true` when the worker gave up reconnecting (it then has
   `state: "error"` and `last_error_class: "permanent"` for permanent errors, or
-  `"retryable"` when `RELAY_MAX_RETRIES` consecutive reconnect attempts failed;
-  default 10, `0` = unlimited). `last_error` is sanitized and never contains the
-  target's stream secret.
+  `"retryable"` when `RELAY_MAX_RETRIES` consecutive failed attempts occurred;
+  default 10, `0` = unlimited). A failed attempt is either a failed connect or a
+  connection that dropped before staying up for 30 seconds, so a platform that
+  accepts publish and immediately closes still exhausts retries; a connection
+  that stayed up for at least 30 seconds resets the streak and the backoff.
+  `last_error` is sanitized and never contains the target's stream secret or
+  the normalized stream name/query built from it.
   `offline` = enabled target but no bound stream is live; `disabled` = `is_enabled == false`;
   `awaiting_secret` = enabled one-time target whose secret has not been set yet and
   no worker exists for it (no worker is started until a secret is provided; if a
@@ -422,23 +426,32 @@ dedicated background worker (it never blocks ingest or relays); a full queue
 drops the event and increments a dropped counter. Requests time out after 10
 seconds and are subject to an SSRF guard: loopback, private and link-local
 addresses are refused at save time and again after DNS resolution at delivery
-time (set `ALERT_ALLOW_PRIVATE_NETWORKS=true` only for tests). Identical
+time (set `ALERT_ALLOW_PRIVATE_NETWORKS=true` only for tests). Redirects are
+followed only when they stay on the same scheme and host, at most 3 hops, and
+without a `Referer` header, so webhook URL tokens and alert bodies never reach
+another origin or travel in plaintext after HTTPS. Identical
 `(webhook, event, dedupe key)` notifications are suppressed for
-`ALERT_COOLDOWN_SEC` seconds (default 60).
+`ALERT_COOLDOWN_SEC` seconds (default 60; `0` disables). On shutdown the
+in-flight request is canceled and queued events are dropped.
 
 Event names:
 
-- `ingest.disconnected` — a publisher disconnected unexpectedly (not an admin
-  kick, a replacement publish, or a server shutdown).
+- `ingest.disconnected` — a publisher disconnected unexpectedly (network drop,
+  encoder crash). Not emitted for a clean publisher-initiated unpublish
+  (`FCUnpublish`/`closeStream`/`deleteStream`), an admin kick, stream-key
+  rotation/disable/delete, account deactivation/deletion, post-connect
+  authorization revocation, a replacement publish, or a server shutdown.
 - `ingest.stalled` — a live publisher's connection is open but no audio/video
   packets arrived for `ALERT_STALL_SEC` seconds (default 15; `0` disables).
 - `relay.disconnected` — a relay worker lost its connection to the platform.
 - `relay.retry_exhausted` — a relay worker stopped auto-reconnecting: either a
   permanent error (invalid URL, blocked address, explicit platform rejection)
-  or `RELAY_MAX_RETRIES` consecutive failed reconnect attempts (default 10;
-  `0` = unlimited).
+  or `RELAY_MAX_RETRIES` consecutive failed attempts (default 10; `0` =
+  unlimited), where a failed attempt is a failed connect or a connection that
+  dropped before staying up for 30 seconds.
 - `tls.reload_failed` — the RTMPS certificate could not be loaded at startup,
-  during a background retry, or while hot-reloading on a TLS handshake.
+  during a background retry, or while hot-reloading on a TLS handshake. Port
+  bind failures are logged but do not emit this event.
 
 Webhook payloads and API responses never contain stream keys, relay stream
 secrets, webhook URLs, bot tokens or signing secrets. Payload text (the
@@ -460,9 +473,10 @@ credentials.
 ```
 
 - `kind` (immutable after creation):
-  - `generic` — POSTs the JSON payload below to `url` (http/https). An optional
-    signing `secret` adds `X-RTMP-Relay-Signature: sha256=<hex HMAC-SHA256 of the
-    raw request body>`.
+  - `generic` — POSTs the JSON payload below to `url` (http/https). Every
+    request carries `X-RTMP-Relay-Event: <event name>`. An optional signing
+    `secret` adds `X-RTMP-Relay-Signature: sha256=<hex HMAC-SHA256 of the raw
+    request body>`.
   - `discord` — POSTs `{"username": "RTMP Relay", "content": "**title**\nmessage",
     "allowed_mentions": {"parse": []}}` to the Discord webhook `url`.
   - `telegram` — `bot_token` + `chat_id`; calls
@@ -481,15 +495,21 @@ Generic payload:
 {
   "event": "relay.retry_exhausted",
   "severity": "error",
-  "title": "Relay target stopped retrying: YouTube Main",
-  "message": "Relay target \"YouTube Main\" (youtube) stopped reconnecting: rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
+  "title": "Relay stopped retrying: YouTube Main",
+  "message": "Relay target \"YouTube Main\" (youtube) stopped reconnecting after a permanent error that retrying cannot fix: rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
   "timestamp": "2026-12-23T01:02:03Z",
   "data": { "relay_id": 7, "relay_name": "YouTube Main", "platform": "youtube",
             "stream_key_id": 3, "stream_key_title": "Main OBS", "username": "admin",
-            "error": "…", "error_class": "permanent", "retry_exhausted": true,
-            "consecutive_failures": 0, "reconnect_count": 1, "is_one_time": false }
+            "error": "rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
+            "error_class": "permanent", "retry_exhausted": true,
+            "consecutive_failures": 0, "reconnect_count": 0, "is_one_time": false }
 }
 ```
+
+For a retryable exhaustion the message reads
+`Relay target "<name>" (<platform>) stopped reconnecting after <N> consecutive failed reconnect attempts: <error>`
+and `consecutive_failures` is `N`. One-time targets append a hint to update the
+stream secret before the next broadcast.
 
 `severity` is `warning` or `error`; `data` holds only non-secret identifiers
 and the sanitized error message. Other events use the same envelope with:

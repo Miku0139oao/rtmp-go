@@ -3,6 +3,7 @@ package rtmp
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -99,9 +100,28 @@ var urlInTextRe = regexp.MustCompile(`(?i)\b(?:rtmps?|https?)://[^\s"'<>]+`)
 
 // SanitizeErrorText returns a display- and alert-safe form of msg that never
 // contains secrets or a full URL (target and webhook URLs commonly embed
-// credentials or stream keys). Every occurrence of a non-empty secret is
-// replaced, and any URL is reduced to scheme://host/••••••••.
+// credentials or stream keys). Any URL is first reduced to
+// scheme://host/•••••••• (userinfo is dropped), then every occurrence of a
+// non-empty secret is replaced. Masking URLs first means a secret that happens
+// to be a scheme fragment (for example "https") cannot disable URL masking and
+// leave a URL token exposed.
 func SanitizeErrorText(msg string, secrets ...string) string {
+	msg = urlInTextRe.ReplaceAllStringFunc(msg, func(raw string) string {
+		trimmed := strings.TrimRight(raw, ".,;:)]}")
+		suffix := raw[len(trimmed):]
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return "••••••••" + suffix
+		}
+		host := u.Hostname()
+		if host == "" {
+			return "••••••••" + suffix
+		}
+		if port := u.Port(); port != "" {
+			host = net.JoinHostPort(host, port)
+		}
+		return u.Scheme + "://" + host + "/••••••••" + suffix
+	})
 	for _, s := range secrets {
 		if s == "" {
 			continue
@@ -111,13 +131,69 @@ func SanitizeErrorText(msg string, secrets ...string) string {
 			msg = strings.ReplaceAll(msg, esc, "••••••••")
 		}
 	}
-	return urlInTextRe.ReplaceAllStringFunc(msg, func(raw string) string {
-		trimmed := strings.TrimRight(raw, ".,;:)]}")
-		suffix := raw[len(trimmed):]
-		u, err := url.Parse(trimmed)
-		if err != nil || u.Host == "" {
-			return "••••••••" + suffix
+	return msg
+}
+
+// relayErrorSecrets returns the stored stream secret together with the
+// normalized forms BuildPublishURL/parsePublishURL actually send to the
+// platform (query-style secrets, leading-slash trimmed names, base URL query
+// tokens). Platforms often echo the rejected stream name in onStatus
+// descriptions; without these forms the wire secret would survive
+// SanitizeErrorText even though the stored secret does not match verbatim.
+func relayErrorSecrets(base, secret string) []string {
+	set := make(map[string]struct{}, 12)
+	add := func(s string) {
+		if s != "" {
+			set[s] = struct{}{}
 		}
-		return u.Scheme + "://" + u.Host + "/••••••••" + suffix
-	})
+	}
+	addQueryTokens := func(q string) {
+		if q == "" {
+			return
+		}
+		add(q)
+		for _, kv := range strings.Split(q, "&") {
+			if kv == "" {
+				continue
+			}
+			add(kv)
+			if _, v, ok := strings.Cut(kv, "="); ok {
+				add(v)
+			}
+		}
+	}
+	add(secret)
+	add(url.PathEscape(secret))
+	if trimmed := strings.TrimPrefix(secret, "/"); trimmed != secret {
+		add(trimmed)
+		add(url.PathEscape(trimmed))
+	}
+	if strings.HasPrefix(secret, "&") {
+		add("?" + secret[1:])
+	}
+	if full, err := BuildPublishURL(base, secret); err == nil {
+		if target, err := parsePublishURL(full); err == nil {
+			add(target.streamName)
+			if name, query, ok := strings.Cut(target.streamName, "?"); ok {
+				add(name)
+				add(url.PathEscape(name))
+				addQueryTokens(query)
+			}
+		}
+		if u, err := url.Parse(full); err == nil {
+			addQueryTokens(u.RawQuery)
+			escaped := strings.TrimPrefix(u.EscapedPath(), "/")
+			if i := strings.IndexByte(escaped, '/'); i >= 0 && i+1 < len(escaped) {
+				add(escaped[i+1:])
+			}
+		}
+	}
+	if u, err := url.Parse(strings.TrimSpace(base)); err == nil {
+		addQueryTokens(u.RawQuery)
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	return out
 }

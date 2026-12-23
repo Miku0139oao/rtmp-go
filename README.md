@@ -166,7 +166,7 @@ docker compose up -d --build
 | 變數 | 預設值 | 說明 |
 |---|---|---|
 | `RELAY_ALLOW_PRIVATE_NETWORKS` | `false` | 是否允許轉推目標指向 loopback／私有／link-local 位址；僅供本機測試，正式環境請保持 `false` 以防 SSRF（伺服器端請求偽造） |
-| `RELAY_MAX_RETRIES` | `10` | 可重試錯誤連續失敗幾次後停止重連並進入 `error` 狀態；`0` 代表不限次數。永久性錯誤一律立即停止，不受此值影響 |
+| `RELAY_MAX_RETRIES` | `10` | 可重試錯誤連續失敗幾次後停止重連並進入 `error` 狀態；`0` 代表不限次數。一次失敗指連線失敗，或連上後不到 30 秒就斷線（穩定連線 30 秒以上會重新計數）。永久性錯誤一律立即停止，不受此值影響 |
 
 ### 告警（Webhook）
 
@@ -245,7 +245,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - 事件：`ingest.disconnected`（推流非預期斷線，例如網路中斷或編碼器崩潰；推流端正常結束推流（`FCUnpublish`）、管理員踢流、金鑰輪替、停用帳號、重複推流取代與伺服器關閉都不會觸發）、`ingest.stalled`（推流仍在線但沒有影音封包）、`relay.disconnected`（轉推連線中斷）、`relay.retry_exhausted`（永久性錯誤或連續失敗達 `RELAY_MAX_RETRIES` 後停止重連）、`tls.reload_failed`（RTMPS 憑證載入或熱重載失敗）與 `webhook.test`（測試通知，不受事件訂閱與冷卻限制）。
 - Generic webhook 以 JSON POST 送出，標頭帶 `X-RTMP-Relay-Event` 與 `X-RTMP-Relay-Signature: sha256=<HMAC-SHA256(body, secret)>`（未設定密鑰時不帶簽章標頭）；Discord 與 Telegram 會轉成各自的訊息格式。
 - 告警內容已去除推流金鑰、轉推密鑰與網址中的敏感片段；API 回應只顯示遮罩後的 URL、密鑰與 Bot Token，編輯時留空即保留原值。
-- 出站請求在解析 DNS 後檢查實際 IP，預設阻擋 loopback／私有／link-local 位址（含重新導向的每一跳），避免 webhook 成為 SSRF 跳板。
+- 出站請求在解析 DNS 後檢查實際 IP，預設阻擋 loopback／私有／link-local 位址，避免 webhook 成為 SSRF 跳板；轉址只跟隨同 scheme、同主機且最多 3 跳，並移除 `Referer`，避免把帶有 token 的 webhook URL 或告警內容送到其他來源。
 - 轉推錯誤分類：平台 `onStatus` 拒絕（例如 `NetStream.Publish.BadName`）、目標位址被封鎖或網址格式無效屬於永久性錯誤，立刻停止重連；連線被拒、逾時、中途斷線等屬於可重試錯誤，以指數退避重連。詳細欄位見 [`docs/API.md`](docs/API.md)。
 
 </details>
