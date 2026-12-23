@@ -252,6 +252,7 @@ export const en: Record<MessageKey, string> = {
   'dashboard.kpiAria': 'Key metrics',
   'dashboard.kpiActiveStreams': 'Active streams',
   'dashboard.kpiViewers': '{count} viewers',
+  'dashboard.kpiReconnecting': '{count} reconnecting',
   'dashboard.kpiActiveRelays': 'Active relays',
   'dashboard.kpiConfigured': '{count} total',
   'dashboard.kpiAbnormal': '{count} issues',
@@ -300,6 +301,12 @@ export const en: Record<MessageKey, string> = {
   'streams.emptyDesc':
     'Once an encoder such as OBS starts publishing to this server, previews and relay controls will appear here automatically.',
   'streams.goToTargets': 'Go to Relay Targets',
+  'streams.stateReconnecting': 'Reconnecting',
+  'streams.stateReconnectingCountdown': 'Reconnecting ({seconds}s)',
+  'streams.reconnectingHintCountdown':
+    'Publisher disconnected — keeping relays alive while waiting to reconnect ({seconds}s left)',
+  'streams.reconnectingHint':
+    'Publisher disconnected — keeping relays alive while waiting to reconnect',
   'streams.preview': 'Preview',
   'streams.kick': 'Kick stream',
   'streams.relaysCount': 'Relays ({connected}/{total})',

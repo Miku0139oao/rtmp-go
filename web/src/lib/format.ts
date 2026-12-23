@@ -69,6 +69,16 @@ export function computeUptimeSeconds(startedAt: string, nowMs: number, fallback 
   return Math.max(0, Math.floor((nowMs - parsed) / 1000));
 }
 
+export function computeGraceRemainingSeconds(
+  graceUntil: string | undefined,
+  nowMs: number
+): number | null {
+  if (!graceUntil) return null;
+  const parsed = Date.parse(graceUntil);
+  if (Number.isNaN(parsed)) return null;
+  return Math.max(0, Math.ceil((parsed - nowMs) / 1000));
+}
+
 export function formatDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '—';

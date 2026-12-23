@@ -5,6 +5,7 @@
   import Icon from '../lib/components/Icon.svelte';
   import PlatformBadge from '../lib/components/PlatformBadge.svelte';
   import {
+    computeGraceRemainingSeconds,
     computeUptimeSeconds,
     formatBitrate,
     formatLatencyMs,
@@ -31,6 +32,9 @@
   });
 
   const activeStreams = $derived(streamsStore.items);
+  const reconnectingStreamCount = $derived(
+    activeStreams.filter((s) => s.state === 'reconnecting').length
+  );
   const inboundMbpsText = $derived(formatMbps(statsStore.inboundBps));
   const outboundMbpsText = $derived(formatMbps(statsStore.outboundBps));
   const inboundKbps = $derived(Math.round(statsStore.inboundBps / 1000));
@@ -113,8 +117,13 @@
           {activeStreams.length}
         </div>
       {/if}
-      <div class="mt-1.5 flex items-center gap-2 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
+      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
         <span class="font-mono-num truncate">{t('dashboard.kpiViewers', { count: statsStore.totalViewers })}</span>
+        {#if reconnectingStreamCount > 0}
+          <span class="font-mono-num whitespace-nowrap text-amber-300">
+            {t('dashboard.kpiReconnecting', { count: reconnectingStreamCount })}
+          </span>
+        {/if}
       </div>
     </Card>
 
@@ -365,8 +374,16 @@
           <tbody class="divide-y divide-white/6">
             {#each activeStreams as stream (stream.id)}
               {const uptime = $derived(computeUptimeSeconds(stream.started_at, nowMs, stream.uptime_seconds))}
+              {const isStreamReconnecting = $derived(stream.state === 'reconnecting')}
+              {const graceRemaining = $derived(
+                isStreamReconnecting ? computeGraceRemainingSeconds(stream.grace_until, nowMs) : null
+              )}
               <tr
-                class="group cursor-pointer transition-colors hover:bg-white/4 focus-visible:bg-white/6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60"
+                class={`group cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60 ${
+                  isStreamReconnecting
+                    ? 'bg-amber-500/4 hover:bg-amber-500/8 focus-visible:bg-amber-500/8'
+                    : 'hover:bg-white/4 focus-visible:bg-white/6'
+                }`}
                 onclick={() => router.navigate('/streams')}
                 tabindex="0"
                 onkeydown={(e) => {
@@ -379,17 +396,33 @@
                 <td class="px-5 py-4 sm:px-6">
                   <div class="flex items-start gap-2.5">
                     <span class="relative mt-1.5 inline-flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
-                      <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"></span>
-                      <span class="relative inline-flex h-2 w-2 rounded-full bg-emerald-400"></span>
+                      <span
+                        class={`animate-live-ping absolute inline-flex h-full w-full rounded-full ${
+                          isStreamReconnecting ? 'bg-amber-400' : 'bg-emerald-400'
+                        }`}
+                      ></span>
+                      <span
+                        class={`relative inline-flex h-2 w-2 rounded-full ${
+                          isStreamReconnecting ? 'bg-amber-400' : 'bg-emerald-400'
+                        }`}
+                      ></span>
                     </span>
                     <div class="min-w-0">
                       <div class="flex items-center gap-2">
                         <span class="max-w-[240px] truncate font-medium text-zinc-100 group-hover:text-white">
                           {stream.title || maskSecret(stream.stream_key)}
                         </span>
-                        <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                          LIVE
-                        </span>
+                        {#if isStreamReconnecting}
+                          <span class="tabular-nums shrink-0 rounded border border-amber-500/30 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                            {graceRemaining !== null
+                              ? t('streams.stateReconnectingCountdown', { seconds: graceRemaining })
+                              : t('streams.stateReconnecting')}
+                          </span>
+                        {:else}
+                          <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            LIVE
+                          </span>
+                        {/if}
                       </div>
                       <div class="font-mono-num mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-400">
                         <span class="max-w-[260px] truncate">{stream.app}/{maskSecret(stream.stream_key)}</span>
@@ -511,25 +544,49 @@
       <div class="divide-y divide-white/8 md:hidden">
         {#each activeStreams as stream (stream.id)}
           {const uptime = $derived(computeUptimeSeconds(stream.started_at, nowMs, stream.uptime_seconds))}
+          {const isStreamReconnecting = $derived(stream.state === 'reconnecting')}
+          {const graceRemaining = $derived(
+            isStreamReconnecting ? computeGraceRemainingSeconds(stream.grace_until, nowMs) : null
+          )}
           <button
             type="button"
             onclick={() => router.navigate('/streams')}
-            class="block w-full cursor-pointer space-y-3 p-4 text-left transition-colors hover:bg-white/4 focus-visible:bg-white/6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60"
+            class={`block w-full cursor-pointer space-y-3 p-4 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60 ${
+              isStreamReconnecting
+                ? 'bg-amber-500/4 hover:bg-amber-500/8 focus-visible:bg-amber-500/8'
+                : 'hover:bg-white/4 focus-visible:bg-white/6'
+            }`}
           >
             <div class="flex items-start justify-between gap-2">
               <div class="flex min-w-0 items-start gap-2.5">
                 <span class="relative mt-1.5 inline-flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
-                  <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"></span>
-                  <span class="relative inline-flex h-2 w-2 rounded-full bg-emerald-400"></span>
+                  <span
+                    class={`animate-live-ping absolute inline-flex h-full w-full rounded-full ${
+                      isStreamReconnecting ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                  ></span>
+                  <span
+                    class={`relative inline-flex h-2 w-2 rounded-full ${
+                      isStreamReconnecting ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                  ></span>
                 </span>
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="truncate font-semibold text-zinc-100">
                       {stream.title || maskSecret(stream.stream_key)}
                     </span>
-                    <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                      LIVE
-                    </span>
+                    {#if isStreamReconnecting}
+                      <span class="tabular-nums shrink-0 rounded border border-amber-500/30 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                        {graceRemaining !== null
+                          ? t('streams.stateReconnectingCountdown', { seconds: graceRemaining })
+                          : t('streams.stateReconnecting')}
+                      </span>
+                    {:else}
+                      <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        LIVE
+                      </span>
+                    {/if}
                   </div>
                   <div class="font-mono-num mt-0.5 break-all text-xs text-zinc-400">
                     {stream.app}/{maskSecret(stream.stream_key)}

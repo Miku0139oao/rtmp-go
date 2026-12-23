@@ -9,6 +9,7 @@
   import StatusBadge from '../lib/components/StatusBadge.svelte';
   import Toggle from '../lib/components/Toggle.svelte';
   import {
+    computeGraceRemainingSeconds,
     computeUptimeSeconds,
     formatBitrate,
     formatBytes,
@@ -298,22 +299,36 @@
     <div class="space-y-5">
       {#each streamsStore.items as stream (stream.id)}
         {const uptime = $derived(computeUptimeSeconds(stream.started_at, nowMs, stream.uptime_seconds))}
+        {const isStreamReconnecting = $derived(stream.state === 'reconnecting')}
+        {const graceRemaining = $derived(
+          isStreamReconnecting ? computeGraceRemainingSeconds(stream.grace_until, nowMs) : null
+        )}
         {const isExpanded = $derived(!collapsedIds[stream.id])}
         {const connectedCount = $derived(stream.relays.filter((r) => r.state === 'connected').length)}
 
-        <Card padding="p-0" class="overflow-hidden">
+        <Card padding="p-0" class={`overflow-hidden ${isStreamReconnecting ? 'console-card-reconnecting' : ''}`}>
           <!-- Stream Header -->
-          <div class="border-b border-white/8 p-5 sm:p-6">
+          <div class={`border-b p-5 sm:p-6 ${isStreamReconnecting ? 'border-amber-500/20 bg-amber-500/4' : 'border-white/8'}`}>
             <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
               <div class="min-w-0 space-y-2">
                 <div class="flex flex-wrap items-center gap-2.5">
-                  <span class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
-                    <span class="relative inline-flex h-2 w-2 items-center justify-center" aria-hidden="true">
-                      <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"></span>
-                      <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+                  {#if isStreamReconnecting}
+                    <span class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/12 px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap text-amber-300">
+                      <span class="relative inline-flex h-2 w-2 items-center justify-center" aria-hidden="true">
+                        <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-amber-400"></span>
+                        <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-amber-400"></span>
+                      </span>
+                      {t('streams.stateReconnecting')}
                     </span>
-                    LIVE
-                  </span>
+                  {:else}
+                    <span class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+                      <span class="relative inline-flex h-2 w-2 items-center justify-center" aria-hidden="true">
+                        <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400"></span>
+                        <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+                      </span>
+                      LIVE
+                    </span>
+                  {/if}
 
                   <h2 class="truncate text-lg font-semibold tracking-tight text-zinc-50">
                     {stream.title || maskSecret(stream.stream_key)}
@@ -387,6 +402,17 @@
                 </button>
               </div>
             </div>
+
+            {#if isStreamReconnecting}
+              <div class="mt-4 flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-amber-400" />
+                <span class="tabular-nums min-w-0 leading-relaxed">
+                  {graceRemaining !== null
+                    ? t('streams.reconnectingHintCountdown', { seconds: graceRemaining })
+                    : t('streams.reconnectingHint')}
+                </span>
+              </div>
+            {/if}
 
             <!-- Metrics Strip -->
             <div class="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">

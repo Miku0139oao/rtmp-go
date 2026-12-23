@@ -209,6 +209,8 @@ export interface UpdateWebhookInput {
   clear_secret?: boolean;
 }
 
+export type StreamState = 'live' | 'reconnecting';
+
 export interface Stream {
   id: number;
   stream_key_id: number;
@@ -229,6 +231,8 @@ export interface Stream {
   height: number;
   bytes_in: number;
   relays: Relay[];
+  state: StreamState;
+  grace_until?: string;
 }
 
 export interface LatencySummary {
