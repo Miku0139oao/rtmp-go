@@ -72,6 +72,12 @@ func (c *serverConn) stopPublish() {
 	c.stream = nil
 	if c.publishing {
 		c.publishing = false
+		// An unexpected publisher drop keeps the stream, its subscribers and
+		// relay workers alive for the ingest grace period while waiting for a
+		// reconnect; the grace timer (or an intentional kick) finalizes it.
+		if c.srv.Hub.BeginGrace(s) {
+			return
+		}
 		c.srv.Hub.Unregister(s)
 		if c.srv.OnPublishEnd != nil {
 			c.srv.OnPublishEnd(s)

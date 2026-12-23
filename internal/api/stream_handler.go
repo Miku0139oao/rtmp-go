@@ -33,8 +33,12 @@ func (rt *Router) handleKickStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Mark first so the ingest lifecycle knows this disconnect was requested by
-	// the operator and suppresses the ingest.disconnected alert.
+	// the operator and suppresses the ingest.disconnected alert. Unregister
+	// immediately so a stream in the ingest grace period (whose publisher
+	// handler has already exited) is finalized right away instead of lingering
+	// until its grace timer fires.
 	stream.MarkIntentionalStop()
 	stream.Kick()
+	rt.hub.Unregister(stream)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

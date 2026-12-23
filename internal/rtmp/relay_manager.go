@@ -185,6 +185,13 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 		return
 	}
 	old := m.sessions[keyID]
+	if old != nil && old.stream == stream {
+		// The same stream resumed after an ingest grace period: its relay
+		// session and workers were kept alive, so leave them untouched.
+		m.mu.Unlock()
+		sub.Close()
+		return
+	}
 	if old != nil && old.stream != stream && old.stream.ID > stream.ID {
 		m.mu.Unlock()
 		sub.Close()
@@ -895,6 +902,8 @@ func (w *relayWorker) pump(client *Client) error {
 		return err
 	}
 	var rebaser TimestampRebaser
+	var epoch uint64
+	haveEpoch := false
 	for {
 		if w.stopped() {
 			return nil
@@ -913,8 +922,17 @@ func (w *relayWorker) pump(client *Client) error {
 		}
 		// Rebase media timestamps per connection. Sequence headers stay at 0
 		// and must not anchor the offset; non-media data keeps timestamp 0.
+		// When a reconnecting publisher resumes the stream (packet epoch
+		// changes), continue the output timeline from the last mapped
+		// timestamp so a restarted publisher clock cannot make timestamps jump
+		// backwards on the platform connection.
 		var ts uint32
 		if pkt.IsMedia() && !pkt.IsSeqHeader {
+			if haveEpoch && pkt.Epoch != epoch {
+				rebaser.Discontinuity()
+			}
+			epoch = pkt.Epoch
+			haveEpoch = true
 			ts = rebaser.Map(pkt.Timestamp)
 		}
 		out := Packet{TypeID: pkt.TypeID, Timestamp: ts, Payload: pkt.Payload}

@@ -358,6 +358,15 @@ func (rt *Router) buildStreamViews(ctx context.Context, caller *db.User, withMet
 		if uptime < 0 {
 			uptime = 0
 		}
+		state := snap.State
+		if state == "" {
+			state = rtmp.StreamStateLive
+		}
+		var graceUntil *time.Time
+		if state == rtmp.StreamStateReconnecting && !snap.GraceUntil.IsZero() {
+			t := snap.GraceUntil.UTC()
+			graceUntil = &t
+		}
 		out = append(out, StreamView{
 			ID:            snap.ID,
 			StreamKeyID:   snap.StreamKeyID,
@@ -378,6 +387,8 @@ func (rt *Router) buildStreamViews(ctx context.Context, caller *db.User, withMet
 			Height:        snap.Height,
 			BytesIn:       snap.BytesIn,
 			Relays:        relays,
+			State:         state,
+			GraceUntil:    graceUntil,
 		})
 	}
 	return out

@@ -53,3 +53,37 @@ func TestTimestampRebaserClampsAboveMax(t *testing.T) {
 		t.Fatalf("later timestamp = %#x, want 0xFFFFFFFF", got)
 	}
 }
+
+func TestTimestampRebaserDiscontinuity(t *testing.T) {
+	var r TimestampRebaser
+	// Discontinuity before any mapping is a no-op.
+	r.Discontinuity()
+	if got := r.Map(5000); got != 0 {
+		t.Fatalf("first mapped timestamp = %d, want 0", got)
+	}
+	if got := r.Map(6000); got != 1000 {
+		t.Fatalf("second timestamp = %d, want 1000", got)
+	}
+	// The publisher reconnects and restarts its clock at 0: output continues
+	// from the last mapped value instead of jumping backwards.
+	r.Discontinuity()
+	if got := r.Map(0); got != 1000 {
+		t.Fatalf("first timestamp after discontinuity = %d, want 1000", got)
+	}
+	if got := r.Map(40); got != 1040 {
+		t.Fatalf("timestamp after discontinuity = %d, want 1040", got)
+	}
+	// Normal wrap handling resumes in the new epoch.
+	if got := r.Map(80); got != 1080 {
+		t.Fatalf("third timestamp after discontinuity = %d, want 1080", got)
+	}
+	// A discontinuity where the new publisher starts at a larger raw value
+	// also continues monotonically from the last output.
+	r.Discontinuity()
+	if got := r.Map(9000); got != 1080 {
+		t.Fatalf("first timestamp after second discontinuity = %d, want 1080", got)
+	}
+	if got := r.Map(9050); got != 1130 {
+		t.Fatalf("timestamp after second discontinuity = %d, want 1130", got)
+	}
+}

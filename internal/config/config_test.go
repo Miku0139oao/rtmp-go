@@ -136,3 +136,25 @@ func TestLoadRelayPrivateNetworksFlag(t *testing.T) {
 		t.Fatal("RELAY_ALLOW_PRIVATE_NETWORKS=true not applied")
 	}
 }
+
+func TestLoadIngestGracePeriod(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("INGEST_GRACE_PERIOD_SEC", "")
+	if got := Load().IngestGracePeriodSec; got != 10 {
+		t.Fatalf("default INGEST_GRACE_PERIOD_SEC = %d, want 10", got)
+	}
+	t.Setenv("INGEST_GRACE_PERIOD_SEC", "0")
+	if got := Load().IngestGracePeriodSec; got != 0 {
+		t.Fatalf("INGEST_GRACE_PERIOD_SEC=0 = %d, want 0 (disabled)", got)
+	}
+	t.Setenv("INGEST_GRACE_PERIOD_SEC", "45")
+	if got := Load().IngestGracePeriodSec; got != 45 {
+		t.Fatalf("INGEST_GRACE_PERIOD_SEC=45 = %d, want 45", got)
+	}
+	for _, bad := range []string{"-5", "601", "abc"} {
+		t.Setenv("INGEST_GRACE_PERIOD_SEC", bad)
+		if got := Load().IngestGracePeriodSec; got != 10 {
+			t.Fatalf("invalid INGEST_GRACE_PERIOD_SEC=%q = %d, want default 10", bad, got)
+		}
+	}
+}

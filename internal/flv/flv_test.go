@@ -187,6 +187,36 @@ func TestServeStreamsCachedThenLive(t *testing.T) {
 		t.Fatalf("live tag = type %d ts %d data % x", tag.Type, tag.TS, tag.Data)
 	}
 
+	// The publisher reconnects through the ingest grace period and restarts
+	// its clock at 0. The viewer stays connected and FLV timestamps continue
+	// from the last written timestamp instead of jumping backwards.
+	hub.SetGracePeriod(time.Second)
+	if !hub.BeginGrace(s) {
+		t.Fatal("BeginGrace returned false")
+	}
+	resumed, replaced := hub.Register(s.Info, nil)
+	if resumed != s || replaced != nil {
+		t.Fatalf("Register during grace = (%p, %p), want the same stream resumed", resumed, replaced)
+	}
+	key2 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x88, 0x99}
+	inter2 := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB}
+	hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 0, Payload: key2, IsKeyFrame: true})
+	hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 40, Payload: inter2})
+	tag, err = readFLVTag(resp.Body)
+	if err != nil {
+		t.Fatalf("read resumed key tag: %v", err)
+	}
+	if tag.Type != TagVideo || tag.TS != 80 || !bytes.Equal(tag.Data, key2) {
+		t.Fatalf("resumed key tag = type %d ts %d data % x, want video ts 80", tag.Type, tag.TS, tag.Data)
+	}
+	tag, err = readFLVTag(resp.Body)
+	if err != nil {
+		t.Fatalf("read resumed inter tag: %v", err)
+	}
+	if tag.Type != TagVideo || tag.TS != 120 || !bytes.Equal(tag.Data, inter2) {
+		t.Fatalf("resumed inter tag = type %d ts %d data % x, want video ts 120", tag.Type, tag.TS, tag.Data)
+	}
+
 	// Disconnecting the client must release the subscriber and decrement viewers.
 	cancel()
 	deadline = time.Now().Add(2 * time.Second)

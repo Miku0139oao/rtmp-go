@@ -116,9 +116,19 @@ func Serve(w http.ResponseWriter, r *http.Request, hub *rtmp.Hub, app, streamKey
 	_ = rc.Flush()
 
 	var rebaser rtmp.TimestampRebaser
+	var epoch uint64
+	haveEpoch := false
 	writePacket := func(pkt rtmp.Packet) error {
 		ts := uint32(0)
 		if pkt.IsMedia() && !pkt.IsSeqHeader {
+			// A packet epoch change means a reconnecting publisher resumed the
+			// stream during its grace period; keep FLV timestamps monotonic even
+			// when the new publisher restarts its clock at 0.
+			if haveEpoch && pkt.Epoch != epoch {
+				rebaser.Discontinuity()
+			}
+			epoch = pkt.Epoch
+			haveEpoch = true
 			ts = rebaser.Map(pkt.Timestamp)
 		}
 		return writeTag(rc, w, Tag{Type: pkt.TypeID, Timestamp: ts, Data: pkt.Payload})

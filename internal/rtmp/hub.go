@@ -15,6 +15,12 @@ type Packet struct {
 	Payload     []byte
 	IsKeyFrame  bool
 	IsSeqHeader bool
+	// Epoch identifies the publisher clock epoch that produced the packet. It
+	// starts at 0 and is incremented each time a reconnecting publisher resumes
+	// a stream kept alive by the ingest grace period (see Hub.BeginGrace).
+	// Timestamp rebasers use it to continue downstream timestamps monotonically
+	// across a publisher that restarts its clock.
+	Epoch uint64
 }
 
 // IsAudio reports whether the packet is an audio message.
@@ -35,6 +41,25 @@ const (
 	defaultSubBuffer = 512
 )
 
+// Stream lifecycle states reported by Stream.State and the API/UI.
+const (
+	// StreamStateLive marks a stream with an active publisher connection.
+	StreamStateLive = "live"
+	// StreamStateReconnecting marks a stream whose publisher disconnected
+	// unexpectedly and whose session (relay workers, subscribers) is kept alive
+	// for the ingest grace period while waiting for a reconnect.
+	StreamStateReconnecting = "reconnecting"
+	// StreamStateEnded marks a stream that has been finalized.
+	StreamStateEnded = "ended"
+)
+
+// kickTarget closes one publisher connection at most once. A new value is
+// installed each time a reconnecting publisher takes over a grace stream.
+type kickTarget struct {
+	once sync.Once
+	fn   func()
+}
+
 // PublishInfo describes an authenticated publisher.
 type PublishInfo struct {
 	StreamKeyID int64
@@ -51,8 +76,9 @@ type Stream struct {
 	ID        uint64
 	Info      PublishInfo
 	startedAt time.Time
-	closeFn   func()
-	closeOnce sync.Once
+	// kick is replaced (under mu) when a reconnecting publisher resumes the
+	// stream, so Kick always closes the current publisher connection.
+	kick *kickTarget
 
 	bytesIn     atomic.Uint64
 	videoFrames atomic.Uint64
@@ -64,11 +90,21 @@ type Stream struct {
 	// kick, key rotation/disable, account deactivation, replacement publish) so
 	// lifecycle alerts can skip server-initiated stops.
 	intentional atomic.Bool
+	// resumeGen is incremented every time a publisher resumes this stream
+	// during the grace period; published packets are stamped with it.
+	resumeGen atomic.Uint64
 
 	mu          sync.Mutex
 	subscribers map[*Subscriber]struct{}
 	viewers     int
 	closed      bool
+	state       string
+	graceUntil  time.Time
+	graceTimer  *time.Timer
+	graceGen    uint64
+	// disconnectedAt is when the last unexpected publisher disconnect happened
+	// (zero while a publisher is attached).
+	disconnectedAt time.Time
 
 	meta        Packet
 	hasMeta     bool
@@ -111,11 +147,57 @@ func (s *Stream) IntentionalStop() bool { return s.intentional.Load() }
 
 // Kick closes the publisher's connection once. The handler then unregisters the stream.
 func (s *Stream) Kick() {
-	s.closeOnce.Do(func() {
-		if s.closeFn != nil {
-			s.closeFn()
-		}
-	})
+	s.mu.Lock()
+	k := s.kick
+	s.mu.Unlock()
+	if k != nil {
+		k.once.Do(func() {
+			if k.fn != nil {
+				k.fn()
+			}
+		})
+	}
+}
+
+// State returns the stream lifecycle state (StreamStateLive,
+// StreamStateReconnecting or StreamStateEnded).
+func (s *Stream) State() string {
+	s.mu.Lock()
+	st := s.state
+	s.mu.Unlock()
+	if st == "" {
+		return StreamStateLive
+	}
+	return st
+}
+
+// DisconnectedAt returns when the publisher's unexpected disconnect was
+// observed, or the zero time while a publisher is attached.
+func (s *Stream) DisconnectedAt() time.Time {
+	s.mu.Lock()
+	t := s.disconnectedAt
+	s.mu.Unlock()
+	return t
+}
+
+// resetCachesLocked drops metadata, sequence headers and the GOP cache from the
+// previous publisher epoch. Caller holds s.mu.
+func (s *Stream) resetCachesLocked() {
+	s.meta = Packet{}
+	s.hasMeta = false
+	s.videoSeq = Packet{}
+	s.hasVideoSeq = false
+	s.audioSeq = Packet{}
+	s.hasAudioSeq = false
+	clear(s.gop)
+	s.gop = nil
+	s.gopBytes = 0
+	s.hasVideo = false
+	s.hasAudio = false
+	s.videoCodec = ""
+	s.audioCodec = ""
+	s.width = 0
+	s.height = 0
 }
 
 // Subscriber receives packets published to a stream.
@@ -149,6 +231,15 @@ type Hub struct {
 	mu      sync.RWMutex
 	streams map[string]*Stream
 	nextID  atomic.Uint64
+
+	// gracePeriod keeps an unexpectedly disconnected publisher's stream (and
+	// its subscribers and relay workers) alive for this long waiting for a
+	// reconnect. Zero disables the grace period.
+	gracePeriod time.Duration
+	// onGraceExpired is called after a grace stream has been finalized without
+	// a reconnect (or intentionally ended while in grace). It must be safe to
+	// call from a timer or another goroutine.
+	onGraceExpired func(*Stream)
 }
 
 // NewHub creates an empty Hub.
@@ -156,29 +247,144 @@ func NewHub() *Hub {
 	return &Hub{streams: make(map[string]*Stream)}
 }
 
+// SetGracePeriod configures how long an unexpectedly disconnected publisher's
+// stream is kept alive waiting for a reconnect. Zero disables grace handling.
+// It should be called before serving.
+func (h *Hub) SetGracePeriod(d time.Duration) {
+	h.mu.Lock()
+	if d < 0 {
+		d = 0
+	}
+	h.gracePeriod = d
+	h.mu.Unlock()
+}
+
+// SetOnGraceExpired registers the finalization callback for streams that leave
+// the grace state without a reconnect. It should be called before serving.
+func (h *Hub) SetOnGraceExpired(fn func(*Stream)) {
+	h.mu.Lock()
+	h.onGraceExpired = fn
+	h.mu.Unlock()
+}
+
 func streamMapKey(app, key string) string { return app + "\x00" + key }
 
 // Register makes s the active stream for its app/key and returns the stream
 // that was previously active under the same key (if any). The caller should
 // call Kick() on the replaced stream.
+//
+// If the previous stream for the same key is in the grace state (its publisher
+// dropped unexpectedly and is waiting for a reconnect), Register resumes that
+// stream instead of creating a new one: the existing subscribers and relay
+// workers stay attached, the close function is replaced with closeFn and the
+// returned replaced stream is nil. The resumed stream's packet epoch is
+// incremented so downstream timestamp rebasers continue monotonically.
 func (h *Hub) Register(info PublishInfo, closeFn func()) (current, replaced *Stream) {
 	key := streamMapKey(info.App, info.StreamKey)
+	h.mu.Lock()
+	old := h.streams[key]
+	if old != nil {
+		old.mu.Lock()
+		if old.state == StreamStateReconnecting {
+			if old.graceTimer != nil {
+				old.graceTimer.Stop()
+				old.graceTimer = nil
+			}
+			old.graceGen++
+			old.graceUntil = time.Time{}
+			old.disconnectedAt = time.Time{}
+			old.state = StreamStateLive
+			old.kick = &kickTarget{fn: closeFn}
+			// The new publisher sends fresh metadata, sequence headers and a
+			// keyframe; drop the previous epoch's cache so late subscribers do
+			// not get stale headers.
+			old.resetCachesLocked()
+			old.mu.Unlock()
+			old.lastMediaUnix.Store(time.Now().UnixNano())
+			old.resumeGen.Add(1)
+			h.mu.Unlock()
+			return old, nil
+		}
+		old.mu.Unlock()
+	}
 	s := &Stream{
 		ID:          h.nextID.Add(1),
 		Info:        info,
 		startedAt:   time.Now().UTC(),
-		closeFn:     closeFn,
+		kick:        &kickTarget{fn: closeFn},
+		state:       StreamStateLive,
 		subscribers: make(map[*Subscriber]struct{}),
 	}
-	h.mu.Lock()
-	old := h.streams[key]
 	h.streams[key] = s
 	h.mu.Unlock()
 	return s, old
 }
 
+// BeginGrace puts s into the reconnecting/grace state after its publisher
+// disconnected unexpectedly. It returns true when the stream was kept alive
+// (subscribers and relay workers keep running and a reconnect within the grace
+// period resumes the same stream); the caller must then neither unregister nor
+// finalize it. It returns false when grace does not apply (disabled, stream
+// already replaced/unregistered, or an intentional stop), in which case the
+// caller finalizes the stream immediately as before.
+func (h *Hub) BeginGrace(s *Stream) bool {
+	if s == nil {
+		return false
+	}
+	key := streamMapKey(s.Info.App, s.Info.StreamKey)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.gracePeriod <= 0 || h.streams[key] != s {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StreamStateLive || s.closed || s.intentional.Load() {
+		return false
+	}
+	now := time.Now().UTC()
+	s.state = StreamStateReconnecting
+	s.disconnectedAt = now
+	s.graceUntil = now.Add(h.gracePeriod)
+	s.graceGen++
+	gen := s.graceGen
+	s.graceTimer = time.AfterFunc(h.gracePeriod, func() { h.expireGrace(s, gen) })
+	return true
+}
+
+// expireGrace finalizes a grace stream whose reconnect window elapsed. It runs
+// on the grace timer goroutine.
+func (h *Hub) expireGrace(s *Stream, gen uint64) {
+	key := streamMapKey(s.Info.App, s.Info.StreamKey)
+	h.mu.Lock()
+	if h.streams[key] != s {
+		h.mu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	if s.state != StreamStateReconnecting || s.graceGen != gen {
+		s.mu.Unlock()
+		h.mu.Unlock()
+		return
+	}
+	s.state = StreamStateEnded
+	s.graceTimer = nil
+	s.graceUntil = time.Time{}
+	s.closeSubscribersLocked()
+	s.mu.Unlock()
+	delete(h.streams, key)
+	cb := h.onGraceExpired
+	h.mu.Unlock()
+	if cb != nil {
+		cb(s)
+	}
+}
+
 // Unregister removes s if it is still the active stream for its key and closes
-// all of its subscriber channels.
+// all of its subscriber channels. When s is in the grace state, the grace
+// timer is cancelled and the onGraceExpired callback runs asynchronously so
+// relay workers and one-time secrets are finalized even though the publisher
+// handler has already exited.
 func (h *Hub) Unregister(s *Stream) {
 	if s == nil {
 		return
@@ -188,21 +394,41 @@ func (h *Hub) Unregister(s *Stream) {
 	if h.streams[key] == s {
 		delete(h.streams, key)
 	}
-	h.mu.Unlock()
-
+	cb := h.onGraceExpired
 	s.mu.Lock()
-	if !s.closed {
-		s.closed = true
-		for sub := range s.subscribers {
-			delete(s.subscribers, sub)
-			close(sub.C)
+	wasGrace := s.state == StreamStateReconnecting
+	if wasGrace {
+		s.state = StreamStateEnded
+		s.graceGen++
+		if s.graceTimer != nil {
+			s.graceTimer.Stop()
+			s.graceTimer = nil
 		}
-		s.viewers = 0
-		clear(s.gop)
-		s.gop = nil
-		s.gopBytes = 0
+		s.graceUntil = time.Time{}
 	}
+	s.closeSubscribersLocked()
 	s.mu.Unlock()
+	h.mu.Unlock()
+	if wasGrace && cb != nil {
+		go cb(s)
+	}
+}
+
+// closeSubscribersLocked marks s closed and closes all subscriber channels.
+// Caller holds s.mu.
+func (s *Stream) closeSubscribersLocked() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	for sub := range s.subscribers {
+		delete(s.subscribers, sub)
+		close(sub.C)
+	}
+	s.viewers = 0
+	clear(s.gop)
+	s.gop = nil
+	s.gopBytes = 0
 }
 
 // Publish classifies a packet, updates the GOP cache and fans it out to every
@@ -211,6 +437,7 @@ func (h *Hub) Publish(s *Stream, pkt Packet) {
 	if s == nil {
 		return
 	}
+	pkt.Epoch = s.resumeGen.Load()
 	s.bytesIn.Add(uint64(len(pkt.Payload)))
 	if pkt.IsMedia() && !pkt.IsSeqHeader {
 		s.lastMediaUnix.Store(time.Now().UnixNano())
@@ -412,6 +639,11 @@ type StreamSnapshot struct {
 	HasVideo    bool
 	HasAudio    bool
 	Subscribers int
+	// State is StreamStateLive, StreamStateReconnecting or StreamStateEnded.
+	State string
+	// GraceUntil is when a reconnecting stream's grace window expires; zero
+	// unless State is StreamStateReconnecting.
+	GraceUntil time.Time
 }
 
 // Snapshot returns a race-free copy of the stream state.
@@ -438,6 +670,11 @@ func (s *Stream) Snapshot() StreamSnapshot {
 		HasVideo:    s.hasVideo,
 		HasAudio:    s.hasAudio,
 		Subscribers: len(s.subscribers),
+		State:       s.state,
+		GraceUntil:  s.graceUntil,
+	}
+	if snap.State == "" {
+		snap.State = StreamStateLive
 	}
 	s.mu.Unlock()
 	return snap

@@ -10,11 +10,34 @@ type TimestampRebaser struct {
 	haveLast bool
 	lastRaw  uint32
 	ext      int64
+	lastOut  uint32
+	reset    bool
+}
+
+// Discontinuity marks a publisher clock discontinuity (for example a publisher
+// that reconnected during the ingest grace period and restarted its
+// timestamps at 0). The next Map call continues the output timeline from the
+// last mapped timestamp instead of jumping backwards; later timestamps are
+// offset from the new raw value. Calling it before the first Map is a no-op.
+func (r *TimestampRebaser) Discontinuity() {
+	if !r.haveBase {
+		return
+	}
+	r.reset = true
 }
 
 // Map converts a raw timestamp (milliseconds) to a 32-bit relative timestamp.
 // The first mapped timestamp becomes 0; later timestamps are offset from it.
 func (r *TimestampRebaser) Map(raw uint32) uint32 {
+	if r.reset {
+		r.reset = false
+		r.ext = 0
+		r.base = int64(raw) - int64(r.lastOut)
+		r.lastRaw = raw
+		r.haveLast = true
+		r.haveBase = true
+		return r.lastOut
+	}
 	if r.haveLast && raw < r.lastRaw && r.lastRaw-raw > 1<<31 {
 		// A large backward jump means the publisher's 32-bit clock wrapped.
 		r.ext += int64(1) << 32
@@ -34,5 +57,6 @@ func (r *TimestampRebaser) Map(raw uint32) uint32 {
 	if d > 0xFFFFFFFF {
 		d = 0xFFFFFFFF
 	}
-	return uint32(d)
+	r.lastOut = uint32(d)
+	return r.lastOut
 }

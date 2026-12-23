@@ -2063,3 +2063,62 @@ func TestLiveOneTimeTrackerNotifiedForMidBroadcastBindings(t *testing.T) {
 		t.Fatalf("tracker calls after regular target = %+v, want still 4", calls)
 	}
 }
+
+func TestStreamViewReconnectingGraceState(t *testing.T) {
+	e := newTestEnv(t)
+	e.hub.SetGracePeriod(5 * time.Second)
+	stream, _ := e.hub.Register(rtmp.PublishInfo{
+		StreamKeyID: 1, UserID: e.admin.ID, Username: "admin", App: "live", StreamKey: "grace_key", Title: "Grace",
+	}, func() {})
+	t.Cleanup(func() {
+		stream.MarkIntentionalStop()
+		e.hub.KickStreamKey(1)
+	})
+
+	first := func() map[string]any {
+		t.Helper()
+		status, m, _ := e.do("GET", "/api/v1/streams", e.adminTok, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET streams: status %d body %v", status, m)
+		}
+		list, _ := m["streams"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("streams = %v, want 1", m["streams"])
+		}
+		return list[0].(map[string]any)
+	}
+
+	live := first()
+	if live["state"] != "live" {
+		t.Fatalf("live state = %v, want live", live["state"])
+	}
+	if _, ok := live["grace_until"]; ok {
+		t.Fatalf("live stream has grace_until: %v", live["grace_until"])
+	}
+
+	if !e.hub.BeginGrace(stream) {
+		t.Fatal("BeginGrace returned false")
+	}
+	reconnecting := first()
+	if reconnecting["state"] != "reconnecting" {
+		t.Fatalf("grace state = %v, want reconnecting", reconnecting["state"])
+	}
+	raw, _ := reconnecting["grace_until"].(string)
+	until, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || !until.After(time.Now().Add(-time.Second)) {
+		t.Fatalf("grace_until = %q err=%v, want a future RFC3339 timestamp", raw, err)
+	}
+
+	// A reconnect resumes the same stream and the view returns to live.
+	resumed, replaced := e.hub.Register(stream.Info, func() {})
+	if resumed != stream || replaced != nil {
+		t.Fatalf("Register during grace = (%p, %p), want resumed", resumed, replaced)
+	}
+	back := first()
+	if back["state"] != "live" {
+		t.Fatalf("state after resume = %v, want live", back["state"])
+	}
+	if _, ok := back["grace_until"]; ok {
+		t.Fatalf("resumed stream still has grace_until: %v", back["grace_until"])
+	}
+}

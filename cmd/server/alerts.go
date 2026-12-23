@@ -32,7 +32,13 @@ func formatDurationSeconds(d time.Duration) string {
 // ingestDisconnectedEvent builds the ingest.disconnected alert for a stream
 // whose publisher went away unexpectedly.
 func ingestDisconnectedEvent(s *rtmp.Stream, now time.Time) alert.Event {
-	dur := now.Sub(s.StartedAt())
+	// Duration covers the broadcast up to the disconnect, not the grace window
+	// that elapsed before the alert was emitted.
+	end := now
+	if d := s.DisconnectedAt(); !d.IsZero() {
+		end = d
+	}
+	dur := end.Sub(s.StartedAt())
 	name := streamDisplayName(s)
 	return alert.Event{
 		Type:     alert.EventIngestDisconnected,
@@ -196,6 +202,13 @@ func (m *stallMonitor) check() {
 	seen := make(map[uint64]struct{}, len(active))
 	for _, s := range active {
 		seen[s.ID] = struct{}{}
+		if s.State() != rtmp.StreamStateLive {
+			// A stream in the ingest grace period has no publisher by design;
+			// reset the stall state so a resumed publisher is evaluated fresh
+			// (its media clock restarts at the resume time).
+			delete(m.stalled, s.ID)
+			continue
+		}
 		last := s.LastMediaAt()
 		if last.IsZero() {
 			last = s.StartedAt()
