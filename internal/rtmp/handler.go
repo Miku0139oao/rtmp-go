@@ -59,13 +59,16 @@ func (c *serverConn) serve() {
 			if c.publishing && c.stream != nil {
 				info, verr := parseVideoPacket(msg.Payload)
 				if verr != nil {
-					// Unsupported or malformed video: close the publisher with a
-					// clear log line instead of forwarding undecodable packets to
-					// relays, HTTP-FLV viewers or recordings. Never log the
-					// stream key.
+					// Unsupported or malformed video: reject the publisher with a
+					// readable error instead of forwarding undecodable packets to
+					// relays, HTTP-FLV viewers or recordings. This is a
+					// server-initiated stop (no ingest grace period, no false
+					// disconnect alert) and never logs the stream key.
+					c.stream.MarkIntentionalStop()
 					si := c.stream.Info()
 					log.Printf("rtmp: rejecting publisher for stream key #%d (app %q): %v", si.StreamKeyID, si.App, verr)
 					c.sendOnStatus("error", "NetStream.Publish.BadMedia", verr.Error())
+					c.drainAfterReject()
 					return
 				}
 				c.srv.Hub.Publish(c.stream, Packet{TypeID: msgVideo, Timestamp: msg.Timestamp, Payload: msg.Payload, IsSeqHeader: info.IsSeqHeader, IsKeyFrame: info.IsKeyFrame})
@@ -267,6 +270,9 @@ func (c *serverConn) handleConnect(tid float64, cmdObj any) bool {
 			"code":           "NetConnection.Connect.Success",
 			"description":    "Connection succeeded.",
 			"objectEncoding": float64(0),
+			// Advertise Enhanced RTMP FourCCs so publishers can negotiate
+			// hvc1/av01/vp09 passthrough.
+			"fourCcList": enhancedFourCCList(),
 		},
 	)
 	return err == nil
@@ -275,6 +281,27 @@ func (c *serverConn) handleConnect(tid float64, cmdObj any) bool {
 func (c *serverConn) rejectPublish(description string) bool {
 	c.sendOnStatus("error", "NetStream.Publish.BadName", description)
 	return false
+}
+
+// rejectDrainTimeout bounds how long a rejected publisher connection waits for
+// the peer to read the onStatus error before the socket is closed.
+const rejectDrainTimeout = 250 * time.Millisecond
+
+// drainAfterReject half-closes the outbound direction and drains inbound data
+// for a short bounded window so the encoder can read the onStatus error before
+// the connection closes; closing immediately with unread inbound media can
+// send a TCP reset that hides the readable error.
+func (c *serverConn) drainAfterReject() {
+	if cw, ok := c.conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(rejectDrainTimeout))
+	var buf [4096]byte
+	for {
+		if _, err := c.conn.Read(buf[:]); err != nil {
+			return
+		}
+	}
 }
 
 func (c *serverConn) handlePublish(rawName string) bool {

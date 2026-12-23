@@ -80,8 +80,8 @@
 
 | 類別 | 格式 | 行為 |
 |---|---|---|
-| 建議基準 | H.264/AVC（舊式 video codec id `7` 或 Enhanced FourCC `avc1`）＋ AAC | 所有轉推平台與瀏覽器 HTTP-FLV 預覽皆相容；OBS 請使用這個組合。 |
-| Enhanced RTMP 直通 | HEVC/H.265（`hvc1`／`hev1`，或舊式 codec id `12`）、AV1（`av01`）、VP9（`vp09`） | 封包（含 Enhanced 標頭與 FourCC）原樣保留並轉送到轉推目標、HTTP-FLV 與 DVR 錄影檔；出站 `connect` 會宣告 `fourCcList`。播不播得出來取決於下游平台：WebUI 的 HTTP-FLV 預覽走 `mpegts.js`，能否解碼取決於瀏覽器／作業系統（HEVC／AV1 常不支援，可能只有黑畫面，但轉推本身仍會照送）。 |
+| 建議基準 | 舊式 FLV H.264/AVC（video codec id `7`，OBS 預設輸出）＋ AAC | 所有轉推平台與瀏覽器 HTTP-FLV 預覽皆相容；OBS 請使用這個組合。 |
+| Enhanced RTMP 直通 | H.264（FourCC `avc1`）、HEVC/H.265（`hvc1`／`hev1`，或舊式 codec id `12`）、AV1（`av01`）、VP9（`vp09`） | 封包（含 Enhanced 標頭與 FourCC）原樣保留並轉送到轉推目標、HTTP-FLV 與 DVR 錄影檔；入站 `connect` 結果與出站 `connect` 都會宣告 `fourCcList`。播不播得出來取決於下游平台是否支援 Enhanced RTMP；WebUI 的 HTTP-FLV 預覽走 `mpegts.js`，對 Enhanced 封包的支援有限且取決於瀏覽器／作業系統（可能只有黑畫面，但轉推本身仍會照送）。 |
 | 不支援 | 其他 Enhanced RTMP FourCC、其他舊式 FLV 影像 codec（H.263／VP6 等）、空封包或缺少 FourCC 的畸形 Enhanced 封包 | 入站即拒絕：記錄一行含 codec／FourCC 與 stream key `#id`（不含金鑰明文）的 log，透過 RTMP `onStatus` 回傳可讀錯誤（`NetStream.Publish.BadMedia`）並關閉該連線；無效封包不會進入 Hub、轉推、HTTP-FLV 或錄影。 |
 
 音訊建議使用 AAC（MP3、Opus 也能辨識並原樣轉送）。若推流端誤開 HEVC／AV1／VP9 而轉推目標不支援 Enhanced RTMP，平台端會自行拒絕或顯示黑畫面；此時請把 OBS 輸出改回 H.264＋AAC。詳細欄位說明見 [`docs/API.md`](docs/API.md)。

@@ -14,13 +14,20 @@ const (
 // Enhanced RTMP packet types (low nibble of the first video tag byte when the
 // high bit is set).
 const (
-	enhPacketSequenceStart      = 0
-	enhPacketCodedFrames        = 1
-	enhPacketSequenceEnd        = 2
-	enhPacketCodedFramesX       = 3
-	enhPacketMetadata           = 4
-	enhPacketMPEG2TSSequenceEnd = 5
+	enhPacketSequenceStart        = 0
+	enhPacketCodedFrames          = 1
+	enhPacketSequenceEnd          = 2
+	enhPacketCodedFramesX         = 3
+	enhPacketMetadata             = 4
+	enhPacketMPEG2TSSequenceStart = 5
 )
+
+// enhancedFourCCList returns the Enhanced RTMP video FourCCs rtmp-go relays
+// byte-for-byte. It is advertised in connect (client) and connect _result
+// (server) so Enhanced RTMP publishers and targets can negotiate.
+func enhancedFourCCList() StrictArray {
+	return StrictArray{"avc1", "hvc1", "hev1", "av01", "vp09"}
+}
 
 // VideoPacketInfo describes the header of an RTMP video message.
 type VideoPacketInfo struct {
@@ -58,14 +65,14 @@ var legacyVideoCodecNames = map[byte]string{
 
 // parseVideoPacket inspects an RTMP video message payload. It supports legacy
 // FLV video tags (AVC=7, HEVC=12) and Enhanced RTMP FourCC packets (avc1,
-// hvc1, hev1, av01, vp09). Unknown FourCCs, unsupported legacy codecs and
-// malformed Enhanced headers return a readable *UnsupportedVideoCodecError
-// (or format error) instead of being misclassified or forwarded. It never
-// panics on short payloads.
+// hvc1, hev1, av01, vp09). Unknown FourCCs and unsupported legacy codecs
+// return a readable *UnsupportedVideoCodecError; malformed or truncated
+// headers return a descriptive format error. It never panics on short
+// payloads.
 func parseVideoPacket(payload []byte) (VideoPacketInfo, error) {
 	var info VideoPacketInfo
 	if len(payload) == 0 {
-		return info, &UnsupportedVideoCodecError{Codec: "empty payload", Reason: "video message has no tag header"}
+		return info, fmt.Errorf("malformed video packet: empty payload")
 	}
 	b0 := payload[0]
 	// Enhanced RTMP: high bit of the first byte set, FourCC follows.
@@ -74,6 +81,12 @@ func parseVideoPacket(payload []byte) (VideoPacketInfo, error) {
 		packetType := b0 & 0x0F
 		if len(payload) < 5 {
 			return info, fmt.Errorf("malformed Enhanced RTMP video packet: missing FourCC (payload is %d byte(s))", len(payload))
+		}
+		if frameType < 1 || frameType > 5 {
+			return info, fmt.Errorf("malformed Enhanced RTMP video packet: invalid frame type %d", frameType)
+		}
+		if packetType > enhPacketMPEG2TSSequenceStart {
+			return info, fmt.Errorf("malformed Enhanced RTMP video packet: unsupported packet type %d", packetType)
 		}
 		fourCC := string(payload[1:5])
 		info.FourCC = fourCC
@@ -87,10 +100,24 @@ func parseVideoPacket(payload []byte) (VideoPacketInfo, error) {
 		case "vp09":
 			info.Codec = CodecVP9
 		default:
+			// %q escapes control and invalid bytes exactly once, so the log
+			// line stays single-line and unambiguous.
 			return info, &UnsupportedVideoCodecError{
-				Codec:  fmt.Sprintf("Enhanced RTMP FourCC %q", printableFourCC(fourCC)),
+				Codec:  fmt.Sprintf("Enhanced RTMP FourCC %q", fourCC),
 				Reason: "FourCC is not supported",
 			}
+		}
+		minLen := 5
+		switch packetType {
+		case enhPacketSequenceStart, enhPacketCodedFramesX, enhPacketMetadata, enhPacketMPEG2TSSequenceStart:
+			minLen = 6 // header + FourCC + at least one payload byte
+		case enhPacketCodedFrames:
+			minLen = 9 // header + FourCC + 3-byte composition time + frame data
+		case enhPacketSequenceEnd:
+			minLen = 5
+		}
+		if len(payload) < minLen {
+			return info, fmt.Errorf("malformed Enhanced RTMP video packet %s (packet type %d): need at least %d bytes, got %d", fourCC, packetType, minLen, len(payload))
 		}
 		info.IsSeqHeader = packetType == enhPacketSequenceStart
 		info.IsKeyFrame = frameType == 1 && (packetType == enhPacketCodedFrames || packetType == enhPacketCodedFramesX)
@@ -99,15 +126,28 @@ func parseVideoPacket(payload []byte) (VideoPacketInfo, error) {
 
 	frameType := b0 >> 4
 	codecID := b0 & 0x0F
+	if frameType < 1 || frameType > 5 {
+		return info, fmt.Errorf("malformed legacy video packet: invalid frame type %d", frameType)
+	}
 	switch codecID {
 	case 7, 12:
+		if len(payload) < 2 {
+			return info, fmt.Errorf("malformed legacy video packet: missing AVCPacketType")
+		}
+		legacyPacketType := payload[1]
+		if legacyPacketType > 2 {
+			return info, fmt.Errorf("malformed legacy video packet: invalid AVCPacketType %d", legacyPacketType)
+		}
+		if legacyPacketType == 1 && len(payload) < 5 {
+			return info, fmt.Errorf("malformed legacy video packet: truncated composition time (payload is %d byte(s))", len(payload))
+		}
 		if codecID == 7 {
 			info.Codec = CodecH264
 		} else {
 			info.Codec = CodecH265
 		}
-		info.IsSeqHeader = len(payload) > 1 && payload[1] == 0
-		info.IsKeyFrame = frameType == 1 && !info.IsSeqHeader
+		info.IsSeqHeader = legacyPacketType == 0
+		info.IsKeyFrame = frameType == 1 && legacyPacketType == 1
 	default:
 		name := legacyVideoCodecNames[codecID]
 		if name == "" {
@@ -119,21 +159,6 @@ func parseVideoPacket(payload []byte) (VideoPacketInfo, error) {
 		}
 	}
 	return info, nil
-}
-
-// printableFourCC renders non-printable FourCC bytes as \xNN so log lines
-// stay safe and readable.
-func printableFourCC(s string) string {
-	out := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x20 && c <= 0x7e {
-			out = append(out, c)
-		} else {
-			out = append(out, fmt.Sprintf("\\x%02x", c)...)
-		}
-	}
-	return string(out)
 }
 
 // videoPacketInfo inspects an RTMP video message payload and reports whether it

@@ -151,7 +151,8 @@ func (s *Stream) LastMediaAt() time.Time {
 
 // MarkIntentionalStop records that the server is closing the publisher
 // connection (admin kick, key rotation, account deactivation, replacement
-// publish) rather than the publisher disconnecting on its own.
+// publish, shutdown, or rejecting an unsupported video codec) rather than the
+// publisher disconnecting on its own.
 func (s *Stream) MarkIntentionalStop() { s.intentional.Store(true) }
 
 // IntentionalStop reports whether MarkIntentionalStop was called.
