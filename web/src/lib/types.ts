@@ -103,6 +103,9 @@ export interface ServerInfo {
   rtmps_enabled: boolean;
   rtmps_port: number;
   record_enabled: boolean;
+  version?: string;
+  commit?: string;
+  built_at?: string;
 }
 
 export interface StreamKey {

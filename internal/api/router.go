@@ -61,6 +61,11 @@ type Options struct {
 	// each recorded write action (0 disables that dimension).
 	AuditRetentionDays int
 	AuditMaxEntries    int
+	// Version, Commit and BuildTime are build metadata shown in the startup
+	// log and /api/v1/server-info (overridden via -ldflags -X main.*).
+	Version   string
+	Commit    string
+	BuildTime string
 }
 
 // LiveOneTimeTracker records a one-time relay secret that became active on an
@@ -308,9 +313,29 @@ func (rt *Router) dispatch(w http.ResponseWriter, r *http.Request) {
 		serveAPI(rt.api, w, r)
 	case strings.HasPrefix(p, "/live/"):
 		rt.handleFLV(w, r)
+	case p == "/healthz":
+		rt.handleHealthz(w, r)
 	default:
 		rt.static.ServeHTTP(w, r)
 	}
+}
+
+// handleHealthz serves the lightweight unauthenticated liveness probe. It
+// reports only that the HTTP server is up and never exposes configuration,
+// stream or credential state.
+func (rt *Router) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		auth.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
 }
 
 // handleFLV serves GET /live/{app}/{stream_key}.flv to any authenticated user.

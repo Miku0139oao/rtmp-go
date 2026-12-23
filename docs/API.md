@@ -135,13 +135,26 @@ Passwords remain valid after registering passkeys; deleting a passkey only
 removes that passkey. Deleting or deactivating a user also invalidates their
 passkeys.
 
+## Health check
+
+- `GET /healthz` (unauthenticated) → `200 {"status":"ok"}` (`Content-Type:
+  application/json`, `Cache-Control: no-store`). `HEAD /healthz` returns the
+  same status without a body; other methods → `405` with `Allow: GET, HEAD`.
+  The endpoint is a lightweight liveness probe used by the Docker
+  `HEALTHCHECK`; it exposes no configuration, stream or credential state.
+
 ## Server info
 
 - `GET /api/v1/server-info` (any logged-in user) →
 
 ```json
-{ "public_domain": "stream.example.com", "rtmp_enabled": true, "rtmp_port": 1935, "rtmps_enabled": false, "rtmps_port": 1936, "record_enabled": false }
+{ "public_domain": "stream.example.com", "rtmp_enabled": true, "rtmp_port": 1935, "rtmps_enabled": false, "rtmps_port": 1936, "record_enabled": false, "version": "v1.0.0", "commit": "abc1234", "built_at": "2026-12-23T05:00:00Z" }
 ```
+
+`version`, `commit` and `built_at` are injected at build time via
+`-ldflags "-X main.version=… -X main.commit=… -X main.buildTime=…"` (release
+workflow / Docker build args) and are omitted when empty (local `go build`
+defaults to `dev`/`unknown`).
 
 OBS server URLs are `rtmp://<public_domain>:<rtmp_port>/<app_name>` (when
 `rtmp_enabled`) and `rtmps://<public_domain>:<rtmps_port>/<app_name>` (when

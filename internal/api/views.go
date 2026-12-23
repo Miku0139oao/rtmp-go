@@ -17,6 +17,9 @@ type ServerInfo struct {
 	RTMPSEnabled  bool   `json:"rtmps_enabled"`
 	RTMPSPort     int    `json:"rtmps_port"`
 	RecordEnabled bool   `json:"record_enabled"`
+	Version       string `json:"version,omitempty"`
+	Commit        string `json:"commit,omitempty"`
+	BuiltAt       string `json:"built_at,omitempty"`
 }
 
 // RecordingView describes the local FLV backup recording of a live stream.
