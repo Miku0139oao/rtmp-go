@@ -46,6 +46,19 @@ type Config struct {
 	// addresses (off by default as SSRF protection; only for tests).
 	AlertAllowPrivateNetworks bool
 
+	// RecordEnabled turns on local FLV backup recording (DVR); off by default.
+	RecordEnabled bool
+	// RecordDir is the directory where FLV recordings are written.
+	RecordDir string
+	// RecordMaxSizeMB caps each recording file in MiB (0 = unlimited).
+	RecordMaxSizeMB int
+	// RecordMaxTotalGB caps the combined size of recordings in RecordDir in
+	// GiB (0 = unlimited). Recordings stop when the cap is reached.
+	RecordMaxTotalGB int
+	// RecordRetentionDays deletes recordings older than this many days
+	// (0 = keep forever).
+	RecordRetentionDays int
+
 	JWTSecret          string
 	JWTSecretGenerated bool
 
@@ -76,9 +89,16 @@ func Load() *Config {
 		AlertCooldownSec:          envIntInRange("ALERT_COOLDOWN_SEC", 60, 0, 86400),
 		AlertStallSec:             envIntInRange("ALERT_STALL_SEC", 15, 0, 86400),
 		AlertAllowPrivateNetworks: envBool("ALERT_ALLOW_PRIVATE_NETWORKS", false),
-		JWTSecret:                 strings.TrimSpace(os.Getenv("JWT_SECRET")),
-		AdminUsername:             env("ADMIN_USERNAME", "admin"),
-		AdminPassword:             strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")),
+
+		RecordEnabled:       envBool("RECORD_ENABLED", false),
+		RecordDir:           env("RECORD_DIR", "./data/recordings"),
+		RecordMaxSizeMB:     envIntInRange("RECORD_MAX_SIZE_MB", 0, 0, 1<<20),
+		RecordMaxTotalGB:    envIntInRange("RECORD_MAX_TOTAL_GB", 10, 0, 1024),
+		RecordRetentionDays: envIntInRange("RECORD_RETENTION_DAYS", 0, 0, 3650),
+
+		JWTSecret:     strings.TrimSpace(os.Getenv("JWT_SECRET")),
+		AdminUsername: env("ADMIN_USERNAME", "admin"),
+		AdminPassword: strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")),
 	}
 	if isPlaceholderSecret(cfg.JWTSecret) {
 		log.Printf("config: JWT_SECRET still has the example placeholder value; ignoring it and generating a random secret")

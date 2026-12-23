@@ -191,10 +191,11 @@ func (rt *Router) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 		rtmpsEnabled = rt.opts.RTMPSActive()
 	}
 	writeJSON(w, http.StatusOK, ServerInfo{
-		PublicDomain: rt.opts.PublicDomain,
-		RTMPEnabled:  rt.opts.RTMPEnabled,
-		RTMPPort:     rt.opts.RTMPPort,
-		RTMPSEnabled: rtmpsEnabled,
-		RTMPSPort:    rt.opts.RTMPSPort,
+		PublicDomain:  rt.opts.PublicDomain,
+		RTMPEnabled:   rt.opts.RTMPEnabled,
+		RTMPPort:      rt.opts.RTMPPort,
+		RTMPSEnabled:  rtmpsEnabled,
+		RTMPSPort:     rt.opts.RTMPSPort,
+		RecordEnabled: rt.recorder.Enabled(),
 	})
 }

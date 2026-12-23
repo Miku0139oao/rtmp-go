@@ -310,6 +310,7 @@
         )}
         {const isExpanded = $derived(!collapsedIds[stream.id])}
         {const connectedCount = $derived(stream.relays.filter((r) => r.state === 'connected').length)}
+        {const recording = $derived(stream.recording)}
 
         <Card padding="p-0" class={`overflow-hidden ${isStreamReconnecting ? 'console-card-reconnecting' : ''}`}>
           <!-- Stream Header -->
@@ -333,6 +334,42 @@
                       </span>
                       LIVE
                     </span>
+                  {/if}
+
+                  {#if recording}
+                    {#if recording.state === 'recording'}
+                      <span
+                        title={recording.filename || undefined}
+                        class="font-mono-num inline-flex shrink-0 items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap text-rose-300"
+                      >
+                        <span class="relative inline-flex h-2 w-2 items-center justify-center" aria-hidden="true">
+                          <span class="animate-live-ping absolute inline-flex h-full w-full rounded-full bg-rose-400"></span>
+                          <span class="relative inline-flex h-1.5 w-1.5 rounded-full bg-rose-400"></span>
+                        </span>
+                        <span class="font-sans">{t('streams.recordingBadge')}</span>
+                        <span class="text-rose-200/90">{formatBytes(recording.bytes)}</span>
+                      </span>
+                    {:else if recording.state === 'limit_reached'}
+                      <span
+                        title={recording.filename
+                          ? `${t('streams.recordingLimitTooltip')} · ${recording.filename}`
+                          : t('streams.recordingLimitTooltip')}
+                        class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/12 px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap text-amber-300"
+                      >
+                        <span class="inline-flex h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+                        <span>{t('streams.recordingLimitBadge')}</span>
+                      </span>
+                    {:else if recording.state === 'error'}
+                      <span
+                        title={recording.filename
+                          ? `${t('streams.recordingErrorTooltip')} · ${recording.filename}`
+                          : t('streams.recordingErrorTooltip')}
+                        class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap text-rose-300"
+                      >
+                        <span class="inline-flex h-1.5 w-1.5 rounded-full bg-rose-400" aria-hidden="true"></span>
+                        <span>{t('streams.recordingErrorBadge')}</span>
+                      </span>
+                    {/if}
                   {/if}
 
                   <h2 class="truncate text-lg font-semibold tracking-tight text-zinc-50">
@@ -416,6 +453,32 @@
                     ? t('streams.reconnectingHintCountdown', { seconds: graceRemaining })
                     : t('streams.reconnectingHint')}
                 </span>
+              </div>
+            {/if}
+
+            {#if recording?.state === 'limit_reached'}
+              <div class={`${isStreamReconnecting ? 'mt-2.5' : 'mt-4'} flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200`}>
+                <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-amber-400" />
+                <div class="min-w-0 flex-1 space-y-1 leading-relaxed">
+                  <p>{t('streams.recordingLimitHint', { size: formatBytes(recording.bytes) })}</p>
+                  {#if recording.filename}
+                    <p class="font-mono-num break-all text-[11px] text-amber-200/85">
+                      {recording.filename}
+                    </p>
+                  {/if}
+                </div>
+              </div>
+            {:else if recording?.state === 'error'}
+              <div class={`${isStreamReconnecting ? 'mt-2.5' : 'mt-4'} flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200`}>
+                <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-rose-400" />
+                <div class="min-w-0 flex-1 space-y-1 leading-relaxed">
+                  <p>{t('streams.recordingErrorHint')}</p>
+                  {#if recording.filename}
+                    <p class="font-mono-num break-all text-[11px] text-rose-200/85">
+                      {recording.filename}
+                    </p>
+                  {/if}
+                </div>
               </div>
             {/if}
 

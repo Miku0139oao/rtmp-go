@@ -10,6 +10,7 @@ import (
 	"rtmp-relay/internal/alert"
 	"rtmp-relay/internal/api"
 	"rtmp-relay/internal/db"
+	"rtmp-relay/internal/record"
 	"rtmp-relay/internal/rtmp"
 )
 
@@ -18,9 +19,12 @@ const oneTimeCleanupTimeout = 5 * time.Second
 // relayLifecycle wires publish start/end to relay workers and one-time stream
 // secret cleanup. It lives outside main so tests can drive the same logic.
 type relayLifecycle struct {
-	hub          *rtmp.Hub
-	db           *db.DB
-	relays       *rtmp.RelayManager
+	hub    *rtmp.Hub
+	db     *db.DB
+	relays *rtmp.RelayManager
+	// recorder, when set, writes a local FLV backup of live streams whose
+	// stream key has recording enabled (global RECORD_ENABLED must also be on).
+	recorder     *record.Manager
 	locker       *api.StreamKeyLocker
 	startSecrets sync.Map // *rtmp.Stream -> map[int64]string
 	// pendingSecrets holds the startSecrets snapshot of a stream that was
@@ -150,6 +154,18 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 		lc.startSecrets.Store(s, startSecrets)
 		return cfgs
 	})
+	if lc.recorder != nil && lc.recorder.Enabled() {
+		// Recording is independent of relay targets; the per-key toggle is read
+		// fresh so edits made just before the broadcast are honoured.
+		rctx, rcancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
+		key, kerr := lc.db.GetStreamKey(rctx, s.Info().StreamKeyID)
+		rcancel()
+		if kerr != nil {
+			lc.log("load stream key %d for recording: %v", s.Info().StreamKeyID, kerr)
+		} else if key.RecordEnabled {
+			lc.recorder.Start(s)
+		}
+	}
 }
 
 // onPublishEnd stops the relay session for s and clears the one-time stream
@@ -195,6 +211,10 @@ func (lc *relayLifecycle) finalizeStream(s *rtmp.Stream) {
 	lc.cleanupMu.Lock()
 	defer lc.cleanupMu.Unlock()
 	lc.relays.StopStream(s)
+	if lc.recorder != nil {
+		// Finalize (flush and close) the backup recording even during shutdown.
+		lc.recorder.Stop(s)
+	}
 	v, hasEntry := lc.startSecrets.LoadAndDelete(s)
 	if lc.shuttingDown.Load() {
 		return

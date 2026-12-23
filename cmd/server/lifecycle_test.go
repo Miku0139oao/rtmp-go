@@ -22,7 +22,7 @@ func newLifecycleTest(t *testing.T) (*relayLifecycle, *db.DB, *rtmp.Hub, int64, 
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	k, err := database.CreateStreamKey(ctx, u.ID, "live", "key-1", "Lifecycle", true)
+	k, err := database.CreateStreamKey(ctx, u.ID, "live", "key-1", "Lifecycle", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestRelayLifecycleSharedOneTimeKeepsSecretWhileOtherKeyLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStreamKey: %v", err)
 	}
-	k2, err := database.CreateStreamKey(ctx, k1.UserID, "live", "key-2", "Second", true)
+	k2, err := database.CreateStreamKey(ctx, k1.UserID, "live", "key-2", "Second", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestRelayLifecycleSharedTargetConsumedByBoundKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStreamKey: %v", err)
 	}
-	k2, err := database.CreateStreamKey(ctx, k1.UserID, "live", "key-2", "Second", true)
+	k2, err := database.CreateStreamKey(ctx, k1.UserID, "live", "key-2", "Second", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}

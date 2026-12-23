@@ -20,6 +20,7 @@ import (
 	"rtmp-relay/internal/auth"
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/flv"
+	"rtmp-relay/internal/record"
 	"rtmp-relay/internal/rtmp"
 )
 
@@ -53,6 +54,9 @@ type Options struct {
 	// AlertAllowPrivateNetworks lets webhook URLs point at loopback/private
 	// addresses (off by default; SSRF protection, only for tests).
 	AlertAllowPrivateNetworks bool
+	// Recorder, when set and enabled, records live streams to local FLV files
+	// and reports per-stream recording status in the API.
+	Recorder *record.Manager
 }
 
 // LiveOneTimeTracker records a one-time relay secret that became active on an
@@ -141,6 +145,7 @@ type Router struct {
 	keyLocks      *StreamKeyLocker
 	oneTimeTrack  LiveOneTimeTracker
 	graceFinalize GraceFinalizer
+	recorder      *record.Manager
 	alerts        *alert.Manager
 	// webhookMu serialises alert webhook mutations (read-modify-write updates,
 	// the webhook count limit and deletes).
@@ -181,6 +186,7 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		oneTimeTrack: opts.LiveOneTimeTracker,
 		alerts:       opts.Alerts,
 	}
+	rt.recorder = opts.Recorder
 	if gf, ok := opts.LiveOneTimeTracker.(GraceFinalizer); ok {
 		rt.graceFinalize = gf
 	}
@@ -403,6 +409,7 @@ func (rt *Router) buildStreamViews(ctx context.Context, caller *db.User, withMet
 			Relays:        relays,
 			State:         state,
 			GraceUntil:    graceUntil,
+			Recording:     rt.recordingViewFor(snap.ID),
 		})
 	}
 	return out

@@ -307,6 +307,15 @@ export const en: Record<MessageKey, string> = {
     'Publisher disconnected — keeping relays alive while waiting to reconnect ({seconds}s left)',
   'streams.reconnectingHint':
     'Publisher disconnected — keeping relays alive while waiting to reconnect',
+  'streams.recordingBadge': 'REC',
+  'streams.recordingLimitBadge': 'Recording stopped',
+  'streams.recordingLimitTooltip': 'Recording capacity limit reached',
+  'streams.recordingErrorBadge': 'Recording failed',
+  'streams.recordingErrorTooltip': 'Could not write recording file',
+  'streams.recordingLimitHint':
+    'Local recording stopped: server size limit reached (RECORD_MAX_SIZE_MB / RECORD_MAX_TOTAL_GB). Recorded {size}.',
+  'streams.recordingErrorHint':
+    'Local recording failed: could not write the recording file. Check server logs and disk space/permissions.',
   'streams.preview': 'Preview',
   'streams.kick': 'Kick stream',
   'streams.relaysCount': 'Relays ({connected}/{total})',
@@ -427,6 +436,8 @@ export const en: Record<MessageKey, string> = {
   'targets.emptyKeysDesc':
     'Create a stream key to get your OBS server URL and key. Existing relay targets can then be applied to it.',
   'targets.toggleKeyAria': 'Enable or disable stream key "{name}"',
+  'targets.keyDvrBadge': 'DVR',
+  'targets.keyDvrTitle': 'Local FLV backup recording is enabled for this key',
   'targets.obsServerLabel': 'OBS server URL',
   'targets.streamKeyLabel': 'Stream key',
   'targets.showKeyAria': 'Show stream key',
@@ -590,6 +601,12 @@ export const en: Record<MessageKey, string> = {
   'targets.enableKeyTitle': 'Enable this stream key',
   'targets.enableKeyDesc': 'Disabling prevents publishing with this key.',
   'targets.enableKeyAria': 'Enable stream key',
+  'targets.recordKeyTitle': 'Local DVR recording',
+  'targets.recordKeyDesc':
+    'Save the raw stream as a local FLV backup file on the server while live (requires RECORD_ENABLED). Toggling while live applies immediately without disconnecting.',
+  'targets.recordKeyAria': 'Local DVR recording',
+  'targets.recordKeyServerDisabledHint':
+    'Server-side recording is currently turned off (RECORD_ENABLED=false). Your per-key setting is preserved and will take effect once enabled.',
   'targets.keySubmitCreate': 'Create key',
 
   // Targets confirm dialogs

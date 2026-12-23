@@ -19,6 +19,7 @@
 - **轉推錯誤分類與停損**：平台明確拒絕（串流碼錯誤、目標被封鎖或格式無效）等永久性錯誤會立刻停止重連並在介面標示原因；可重試錯誤才會退避重連，連續失敗達 `RELAY_MAX_RETRIES` 次後停止並標示「重試已達上限」，不會無止境地重試。
 - **直播中熱切換**：正在直播時也能直接開關目標、新增目標、套用到金鑰或強制重連，不必中斷 OBS 推流。
 - **推流端斷線緩衝（Grace Period）**：OBS 因網路瞬斷而斷線時，預設保留推流工作階段與所有平台轉推連線 `10` 秒（`INGEST_GRACE_PERIOD_SEC`）；時限內重新推流會接回同一個工作階段並自動對齊時間戳，不會重連下游平台。超過時限才關閉轉推、觸發告警並清除一次性串流碼。
+- **本地 FLV 備份錄影（DVR，選配）**：設 `RECORD_ENABLED=true` 後，每把推流金鑰（可在「轉推目標」頁逐把開關）的直播會直接寫成一個 FLV 檔備份，不做轉碼、不增加顯著 CPU 負擔；獨立佇列與背景 goroutine 寫檔，磁碟慢或滿時只丟錄影封包、絕不卡住推流與轉推。
 
 **加密與架構**
 
@@ -178,6 +179,16 @@ docker compose up -d --build
 | `ALERT_STALL_SEC` | `15` | 已連線的推流連續幾秒沒有影音封包就發出 `ingest.stalled` 告警；`0` 代表停用停滯監控 |
 | `ALERT_ALLOW_PRIVATE_NETWORKS` | `false` | 是否允許 webhook 網址（與 Telegram API）指向 loopback／私有／link-local 位址；僅供本機測試，正式環境請保持 `false` 以防 SSRF |
 
+### 錄影備份（DVR）
+
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `RECORD_ENABLED` | `false` | 是否啟用本地 FLV 備份錄影（全域總開關）；關閉時不論金鑰設定都不錄影 |
+| `RECORD_DIR` | `./data/recordings` | 錄影檔輸出目錄；檔名只含金鑰資料列 ID、UTC 開播時間與執行期 stream id，不含推流金鑰明文 |
+| `RECORD_MAX_SIZE_MB` | `0` | 單一錄影檔大小上限（MiB）；`0` 代表不限。達到上限時該場錄影收尾停止，串流狀態顯示 `limit_reached` |
+| `RECORD_MAX_TOTAL_GB` | `10` | 錄影目錄總容量上限（GiB）；`0` 代表不限。達到上限時停止錄影（`limit_reached`） |
+| `RECORD_RETENTION_DAYS` | `0` | 自動刪除超過天數的 `.flv` 錄影檔（啟動時與每小時清理）；`0` 代表永久保留 |
+
 ## 建置與開發
 
 ### 需求版本
@@ -253,6 +264,17 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 </details>
 
 <details>
+<summary>本地 FLV 備份錄影（DVR）</summary>
+
+- 全域總開關是 `RECORD_ENABLED`（預設 `false`）；開啟後每把推流金鑰預設錄影，可在推流金鑰的編輯視窗逐把開關（`record_enabled`），直播中切換會立即開始／收尾當場錄影。
+- 錄影直接寫入 FLV 容器（Header、onMetaData、Sequence Headers、連續 Tag），開錄時若已錯過關鍵影格會先等下一顆關鍵影格才寫入影像；推流端在斷線緩衝期間重連接回時，同一場錄影會持續、時間戳保持單調遞增，不會切成兩個檔。
+- 寫檔由每場錄影獨立的 goroutine 與有界佇列（512 個封包）負責；佇列滿載時只會丟棄錄影封包並在收尾 log 記錄，RTMP 入站、預覽與轉推完全不受影響。
+- 推流正常結束、管理員踢流、斷線緩衝逾時或伺服器優雅關閉時都會 flush 並關閉檔案；大小上限（`RECORD_MAX_SIZE_MB`／`RECORD_MAX_TOTAL_GB`）達到時收尾目前檔案並記錄 `limit_reached`，WebUI 的活躍串流頁會標示錄影狀態與容量上限警告。
+- 超過 `RECORD_RETENTION_DAYS` 的錄影檔會在啟動與每小時自動清除；`RECORD_DIR` 內的檔案請視為備份資料，自行搭配磁碟監控。
+
+</details>
+
+<details>
 <summary>Webhook 告警與轉推重連策略</summary>
 
 - 事件：`ingest.disconnected`（推流非預期斷線，例如網路中斷或編碼器崩潰；推流端正常結束推流（`FCUnpublish`）、管理員踢流、金鑰輪替、停用帳號、重複推流取代與伺服器關閉都不會觸發）、`ingest.stalled`（推流仍在線但沒有影音封包）、`relay.disconnected`（轉推連線中斷）、`relay.retry_exhausted`（永久性錯誤或連續失敗達 `RELAY_MAX_RETRIES` 後停止重連）、`tls.reload_failed`（RTMPS 憑證載入或熱重載失敗）與 `webhook.test`（測試通知，不受事件訂閱與冷卻限制）。
@@ -283,7 +305,8 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 | `internal/auth/` | JWT、bcrypt 與 RBAC 權限中介層 |
 | `internal/rtmp/` | 純 Go RTMP／RTMPS 引擎（握手、Chunk、AMF0、Hub、Client、轉推管理、錯誤分類、憑證熱載入） |
 | `internal/alert/` | 告警管理：有界佇列、冷卻、Generic／Discord／Telegram 格式化與 SSRF 安全 HTTP 客戶端 |
-| `internal/flv/` | HTTP-FLV 即時封裝 |
+| `internal/flv/` | HTTP-FLV 即時封裝，提供 FLV Header／Tag 編碼給錄影使用 |
+| `internal/record/` | 本地 FLV 備份錄影（DVR）：非阻塞佇列、單場 goroutine、容量上限與過期清理 |
 | `internal/api/` | REST API、WebSocket、存取日誌與靜態檔服務（前端 `dist` 由 `go:embed` 嵌入） |
 | `web/` | Svelte 5 + Vite + Tailwind CSS v4 前端原始碼 |
 | `deploy/` | `Caddyfile.example`、`rtmp-relay.service`、`env.example` |
@@ -299,6 +322,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - **認證、API 與設定**：JWT／bcrypt／RBAC、Passkey 完整流程（註冊、登入、防重放、限流、上限、RP ID）、帳號停用踢流、推流金鑰與轉推權限／密鑰遮罩、一次性串流與多金鑰共用清除規則、存取日誌與遮罩、WebSocket 統計與使用者過濾、RTMPS 啟用時自動停用明文 RTMP 的設定判斷。
 - **告警與轉推錯誤處理**：Generic／Discord／Telegram 格式與 HMAC 簽章、冷卻與佇列滿載丟棄、SSRF 位址檢查、測試通知、告警事件組裝與去重、非預期斷線與主動停止的區分、停滯監控與恢復、永久性錯誤立即停止、重試上限與一次性串流提示、錯誤訊息敏感資料去除、Webhook CRUD API 與遮罩。
 - **斷線緩衝（Grace Period）**：Hub 狀態機（live／reconnecting／結束）、時限內重連接回同一工作階段且不重建轉推 worker、時間戳不倒退（轉推跨 epoch 單調遞增、HTTP-FLV 於 epoch 切換時正常結束讓播放器重連）、重連時更新推流來源位址與標題、超過時限關閉訂閱與轉推並清除一次性串流碼、緩衝期間踢流立即原子收尾（含伺服器關閉時一併收尾緩衝串流並拒絕晚到的推流）、重連與踢流競態不會留下殭屍推流、停滯監控不誤報。
+- **本地 FLV 備份錄影（DVR）**：預設關閉；輸出檔案含有效 FLV Header、metadata、Sequence Headers 與連續 Tag、檔名不含推流金鑰、跨斷線緩衝重連時間戳單調、mid-GOP 開錄等待關鍵影格、單檔與總容量上限停止錄影並標示 `limit_reached`、慢速磁碟佇列滿載時丟棄錄影封包而不阻塞 Hub 廣播、過期檔案清理、推流結束與優雅關閉時 flush 收尾、逐把金鑰開關與直播中熱切換、API `recording` 狀態與 `record_enabled` 欄位。
 
 ## CI
 
