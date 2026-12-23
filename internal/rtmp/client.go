@@ -219,7 +219,7 @@ func PublishWithOptions(ctx context.Context, rawURL string, timeout time.Duratio
 	}
 	target, err := parsePublishURL(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("rtmp: %w", err)
+		return nil, &InvalidTargetError{Err: err}
 	}
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	var conn net.Conn
@@ -317,7 +317,7 @@ func dialResolved(ctx context.Context, dialer *net.Dialer, target *publishTarget
 func resolveTargetIPs(ctx context.Context, host string) ([]net.IP, error) {
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
 		if IsBlockedRelayIP(ip) {
-			return nil, fmt.Errorf("refusing to connect to private or loopback address %s", host)
+			return nil, &BlockedAddressError{Reason: fmt.Sprintf("refusing to connect to private or loopback address %s", host)}
 		}
 		return []net.IP{ip}, nil
 	}
@@ -336,7 +336,7 @@ func resolveTargetIPs(ctx context.Context, host string) ([]net.IP, error) {
 	}
 	if len(out) == 0 {
 		if blocked {
-			return nil, fmt.Errorf("host %s resolves only to private or loopback addresses", host)
+			return nil, &BlockedAddressError{Reason: fmt.Sprintf("host %s resolves only to private or loopback addresses", host)}
 		}
 		return nil, fmt.Errorf("host %s has no usable address", host)
 	}
@@ -419,7 +419,11 @@ func (c *Client) negotiate() error {
 	if err := c.sendCommand(0, "connect", float64(1), connectObj); err != nil {
 		return fmt.Errorf("rtmp: send connect: %w", err)
 	}
-	if _, err := c.waitResult(1); err != nil {
+	if _, err := c.waitResult(1, "connect"); err != nil {
+		var rej *PublishRejectedError
+		if errors.As(err, &rej) {
+			return err
+		}
 		return fmt.Errorf("rtmp: connect: %w", err)
 	}
 
@@ -433,8 +437,12 @@ func (c *Client) negotiate() error {
 	if err := c.sendCommand(0, "createStream", float64(4), nil); err != nil {
 		return fmt.Errorf("rtmp: send createStream: %w", err)
 	}
-	resVals, err := c.waitResult(4)
+	resVals, err := c.waitResult(4, "createStream")
 	if err != nil {
+		var rej *PublishRejectedError
+		if errors.As(err, &rej) {
+			return err
+		}
 		return fmt.Errorf("rtmp: createStream: %w", err)
 	}
 	streamID := uint32(0)
@@ -481,22 +489,24 @@ func (c *Client) negotiate() error {
 		name, _ := vals[0].(string)
 		switch name {
 		case "_error":
-			return fmt.Errorf("rtmp: publish error: %s", describeStatus(vals))
+			_, code, desc := parseOnStatus(vals)
+			return &PublishRejectedError{Stage: "publish", Code: code, Description: desc}
 		case "onStatus":
 			level, code, desc := parseOnStatus(vals)
 			if code == "NetStream.Publish.Start" && level != "error" {
 				return nil
 			}
 			if level == "error" || strings.Contains(code, "BadName") || strings.Contains(code, "Rejected") {
-				return fmt.Errorf("rtmp: publish rejected: %s (%s)", code, desc)
+				return &PublishRejectedError{Stage: "publish", Code: code, Description: desc}
 			}
 		}
 	}
 }
 
 // waitResult reads messages until a _result with the wanted transaction id (or
-// an _error) arrives, answering pings along the way.
-func (c *Client) waitResult(tid float64) ([]any, error) {
+// an _error / rejecting onStatus) arrives, answering pings along the way.
+// Rejections are returned as *PublishRejectedError tagged with stage.
+func (c *Client) waitResult(tid float64, stage string) ([]any, error) {
 	for {
 		msg, err := c.cr.ReadMessage()
 		if err != nil {
@@ -527,7 +537,15 @@ func (c *Client) waitResult(tid float64) ([]any, error) {
 			}
 		case "_error":
 			if msgTID == tid {
-				return nil, fmt.Errorf("server returned _error: %s", describeStatus(vals))
+				_, code, desc := parseOnStatus(vals)
+				return nil, &PublishRejectedError{Stage: stage, Code: code, Description: desc}
+			}
+		case "onStatus":
+			// Some servers signal connection-level rejection with onStatus
+			// instead of an _error result.
+			level, code, desc := parseOnStatus(vals)
+			if level == "error" || strings.Contains(code, "Rejected") || strings.Contains(code, "Failed") || strings.Contains(code, "Invalid") {
+				return nil, &PublishRejectedError{Stage: stage, Code: code, Description: desc}
 			}
 		}
 	}

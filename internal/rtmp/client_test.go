@@ -441,3 +441,61 @@ func TestPublishStartEOFError(t *testing.T) {
 func itoaPort(p int) string {
 	return big.NewInt(int64(p)).String()
 }
+
+// TestPublishEndIntentionalFlag verifies the flags the ingest lifecycle uses to
+// decide whether a publish end was expected: a clean FCUnpublish is intentional
+// (no alert), while dropping the TCP connection is not (alert).
+func TestPublishEndIntentionalFlag(t *testing.T) {
+	hub := NewHub()
+	srv := NewServer(hub)
+	started := make(chan *Stream, 4)
+	ended := make(chan *Stream, 4)
+	srv.Authorize = func(ctx context.Context, app, key string) (*PublishCredentials, error) {
+		return &PublishCredentials{StreamKeyID: 1, UserID: 1, Username: "u", Allowed: true}, nil
+	}
+	srv.OnPublishStart = func(s *Stream) { started <- s }
+	srv.OnPublishEnd = func(s *Stream) { ended <- s }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { srv.Close(); hub.KickAll() })
+
+	url := "rtmp://127.0.0.1:" + itoaPort(ln.Addr().(*net.TCPAddr).Port) + "/live/key"
+	publish := func() *Client {
+		t.Helper()
+		c, err := PublishWithOptions(context.Background(), url, 3*time.Second, PublishOptions{AllowPrivateNetworks: true})
+		if err != nil {
+			t.Fatalf("PublishWithOptions: %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not start the published stream")
+		}
+		return c
+	}
+	waitEnd := func() *Stream {
+		t.Helper()
+		select {
+		case s := <-ended:
+			return s
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not report the publish end")
+			return nil
+		}
+	}
+
+	clean := publish()
+	_ = clean.Close() // sends FCUnpublish/deleteStream first
+	if s := waitEnd(); !s.IntentionalStop() {
+		t.Fatal("clean FCUnpublish should mark the stream as an intentional stop")
+	}
+
+	abrupt := publish()
+	_ = abrupt.conn.Close() // no FCUnpublish: simulates a network drop
+	if s := waitEnd(); s.IntentionalStop() {
+		t.Fatal("abrupt disconnect must not be marked as an intentional stop")
+	}
+}

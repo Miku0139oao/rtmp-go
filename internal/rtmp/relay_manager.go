@@ -26,8 +26,34 @@ const (
 	defaultRelayBaseBackoff = time.Second
 	defaultRelayMaxBackoff  = 10 * time.Second
 	defaultRelayDialTimeout = 10 * time.Second
+	defaultRelayMaxRetries  = 10
 	sessionSubBuffer        = 1024
 )
+
+// Relay lifecycle event kinds delivered through RelayManagerOptions.OnEvent.
+const (
+	RelayEventDisconnected   = "relay.disconnected"
+	RelayEventRetryExhausted = "relay.retry_exhausted"
+)
+
+// RelayEvent describes a relay lifecycle transition worth alerting on. Error
+// is already sanitized and never contains the target's stream secret.
+type RelayEvent struct {
+	Kind                string
+	TargetID            int64
+	StreamKeyID         int64
+	StreamKeyTitle      string
+	Username            string
+	Platform            string
+	Name                string
+	Error               string
+	ErrorClass          string
+	RetryExhausted      bool
+	ConsecutiveFailures int
+	ReconnectCount      uint64
+	IsOneTime           bool
+	OccurredAt          time.Time
+}
 
 // RelayTargetConfig is the immutable config of one relay destination.
 type RelayTargetConfig struct {
@@ -38,6 +64,7 @@ type RelayTargetConfig struct {
 	RTMPURL      string
 	StreamSecret string
 	Enabled      bool
+	IsOneTime    bool
 }
 
 // RelayRuntime is a point-in-time status snapshot of one relay worker.
@@ -47,6 +74,12 @@ type RelayRuntime struct {
 	DroppedFrames  uint64
 	ReconnectCount uint64
 	LastError      string
+	// ErrorClass classifies LastError: "" (no error), RelayErrorClassRetryable
+	// or RelayErrorClassPermanent.
+	ErrorClass string
+	// RetryExhausted is true when the worker gave up automatic reconnection and
+	// stays in state "error" until it is force-restarted or retargeted.
+	RetryExhausted bool
 	BytesSent      uint64
 	QueueLen       int
 }
@@ -60,6 +93,14 @@ type RelayManagerOptions struct {
 	// AllowPrivateNetworks permits relay targets on loopback/private/link-local
 	// addresses. Off by default so non-admin users cannot use relays for SSRF.
 	AllowPrivateNetworks bool
+	// MaxRetries is the maximum number of consecutive failed connect attempts
+	// before a worker stops reconnecting and stays in the error state. Zero
+	// uses the default (10); negative values mean unlimited retries.
+	MaxRetries int
+	// OnEvent, when set, is called from relay worker goroutines for
+	// relay.disconnected and relay.retry_exhausted events. It must be fast and
+	// must never block (the alert manager enqueues onto a bounded queue).
+	OnEvent func(RelayEvent)
 }
 
 func (o RelayManagerOptions) withDefaults() RelayManagerOptions {
@@ -77,6 +118,9 @@ func (o RelayManagerOptions) withDefaults() RelayManagerOptions {
 	}
 	if o.DialTimeout <= 0 {
 		o.DialTimeout = defaultRelayDialTimeout
+	}
+	if o.MaxRetries == 0 {
+		o.MaxRetries = defaultRelayMaxRetries
 	}
 	return o
 }
@@ -444,10 +488,12 @@ type relayWorker struct {
 	// from. It is only touched by enqueue (the session's dispatch goroutine).
 	awaitingKey bool
 
-	stateMu   sync.RWMutex
-	state     string
-	lastError string
-	connected bool
+	stateMu        sync.RWMutex
+	state          string
+	lastError      string
+	errorClass     string
+	retryExhausted bool
+	connected      bool
 
 	dropped        atomic.Uint64
 	reconnectCount atomic.Uint64
@@ -614,18 +660,32 @@ func (w *relayWorker) nextPacket(clientDone <-chan struct{}) (Packet, bool) {
 	}
 }
 
-func (w *relayWorker) setState(state, lastErr string) {
+func (w *relayWorker) setConnected() {
+	w.stateMu.Lock()
+	w.state = RelayStateConnected
+	w.lastError = ""
+	w.errorClass = ""
+	w.retryExhausted = false
+	w.stateMu.Unlock()
+}
+
+func (w *relayWorker) setConnecting() {
+	w.stateMu.Lock()
+	w.state = RelayStateConnecting
+	w.lastError = ""
+	w.errorClass = ""
+	w.retryExhausted = false
+	w.stateMu.Unlock()
+}
+
+// setFailure records a failed attempt or a lost connection. msg must already be
+// sanitized (see SanitizeErrorText).
+func (w *relayWorker) setFailure(state, class, msg string, exhausted bool) {
 	w.stateMu.Lock()
 	w.state = state
-	if lastErr != "" {
-		w.lastError = lastErr
-	}
-	if state == RelayStateConnected {
-		w.lastError = ""
-	}
-	if state == RelayStateConnecting {
-		w.lastError = ""
-	}
+	w.lastError = msg
+	w.errorClass = class
+	w.retryExhausted = exhausted
 	w.stateMu.Unlock()
 }
 
@@ -633,6 +693,8 @@ func (w *relayWorker) status() RelayRuntime {
 	w.stateMu.RLock()
 	state := w.state
 	lastErr := w.lastError
+	errorClass := w.errorClass
+	exhausted := w.retryExhausted
 	w.stateMu.RUnlock()
 	w.mu.Lock()
 	qlen := len(w.queue)
@@ -642,9 +704,40 @@ func (w *relayWorker) status() RelayRuntime {
 		DroppedFrames:  w.dropped.Load(),
 		ReconnectCount: w.reconnectCount.Load(),
 		LastError:      lastErr,
+		ErrorClass:     errorClass,
+		RetryExhausted: exhausted,
 		BytesSent:      w.bytesSent.Load(),
 		QueueLen:       qlen,
 	}
+}
+
+// emit delivers a relay lifecycle event to the manager's alert sink, if any.
+// It is called from the worker goroutine and must stay non-blocking.
+func (w *relayWorker) emit(kind, errMsg, class string, exhausted bool, consecutive int) {
+	mgr := w.session.mgr
+	if mgr == nil || mgr.opts.OnEvent == nil {
+		return
+	}
+	cfg := w.config()
+	ev := RelayEvent{
+		Kind:                kind,
+		TargetID:            cfg.ID,
+		StreamKeyID:         cfg.StreamKeyID,
+		Platform:            cfg.Platform,
+		Name:                cfg.Name,
+		Error:               errMsg,
+		ErrorClass:          class,
+		RetryExhausted:      exhausted,
+		ConsecutiveFailures: consecutive,
+		ReconnectCount:      w.reconnectCount.Load(),
+		IsOneTime:           cfg.IsOneTime,
+		OccurredAt:          time.Now().UTC(),
+	}
+	if s := w.session.stream; s != nil {
+		ev.StreamKeyTitle = s.Info.Title
+		ev.Username = s.Info.Username
+	}
+	mgr.opts.OnEvent(ev)
 }
 
 func (w *relayWorker) sleep(d time.Duration) bool {
@@ -681,8 +774,15 @@ func (w *relayWorker) connect() (*Client, error) {
 	return c, nil
 }
 
+// run keeps the relay connection alive: transient failures (dial/TCP/TLS
+// errors, timeouts, DNS errors, EOF, dropped connections) are retried with
+// exponential backoff up to MaxRetries consecutive failed connect attempts;
+// permanent errors (invalid URL, SSRF-blocked address, explicit platform
+// rejection) stop the worker immediately. In both cases the worker ends in the
+// "error" state with RetryExhausted set until it is force-restarted.
 func (w *relayWorker) run() {
 	backoff := w.opts.BaseBackoff
+	failures := 0 // consecutive failed connect attempts since the last successful connect
 	firstAttempt := true
 	for {
 		if w.stopped() {
@@ -690,24 +790,31 @@ func (w *relayWorker) run() {
 		}
 		cfg := w.config()
 		if firstAttempt {
-			w.setState(RelayStateConnecting, "")
-		} else {
-			w.setState(RelayStateReconnecting, "")
+			w.setConnecting()
 		}
 		client, err := w.connect()
 		if err != nil {
 			if w.stopped() {
 				return
 			}
-			var perm *permanentRelayError
-			if errors.As(err, &perm) {
-				w.setState(RelayStateError, err.Error())
-				log.Printf("relay: target %d (%s): permanent error: %v", cfg.ID, cfg.Name, err)
+			class := RelayErrorClass(err)
+			msg := SanitizeErrorText(err.Error(), cfg.StreamSecret)
+			log.Printf("relay: target %d (%s): connect failed (%s): %s", cfg.ID, cfg.Name, class, msg)
+			if class == RelayErrorClassPermanent {
+				w.setFailure(RelayStateError, class, msg, true)
+				w.emit(RelayEventRetryExhausted, msg, class, true, failures)
 				return
 			}
 			firstAttempt = false
-			w.setState(RelayStateReconnecting, err.Error())
+			failures++
 			w.reconnectCount.Add(1)
+			if w.opts.MaxRetries > 0 && failures >= w.opts.MaxRetries {
+				w.setFailure(RelayStateError, class, msg, true)
+				log.Printf("relay: target %d (%s): giving up after %d consecutive failed attempts", cfg.ID, cfg.Name, failures)
+				w.emit(RelayEventRetryExhausted, msg, class, true, failures)
+				return
+			}
+			w.setFailure(RelayStateReconnecting, class, msg, false)
 			if !w.sleep(backoff) {
 				return
 			}
@@ -721,8 +828,9 @@ func (w *relayWorker) run() {
 			return
 		}
 		firstAttempt = false
+		failures = 0
 		backoff = w.opts.BaseBackoff
-		w.setState(RelayStateConnected, "")
+		w.setConnected()
 
 		pumpErr := w.pump(client)
 		client.Close()
@@ -732,8 +840,17 @@ func (w *relayWorker) run() {
 		if pumpErr == nil {
 			pumpErr = errors.New("connection closed")
 		}
-		w.setState(RelayStateReconnecting, pumpErr.Error())
+		class := RelayErrorClass(pumpErr)
+		msg := SanitizeErrorText(pumpErr.Error(), cfg.StreamSecret)
 		w.reconnectCount.Add(1)
+		log.Printf("relay: target %d (%s): connection lost (%s): %s", cfg.ID, cfg.Name, class, msg)
+		w.emit(RelayEventDisconnected, msg, class, false, 0)
+		if class == RelayErrorClassPermanent {
+			w.setFailure(RelayStateError, class, msg, true)
+			w.emit(RelayEventRetryExhausted, msg, class, true, 0)
+			return
+		}
+		w.setFailure(RelayStateReconnecting, class, msg, false)
 		if !w.sleep(backoff) {
 			return
 		}

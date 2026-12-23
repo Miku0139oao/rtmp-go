@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"rtmp-relay/internal/alert"
 	"rtmp-relay/internal/auth"
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/flv"
@@ -47,6 +48,11 @@ type Options struct {
 	// ingest lifecycle still consumes them when that broadcast ends. When nil,
 	// mid-broadcast bindings are not tracked for cleanup.
 	LiveOneTimeTracker LiveOneTimeTracker
+	// Alerts, when set, delivers test notifications for admin webhooks.
+	Alerts *alert.Manager
+	// AlertAllowPrivateNetworks lets webhook URLs point at loopback/private
+	// addresses (off by default; SSRF protection, only for tests).
+	AlertAllowPrivateNetworks bool
 }
 
 // LiveOneTimeTracker records a one-time relay secret that became active on an
@@ -126,6 +132,10 @@ type Router struct {
 	bcryptSem     chan struct{}
 	keyLocks      *StreamKeyLocker
 	oneTimeTrack  LiveOneTimeTracker
+	alerts        *alert.Manager
+	// webhookMu serialises alert webhook mutations (read-modify-write updates,
+	// the webhook count limit and deletes).
+	webhookMu sync.Mutex
 	// relayMu serialises every relay target / binding mutation so that shared
 	// target edits and binding changes never interleave with each other's
 	// SyncTargets calls. Key stripes (keyLocks) are taken after relayMu when
@@ -160,6 +170,7 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		bcryptSem:    make(chan struct{}, bcryptConcurrency),
 		keyLocks:     keyLocker,
 		oneTimeTrack: opts.LiveOneTimeTracker,
+		alerts:       opts.Alerts,
 	}
 	rt.routes()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -223,6 +234,12 @@ func (rt *Router) routes() {
 	m.Handle("DELETE /api/v1/auth/passkeys/{id}", rt.protect(rt.handleDeletePasskey))
 	m.Handle("GET /api/v1/server-info", rt.protect(rt.handleServerInfo))
 	m.Handle("GET /api/v1/access-log", rt.admin(rt.handleAccessLog))
+
+	m.Handle("GET /api/v1/webhooks", rt.admin(rt.handleListWebhooks))
+	m.Handle("POST /api/v1/webhooks", rt.admin(rt.handleCreateWebhook))
+	m.Handle("PUT /api/v1/webhooks/{id}", rt.admin(rt.handleUpdateWebhook))
+	m.Handle("DELETE /api/v1/webhooks/{id}", rt.admin(rt.handleDeleteWebhook))
+	m.Handle("POST /api/v1/webhooks/{id}/test", rt.admin(rt.handleTestWebhook))
 
 	m.Handle("GET /api/v1/streams", rt.protect(rt.handleListStreams))
 	m.Handle("DELETE /api/v1/streams/{id}", rt.protect(rt.handleKickStream))
@@ -457,6 +474,7 @@ func (rt *Router) syncRelays(streamKeyID int64) {
 			RTMPURL:      t.RTMPURL,
 			StreamSecret: t.StreamSecret,
 			Enabled:      t.IsEnabled,
+			IsOneTime:    t.IsOneTime,
 		})
 	}
 	rt.relays.SyncTargets(streamKeyID, cfgs)

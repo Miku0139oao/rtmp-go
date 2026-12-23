@@ -28,6 +28,19 @@ type Config struct {
 	// RelayAllowPrivateNetworks permits relay targets on loopback/private
 	// addresses (disabled by default as SSRF protection for non-admin users).
 	RelayAllowPrivateNetworks bool
+	// RelayMaxRetries is the maximum number of consecutive failed connect
+	// attempts before a relay worker stops reconnecting (0 = unlimited).
+	RelayMaxRetries int
+
+	// AlertCooldownSec suppresses repeated webhook notifications for the same
+	// (webhook, event, target) within this many seconds.
+	AlertCooldownSec int
+	// AlertStallSec is how many seconds without audio/video packets trigger an
+	// ingest.stalled alert (0 disables stall detection).
+	AlertStallSec int
+	// AlertAllowPrivateNetworks permits webhook URLs on loopback/private
+	// addresses (off by default as SSRF protection; only for tests).
+	AlertAllowPrivateNetworks bool
 
 	JWTSecret          string
 	JWTSecretGenerated bool
@@ -53,6 +66,10 @@ func Load() *Config {
 		DBPath:             env("DB_PATH", "./data/rtmp-relay.db"),
 
 		RelayAllowPrivateNetworks: envBool("RELAY_ALLOW_PRIVATE_NETWORKS", false),
+		RelayMaxRetries:           envIntInRange("RELAY_MAX_RETRIES", 10, 0, 100000),
+		AlertCooldownSec:          envIntInRange("ALERT_COOLDOWN_SEC", 60, 0, 86400),
+		AlertStallSec:             envIntInRange("ALERT_STALL_SEC", 15, 0, 86400),
+		AlertAllowPrivateNetworks: envBool("ALERT_ALLOW_PRIVATE_NETWORKS", false),
 		JWTSecret:                 strings.TrimSpace(os.Getenv("JWT_SECRET")),
 		AdminUsername:             env("ADMIN_USERNAME", "admin"),
 		AdminPassword:             strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")),
@@ -106,6 +123,21 @@ func envBool(key string, def bool) bool {
 		return def
 	}
 	return b
+}
+
+// envIntInRange reads a non-negative integer in [min, max]; invalid or
+// out-of-range values fall back to def with a log line.
+func envIntInRange(key string, def, min, max int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < min || n > max {
+		log.Printf("config: invalid %s=%q, using default %d", key, v, def)
+		return def
+	}
+	return n
 }
 
 func envInt(key string, def int) int {

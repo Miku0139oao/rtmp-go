@@ -584,8 +584,9 @@ DELETE FROM relay_targets WHERE id = 12;
 	}
 	defer d.Close()
 	var version int
-	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 5 {
-		t.Fatalf("user_version = %d err=%v, want 5", version, err)
+	wantVersion := len(migrations)
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != wantVersion {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, wantVersion)
 	}
 
 	yt, err := d.GetRelayTarget(ctx, 10)

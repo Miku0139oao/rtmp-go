@@ -16,6 +16,7 @@
 - **一次推流，同步轉推多平台**：支援 `douyin`、`bilibili`、`youtube`、`twitch`、`facebook` 與 `custom`，出站同時支援 `rtmp://` 與 `rtmps://`。
 - **原畫質直通，省 CPU 資源**：伺服器不做轉碼，直接轉發原始影音封包（passthrough）。請在 OBS 統一輸出各平台相容的碼率，建議 `1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps`。
 - **單一平台不穩不拖累全局**：每個轉推目標各自使用非阻塞轉發與丟幀保護（佇列滿載時優先丟棄非關鍵影格），並搭配 GOP Cache（保存從關鍵影格起的影音資料，讓剛連上的預覽或重連後的平台能更快取得可解碼畫面）。目標斷線時會以指數退避（`1s → 2s → 4s → 8s → 10s`）自動重連。
+- **轉推錯誤分類與停損**：平台明確拒絕（串流碼錯誤、目標被封鎖或格式無效）等永久性錯誤會立刻停止重連並在介面標示原因；可重試錯誤才會退避重連，連續失敗達 `RELAY_MAX_RETRIES` 次後停止並標示「重試已達上限」，不會無止境地重試。
 - **直播中熱切換**：正在直播時也能直接開關目標、新增目標、套用到金鑰或強制重連，不必中斷 OBS 推流。
 
 **加密與架構**
@@ -25,11 +26,12 @@
 
 **WebUI 與管理**
 
-- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）與帳號管理（管理員）。
+- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）、告警通知（管理員）與帳號管理（管理員）。
 - **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。
 - **HTTP-FLV 即時預覽與即時統計**：透過 `mpegts.js` 直接在瀏覽器看直播畫面，並以 WebSocket 每秒更新頻寬、推流與各轉推目標狀態。
 - **Passkey 登入與權限區隔**：內建 JWT + HttpOnly Cookie、bcrypt 雜湊、Admin／User 角色管理，以及 Passkey（WebAuthn，用指紋、Face ID 或硬體金鑰免密碼登入）。推流金鑰可隨時重新生成（格式為 `sk_` 加 24 位小寫十六進位字元）。
 - **存取日誌與延遲統計（管理員）**：記錄最近的 API、靜態資源、HTTP-FLV 與 WebSocket 請求（記憶體保留最近 500 筆，重啟清空），並計算近 5 分鐘 API 延遲的 p50／p95／p99；推流金鑰與 `?token=` 會自動遮罩。
+- **Webhook 主動告警（管理員）**：在「告警通知」頁設定 Generic（附 HMAC-SHA256 簽章）、Discord 或 Telegram webhook，事件涵蓋推流異常斷線／停滯、轉推斷線與停止重連、RTMPS 憑證載入失敗；同一事件有冷卻時間避免重複洗版，並可逐一發送測試通知確認設定。
 
 ## 快速開始（本機試跑）
 
@@ -164,6 +166,15 @@ docker compose up -d --build
 | 變數 | 預設值 | 說明 |
 |---|---|---|
 | `RELAY_ALLOW_PRIVATE_NETWORKS` | `false` | 是否允許轉推目標指向 loopback／私有／link-local 位址；僅供本機測試，正式環境請保持 `false` 以防 SSRF（伺服器端請求偽造） |
+| `RELAY_MAX_RETRIES` | `10` | 可重試錯誤連續失敗幾次後停止重連並進入 `error` 狀態；`0` 代表不限次數。永久性錯誤一律立即停止，不受此值影響 |
+
+### 告警（Webhook）
+
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `ALERT_COOLDOWN_SEC` | `60` | 同一條告警（同 webhook + 事件 + 對象）的最短發送間隔秒數；`0` 代表關閉冷卻 |
+| `ALERT_STALL_SEC` | `15` | 已連線的推流連續幾秒沒有影音封包就發出 `ingest.stalled` 告警；`0` 代表停用停滯監控 |
+| `ALERT_ALLOW_PRIVATE_NETWORKS` | `false` | 是否允許 webhook 網址（與 Telegram API）指向 loopback／私有／link-local 位址；僅供本機測試，正式環境請保持 `false` 以防 SSRF |
 
 ## 建置與開發
 
@@ -229,6 +240,17 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 </details>
 
 <details>
+<summary>Webhook 告警與轉推重連策略</summary>
+
+- 事件：`ingest.disconnected`（推流非預期斷線，例如網路中斷或編碼器崩潰；推流端正常結束推流（`FCUnpublish`）、管理員踢流、金鑰輪替、停用帳號、重複推流取代與伺服器關閉都不會觸發）、`ingest.stalled`（推流仍在線但沒有影音封包）、`relay.disconnected`（轉推連線中斷）、`relay.retry_exhausted`（永久性錯誤或連續失敗達 `RELAY_MAX_RETRIES` 後停止重連）、`tls.reload_failed`（RTMPS 憑證載入或熱重載失敗）與 `webhook.test`（測試通知，不受事件訂閱與冷卻限制）。
+- Generic webhook 以 JSON POST 送出，標頭帶 `X-RTMP-Relay-Event` 與 `X-RTMP-Relay-Signature: sha256=<HMAC-SHA256(body, secret)>`（未設定密鑰時不帶簽章標頭）；Discord 與 Telegram 會轉成各自的訊息格式。
+- 告警內容已去除推流金鑰、轉推密鑰與網址中的敏感片段；API 回應只顯示遮罩後的 URL、密鑰與 Bot Token，編輯時留空即保留原值。
+- 出站請求在解析 DNS 後檢查實際 IP，預設阻擋 loopback／私有／link-local 位址（含重新導向的每一跳），避免 webhook 成為 SSRF 跳板。
+- 轉推錯誤分類：平台 `onStatus` 拒絕（例如 `NetStream.Publish.BadName`）、目標位址被封鎖或網址格式無效屬於永久性錯誤，立刻停止重連；連線被拒、逾時、中途斷線等屬於可重試錯誤，以指數退避重連。詳細欄位見 [`docs/API.md`](docs/API.md)。
+
+</details>
+
+<details>
 <summary>安全機制</summary>
 
 - 登入失敗過多會暫時鎖定（回傳 `429` 與 `Retry-After`，並限制 bcrypt 併發數量）；Passkey 登入失敗依 IP 計數。
@@ -242,11 +264,12 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 
 | 路徑 | 說明 |
 |---|---|
-| `cmd/server/` | 程式入口：資料庫、RTMP／RTMPS 監聽、HTTP 服務、優雅關閉與一次性串流生命週期 |
+| `cmd/server/` | 程式入口：資料庫、RTMP／RTMPS 監聽、HTTP 服務、優雅關閉、一次性串流生命週期、停滯監控與告警事件組裝 |
 | `internal/config/` | 環境變數讀取與預設值 |
 | `internal/db/` | 純 Go SQLite（`modernc.org/sqlite`）Schema 與 Migration |
 | `internal/auth/` | JWT、bcrypt 與 RBAC 權限中介層 |
-| `internal/rtmp/` | 純 Go RTMP／RTMPS 引擎（握手、Chunk、AMF0、Hub、Client、轉推管理、憑證熱載入） |
+| `internal/rtmp/` | 純 Go RTMP／RTMPS 引擎（握手、Chunk、AMF0、Hub、Client、轉推管理、錯誤分類、憑證熱載入） |
+| `internal/alert/` | 告警管理：有界佇列、冷卻、Generic／Discord／Telegram 格式化與 SSRF 安全 HTTP 客戶端 |
 | `internal/flv/` | HTTP-FLV 即時封裝 |
 | `internal/api/` | REST API、WebSocket、存取日誌與靜態檔服務（前端 `dist` 由 `go:embed` 嵌入） |
 | `web/` | Svelte 5 + Vite + Tailwind CSS v4 前端原始碼 |
@@ -261,6 +284,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - **協定與串流引擎**：AMF0 編解碼、Chunk Stream 分段與重組、握手、時間戳處理、`CertReloader` 憑證熱載入與併發、Hub 非阻塞轉發與 GOP Cache、重複推流踢舊連線、轉推佇列丟幀策略、HTTP-FLV 封裝。
 - **本地雙埠模擬轉推**：主推流同步轉推到兩個模擬平台，驗證單一平台斷線後自動重連並補發 Sequence Headers（不影響主推流與另一平台），以及直播中熱新增、熱停用與強制重連。
 - **認證、API 與設定**：JWT／bcrypt／RBAC、Passkey 完整流程（註冊、登入、防重放、限流、上限、RP ID）、帳號停用踢流、推流金鑰與轉推權限／密鑰遮罩、一次性串流與多金鑰共用清除規則、存取日誌與遮罩、WebSocket 統計與使用者過濾、RTMPS 啟用時自動停用明文 RTMP 的設定判斷。
+- **告警與轉推錯誤處理**：Generic／Discord／Telegram 格式與 HMAC 簽章、冷卻與佇列滿載丟棄、SSRF 位址檢查、測試通知、告警事件組裝與去重、非預期斷線與主動停止的區分、停滯監控與恢復、永久性錯誤立即停止、重試上限與一次性串流提示、錯誤訊息敏感資料去除、Webhook CRUD API 與遮罩。
 
 ## CI
 

@@ -155,6 +155,23 @@ DROP TABLE relay_targets_old;
 CREATE INDEX IF NOT EXISTS idx_relay_targets_user_id ON relay_targets(user_id);
 CREATE INDEX IF NOT EXISTS idx_stream_key_relays_relay_target_id ON stream_key_relays(relay_target_id);
 `,
+	// v6: outbound alert webhooks (admin-managed). Credentials (url, secret,
+	// bot_token) are stored as configured and masked by every API response.
+	`
+CREATE TABLE IF NOT EXISTS alert_webhooks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    url        TEXT NOT NULL DEFAULT '',
+    secret     TEXT NOT NULL DEFAULT '',
+    bot_token  TEXT NOT NULL DEFAULT '',
+    chat_id    TEXT NOT NULL DEFAULT '',
+    events     TEXT NOT NULL DEFAULT '[]',
+    is_enabled BOOLEAN NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

@@ -15,6 +15,12 @@ import (
 // when Caddy renews a certificate). Concurrent handshakes take a read lock on
 // the fast path; only a detected change takes the write lock and reloads.
 type CertReloader struct {
+	// OnReloadError, when set before the reloader starts serving handshakes, is
+	// called once per distinct error whenever a hot reload fails (the previous
+	// certificate is kept). It runs while the reload lock is held and must not
+	// block.
+	OnReloadError func(err error)
+
 	mu       sync.RWMutex
 	certFile string
 	keyFile  string
@@ -101,6 +107,9 @@ func (r *CertReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 				if r.lastErr != err.Error() {
 					r.lastErr = err.Error()
 					log.Printf("rtmp tls: certificate reload failed, keeping previous certificate: %v", err)
+					if r.OnReloadError != nil {
+						r.OnReloadError(err)
+					}
 				}
 			}
 		}

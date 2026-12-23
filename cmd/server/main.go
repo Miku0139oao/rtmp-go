@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"rtmp-relay/internal/alert"
 	"rtmp-relay/internal/api"
 	"rtmp-relay/internal/auth"
 	"rtmp-relay/internal/config"
@@ -97,15 +98,37 @@ func main() {
 	}
 	tokens := auth.NewTokenManager(cfg.JWTSecret, 24*time.Hour)
 
+	// Alert manager: delivers admin-configured webhooks off the RTMP hot path.
+	cooldown := time.Duration(cfg.AlertCooldownSec) * time.Second
+	if cfg.AlertCooldownSec == 0 {
+		cooldown = -1 // explicit "no cooldown"
+	}
+	alerts := alert.NewManager(database, alert.Options{
+		Cooldown:             cooldown,
+		AllowPrivateNetworks: cfg.AlertAllowPrivateNetworks,
+	})
+	defer alerts.Close()
+
 	hub := rtmp.NewHub()
+	maxRetries := cfg.RelayMaxRetries
+	if maxRetries == 0 {
+		maxRetries = -1 // unlimited
+	}
 	relays := rtmp.NewRelayManager(hub, rtmp.RelayManagerOptions{
 		AllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
+		MaxRetries:           maxRetries,
+		OnEvent: func(ev rtmp.RelayEvent) {
+			if ae := relayAlertEvent(ev); ae.Type != "" {
+				alerts.Notify(ae)
+			}
+		},
 	})
 
 	// The stream key locker is shared between the API router (relay
 	// mutations) and the ingest lifecycle (one-time secret snapshot/cleanup).
 	keyLocker := api.NewStreamKeyLocker()
 	lifecycle := newRelayLifecycle(hub, database, relays, keyLocker)
+	lifecycle.alertNotify = alerts.Notify
 	ingest := rtmp.NewServer(hub)
 	ingest.Authorize = func(ctx context.Context, app, key string) (*rtmp.PublishCredentials, error) {
 		p, err := database.LookupPublish(ctx, app, key)
@@ -151,6 +174,15 @@ func main() {
 	}
 
 	var rtmpsActive atomic.Bool
+	// tlsAlerted dedupes certificate failure alerts: one alert per outage streak
+	// (startup/background retry), reset once RTMPS is listening again.
+	var tlsAlerted atomic.Bool
+	notifyTLSFailure := func(stage string, err error) {
+		if tlsAlerted.Swap(true) {
+			return
+		}
+		alerts.Notify(tlsReloadFailedEvent(stage, err))
+	}
 	// rtmpsFailureNote tells the operator what is (or is not) serving ingest
 	// while RTMPS is unavailable, matching the plaintext auto-disable rule.
 	rtmpsFailureNote := func() string {
@@ -159,7 +191,7 @@ func main() {
 		}
 		return "plaintext RTMP is disabled (set RTMP_ALLOW_PLAINTEXT=true to serve both)"
 	}
-	tryStartRTMPS := func(logFailure bool) bool {
+	tryStartRTMPS := func(stage string, logFailure bool) bool {
 		if sigCtx.Err() != nil {
 			return false
 		}
@@ -168,6 +200,7 @@ func main() {
 			if logFailure {
 				log.Printf("WARNING: RTMPS disabled for now, failed to load certificate: %v (%s)", err, rtmpsFailureNote())
 			}
+			notifyTLSFailure(stage, err)
 			return false
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.RTMPSPort))
@@ -175,12 +208,17 @@ func main() {
 			if logFailure {
 				log.Printf("WARNING: RTMPS disabled for now, cannot listen on :%d: %v (%s)", cfg.RTMPSPort, err, rtmpsFailureNote())
 			}
+			notifyTLSFailure(stage, err)
 			return false
+		}
+		reloader.OnReloadError = func(err error) {
+			alerts.Notify(tlsReloadFailedEvent("hot_reload", err))
 		}
 		tlsCfg := &tls.Config{
 			GetCertificate: reloader.GetCertificate,
 			MinVersion:     tls.VersionTLS12,
 		}
+		tlsAlerted.Store(false)
 		rtmpsActive.Store(true)
 		go func() {
 			if err := ingest.Serve(tls.NewListener(ln, tlsCfg)); err != nil {
@@ -200,7 +238,7 @@ func main() {
 				log.Printf("WARNING: RTMPS_ENABLED=true but TLS_CERT_FILE/TLS_KEY_FILE are not set; RTMPS disabled and plaintext RTMP is auto-disabled, so no ingest listener is active (set the TLS files or RTMP_ALLOW_PLAINTEXT=true)")
 			}
 		default:
-			if !tryStartRTMPS(true) {
+			if !tryStartRTMPS("startup", true) {
 				// Caddy may still be obtaining the certificate (first boot,
 				// ACME issuance); keep retrying in the background instead of
 				// leaving RTMPS disabled until a manual restart.
@@ -213,7 +251,7 @@ func main() {
 						case <-sigCtx.Done():
 							return
 						case <-ticker.C:
-							if tryStartRTMPS(false) {
+							if tryStartRTMPS("background_retry", false) {
 								return
 							}
 						}
@@ -240,6 +278,12 @@ func main() {
 		}
 	}
 
+	// Stall detection: alert when a connected publisher stops sending media.
+	if cfg.AlertStallSec > 0 {
+		monitor := newStallMonitor(hub, time.Duration(cfg.AlertStallSec)*time.Second, nil, alerts.Notify)
+		go runStallMonitor(sigCtx, monitor, time.Second)
+	}
+
 	router := api.NewRouter(api.Options{
 		PublicDomain:              cfg.PublicDomain,
 		RTMPEnabled:               rtmpActive,
@@ -250,6 +294,8 @@ func main() {
 		RelayAllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
 		StreamKeyLocker:           keyLocker,
 		LiveOneTimeTracker:        lifecycle,
+		Alerts:                    alerts,
+		AlertAllowPrivateNetworks: cfg.AlertAllowPrivateNetworks,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)

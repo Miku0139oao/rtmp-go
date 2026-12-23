@@ -192,6 +192,11 @@ func (c *serverConn) handleCommand(msg *Message) bool {
 		return c.handlePublish(streamName)
 
 	case "FCUnpublish", "closeStream", "deleteStream":
+		// A clean publisher-initiated unpublish is an expected end of broadcast,
+		// not an unexpected disconnect, so mark it intentional before stopping.
+		if c.stream != nil {
+			c.stream.MarkIntentionalStop()
+		}
 		c.stopPublish()
 		if name == "FCUnpublish" && tid != 0 {
 			_ = c.sendCommand(0, "_result", tid, nil, nil)
@@ -314,6 +319,7 @@ func (c *serverConn) handlePublish(rawName string) bool {
 	conn := c.conn
 	cur, old := c.srv.Hub.Register(info, func() { conn.Close() })
 	if old != nil && old != cur {
+		old.MarkIntentionalStop()
 		old.Kick()
 	}
 	c.stream = cur
@@ -328,6 +334,8 @@ func (c *serverConn) handlePublish(rawName string) bool {
 	recheck, rvErr := c.srv.Authorize(rvCtx, app, streamName)
 	rvCancel()
 	if rvErr != nil || recheck == nil || !recheck.Allowed {
+		// Server-side revocation is an intentional stop, not a publisher drop.
+		cur.MarkIntentionalStop()
 		c.stopPublish()
 		desc := "Publish authorization revoked"
 		if recheck != nil && recheck.Reason != "" {
