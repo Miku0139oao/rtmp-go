@@ -919,7 +919,7 @@ export const en: Record<MessageKey, string> = {
   'audit.config.exportTitle': 'Export configuration',
   'audit.config.exportDesc': 'Download the current configuration as a JSON file for backup or migration.',
   'audit.config.secretsNote':
-    'All secrets are omitted for security (password hashes, stream keys, relay secrets, webhook URLs, signing secrets, and Telegram bot tokens). Re-enter them after importing.',
+    'All secrets are omitted for security (password hashes, stream keys, relay secrets and URL query/userinfo tokens, webhook URLs, signing secrets, and Telegram bot tokens). Re-enter them after importing.',
   'audit.config.exportBtn': 'Export config',
   'audit.config.exporting': 'Exporting…',
   'audit.config.toastExported': 'Exported configuration: {filename}',

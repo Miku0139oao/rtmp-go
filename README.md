@@ -301,8 +301,8 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.toggle`／`relay.restart`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
 - 只有管理員可查詢 `GET /api/v1/audit-logs`；篩選條件（`q`、`actor`、`action`、`target_type`、`result`）與 `limit`（1–200）／`offset` 分頁見 [`docs/API.md`](docs/API.md)。留存量由 `AUDIT_LOG_RETENTION_DAYS` 與 `AUDIT_LOG_MAX_ENTRIES` 控制，兩者皆為 `0` 時不自動清理。
 - Detail 只記錄白名單欄位（例如 `fields`、`kind`、`enabled`、`added`／`updated`／`skipped` 統計），`password`、`secret`、`token`、`stream_key`、`url`、`hash` 等敏感鍵與其值會被剝除；推流金鑰、轉推串流碼、Webhook URL／密鑰／Bot Token 與密碼雜湊不會出現在稽核紀錄、匯出檔或錯誤訊息中。
-- 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示。
-- 匯入（`POST /api/v1/config/import`，上限 1 MiB、拒絕未知欄位）比對身分：使用者以 `username`、推流金鑰與轉推目標以擁有者＋app／平台＋名稱、Webhook 以名稱、綁定以兩端參照。既有使用者一律跳過（不覆寫密碼或角色）；新建使用者沒有可用密碼，需由管理員重設。新建推流金鑰會自動產生新的 `sk_` 密鑰；更新既有金鑰只調整啟用與錄影旗標，不覆寫原密鑰。
+- 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`relays.rtmp_url_userinfo`、`relays.rtmp_url_query`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示；`rtmp_url` 只輸出不含帳密的基準網址（若原本網址夾帶 userinfo／query token 會被剝除）。
+- 匯入（`POST /api/v1/config/import`，上限 1 MiB、拒絕未知欄位）比對身分：使用者以 `username`、推流金鑰與轉推目標以擁有者＋app／平台＋名稱、Webhook 以名稱、綁定以兩端參照。既有使用者一律跳過（不覆寫密碼或角色）；新建使用者沒有可用密碼，需由管理員重設。新建推流金鑰會自動產生新的 `sk_` 密鑰；更新既有金鑰只調整啟用與錄影旗標，不覆寫原密鑰。檔案內重複的推流金鑰／轉推目標／Webhook 身分（或資料庫已有多筆相符）會跳過並警告，因此含重複身分的正常匯出檔仍可安全重匯。轉推網址若原本夾帶 userinfo／query，匯入相同基準網址時會保留原值；網址變更時會清除並警告。
 - 新轉推目標與 Webhook 因未匯出秘密而強制以停用狀態建立並附警告（一次性轉推目標可保持啟用）；既有目標有秘密時保留原值、只更新名稱／網址／旗標。同名但種類不同的 Webhook、或資料庫中已有多筆相符項目會被跳過並警告；匯入不會刪除匯出檔未列出的既有資料。dry-run 不寫入也不記稽核，正式套用會記一筆 `config.import`。
 
 </details>

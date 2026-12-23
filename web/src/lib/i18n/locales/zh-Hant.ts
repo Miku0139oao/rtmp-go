@@ -878,7 +878,7 @@ export const zhHant = {
   'audit.config.exportTitle': '匯出設定',
   'audit.config.exportDesc': '下載目前的系統設定 JSON 檔案作為備份或移轉用途。',
   'audit.config.secretsNote':
-    '為確保安全，匯出檔會省略所有機密欄位（密碼雜湊、推流金鑰、轉推串流碼、Webhook URL、簽章密鑰與 Telegram Bot Token）；匯入後請重新輸入這些敏感設定。',
+    '為確保安全，匯出檔會省略所有機密欄位（密碼雜湊、推流金鑰、轉推串流碼、轉推網址中的帳密與查詢字串 token、Webhook URL、簽章密鑰與 Telegram Bot Token）；匯入後請重新輸入這些敏感設定。',
   'audit.config.exportBtn': '匯出設定檔',
   'audit.config.exporting': '匯出中…',
   'audit.config.toastExported': '已匯出設定檔：{filename}',

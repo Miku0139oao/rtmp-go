@@ -141,20 +141,39 @@
     const seq = ++requestSeq;
     loading = true;
     try {
-      const res = await api.listAuditLogs({
-        limit: nextLimit,
-        offset: nextOffset,
-        q: activeQ,
-        actor: activeActor,
-        action: activeAction,
-        target_type: activeTargetType,
-        result: activeResult
-      });
+      const query = (pageOffset: number) =>
+        api.listAuditLogs({
+          limit: nextLimit,
+          offset: pageOffset,
+          q: activeQ,
+          actor: activeActor,
+          action: activeAction,
+          target_type: activeTargetType,
+          result: activeResult
+        });
+      let res = await query(nextOffset);
       if (destroyed || seq !== requestSeq) return;
-      entries = Array.isArray(res.entries) ? res.entries : [];
-      total = typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : entries.length;
-      limit = typeof res.limit === 'number' && res.limit > 0 ? res.limit : nextLimit;
-      offset = typeof res.offset === 'number' && res.offset >= 0 ? res.offset : nextOffset;
+      let nextEntries = Array.isArray(res.entries) ? res.entries : [];
+      let nextTotal = typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : nextEntries.length;
+      const nextPageLimit = typeof res.limit === 'number' && res.limit > 0 ? res.limit : nextLimit;
+      let nextPageOffset = typeof res.offset === 'number' && res.offset >= 0 ? res.offset : nextOffset;
+      // If retention pruning shrank the result while the admin was on a later
+      // page, clamp once to the last non-empty page instead of showing "empty".
+      if (nextEntries.length === 0 && nextTotal > 0 && nextPageOffset > 0) {
+        const lastOffset = Math.floor((nextTotal - 1) / nextPageLimit) * nextPageLimit;
+        if (lastOffset !== nextPageOffset) {
+          res = await query(lastOffset);
+          if (destroyed || seq !== requestSeq) return;
+          nextEntries = Array.isArray(res.entries) ? res.entries : [];
+          nextTotal = typeof res.total === 'number' && Number.isFinite(res.total) ? res.total : nextEntries.length;
+          nextPageOffset =
+            typeof res.offset === 'number' && res.offset >= 0 ? res.offset : lastOffset;
+        }
+      }
+      entries = nextEntries;
+      total = nextTotal;
+      limit = nextPageLimit;
+      offset = nextPageOffset;
       expandedIds = {};
       loaded = true;
       loadError = null;

@@ -773,9 +773,10 @@ func TestConfigImportValidation(t *testing.T) {
 		{"invalid username", `{"schema_version":1,"users":[{"username":"bad name!","role":"user","is_active":true}]}`},
 		{"duplicate user", `{"schema_version":1,"users":[{"username":"eve","role":"user","is_active":true},{"username":"eve","role":"admin","is_active":true}]}`},
 		{"invalid app", `{"schema_version":1,"stream_keys":[{"owner":"admin","app_name":"../bad","title":"K","is_enabled":true,"record_enabled":false}]}`},
-		{"duplicate key", `{"schema_version":1,"stream_keys":[{"owner":"admin","app_name":"live","title":"K","is_enabled":true,"record_enabled":false},{"owner":"admin","app_name":"live","title":"K","is_enabled":true,"record_enabled":false}]}`},
 		{"bad platform", `{"schema_version":1,"relays":[{"owner":"admin","platform":"vimeo","name":"R","rtmp_url":"rtmp://a.rtmp.youtube.com/live2","is_enabled":false,"is_one_time":false}]}`},
 		{"bad relay url", `{"schema_version":1,"relays":[{"owner":"admin","platform":"custom","name":"R","rtmp_url":"http://example.com/app","is_enabled":false,"is_one_time":false}]}`},
+		{"relay url with query", `{"schema_version":1,"relays":[{"owner":"admin","platform":"custom","name":"R","rtmp_url":"rtmp://live.twitch.tv/app?token=secret","is_enabled":false,"is_one_time":false}]}`},
+		{"relay url with userinfo", `{"schema_version":1,"relays":[{"owner":"admin","platform":"custom","name":"R","rtmp_url":"rtmp://user:pass@live.twitch.tv/app","is_enabled":false,"is_one_time":false}]}`},
 		{"ssrf loopback relay", `{"schema_version":1,"relays":[{"owner":"admin","platform":"custom","name":"R","rtmp_url":"rtmp://127.0.0.1/live","is_enabled":false,"is_one_time":false}]}`},
 		{"ssrf private relay", `{"schema_version":1,"relays":[{"owner":"admin","platform":"custom","name":"R","rtmp_url":"rtmp://10.0.0.5/live","is_enabled":false,"is_one_time":false}]}`},
 		{"dangling binding key", `{"schema_version":1,"bindings":[{"stream_key":{"owner":"admin","app_name":"live","title":"Missing"},"relay":{"owner":"admin","platform":"custom","name":"R"}}]}`},
@@ -785,7 +786,7 @@ func TestConfigImportValidation(t *testing.T) {
 		{"missing events", `{"schema_version":1,"webhooks":[{"name":"W","kind":"generic","is_enabled":false}]}`},
 		{"chat id on generic", `{"schema_version":1,"webhooks":[{"name":"W","kind":"generic","chat_id":"123","events":["ingest.disconnected"],"is_enabled":false}]}`},
 		{"bad telegram chat id", `{"schema_version":1,"webhooks":[{"name":"W","kind":"telegram","chat_id":"bad chat!","events":["ingest.disconnected"],"is_enabled":false}]}`},
-		{"duplicate webhook name", `{"schema_version":1,"webhooks":[{"name":"W","kind":"generic","events":["ingest.disconnected"],"is_enabled":false},{"name":"W","kind":"discord","events":["ingest.disconnected"],"is_enabled":false}]}`},
+		{"missing telegram chat id", `{"schema_version":1,"webhooks":[{"name":"W","kind":"telegram","events":["ingest.disconnected"],"is_enabled":false}]}`},
 		{"undefined owner", `{"schema_version":1,"stream_keys":[{"owner":"ghost","app_name":"live","title":"K","is_enabled":true,"record_enabled":false}]}`},
 	}
 	for _, tc := range badCases {
@@ -832,5 +833,150 @@ func TestConfigImportValidation(t *testing.T) {
 	raw, resp := e2.doRaw("POST", "/api/v1/config/import?dry_run=true", e2.adminTok, `{"schema_version":1,"relays":[{"owner":"admin","platform":"custom","name":"R","rtmp_url":"rtmp://127.0.0.1/live","is_enabled":false,"is_one_time":false}]}`)
 	if resp.status != http.StatusOK {
 		t.Fatalf("loopback relay with private networks allowed: status %d body %s", resp.status, raw)
+	}
+}
+
+func TestAuditLogPasskeyAndUserUpdate(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+
+	pk, err := e.db.CreatePasskey(ctx, &db.Passkey{
+		UserID: e.alice.ID, RPID: "stream.test", CredentialID: []byte("cred-1"), PublicKey: []byte("pub-1"), Name: "YubiKey 5",
+	})
+	if err != nil {
+		t.Fatalf("CreatePasskey: %v", err)
+	}
+	if status, m, _ := e.do("DELETE", "/api/v1/auth/passkeys/"+itoa(pk.ID), e.aliceTok, nil); status != http.StatusOK {
+		t.Fatalf("delete passkey: status %d body %v", status, m)
+	}
+	if status, m, _ := e.do("PUT", "/api/v1/users/"+itoa(e.bob.ID), e.adminTok, map[string]any{"role": "admin"}); status != http.StatusOK {
+		t.Fatalf("update user: status %d body %v", status, m)
+	}
+	entries, _, _ := auditEntries(t, e, "?limit=200")
+	pkEntry := findAuditTarget(entries, "passkey.delete", "YubiKey 5")
+	if pkEntry == nil || pkEntry["actor_username"] != "alice" || pkEntry["actor_role"] != "user" || pkEntry["target_type"] != "passkey" {
+		t.Fatalf("passkey.delete entry = %v", pkEntry)
+	}
+	userEntry := findAuditTarget(entries, "user.update", "bob")
+	if userEntry == nil || userEntry["target_type"] != "user" || userEntry["actor_username"] != "admin" {
+		t.Fatalf("user.update entry = %v", userEntry)
+	}
+	detail, _ := userEntry["detail"].(map[string]any)
+	fields, _ := detail["fields"].([]any)
+	if len(fields) != 1 || fields[0] != "role" {
+		t.Fatalf("user.update detail = %v", detail)
+	}
+	// A failed passkey delete for another user's passkey is recorded as failure and leaks no credential data.
+	if _, err := e.db.CreatePasskey(ctx, &db.Passkey{
+		UserID: e.alice.ID, RPID: "stream.test", CredentialID: []byte("cred-2"), PublicKey: []byte("pub-2"), Name: "Alice Only",
+	}); err != nil {
+		t.Fatalf("CreatePasskey second: %v", err)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/auth/passkeys/9999", e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("delete missing passkey: status %d, want 404", status)
+	}
+	failEntries, _, _ := auditEntries(t, e, "?action=passkey.delete&result=failure")
+	if len(failEntries) != 1 || failEntries[0]["actor_username"] != "bob" || numI(t, failEntries[0], "status_code") != 404 {
+		t.Fatalf("passkey.delete failure entries = %v", failEntries)
+	}
+}
+
+func TestConfigExportRelayURLSecretsAndDuplicateIdentities(t *testing.T) {
+	e := newTestEnv(t)
+	const (
+		querySecret = "hidden-query-secret"
+		relaySecret = "relay-secret-value"
+	)
+	// Two stream keys with the same identity (allowed by the app; export emits both).
+	for i, key := range []string{"sk_dup-identity-key-1", "sk_dup-identity-key-2"} {
+		status, m, _ := e.do("POST", "/api/v1/stream-keys", e.aliceTok, map[string]any{
+			"app_name": "live", "title": "Same Title", "stream_key": key,
+		})
+		if status != http.StatusCreated {
+			t.Fatalf("create duplicate-identity key %d: status %d body %v", i, status, m)
+		}
+	}
+	// Relay whose stored URL embeds credentials and a query token.
+	status, m, _ := e.do("POST", "/api/v1/relays", e.adminTok, map[string]any{
+		"platform": "custom", "name": "Query Relay",
+		"rtmp_url":      "rtmp://user:pass@live.twitch.tv/app?token=" + querySecret,
+		"stream_secret": relaySecret,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create query relay: status %d body %v", status, m)
+	}
+
+	rawExport, resp := e.doRaw("GET", "/api/v1/config/export", e.adminTok, nil)
+	if resp.status != http.StatusOK {
+		t.Fatalf("export: status %d body %s", resp.status, rawExport)
+	}
+	exportBody := string(rawExport)
+	for _, secret := range []string{querySecret, relaySecret, "user:pass"} {
+		if strings.Contains(exportBody, secret) {
+			t.Fatalf("export leaked relay URL secret %q", secret)
+		}
+	}
+	var exported map[string]any
+	if err := json.Unmarshal(rawExport, &exported); err != nil {
+		t.Fatalf("decode export: %v", err)
+	}
+	omittedRaw, _ := exported["omitted_fields"].([]any)
+	omitted := map[string]bool{}
+	for _, v := range omittedRaw {
+		omitted[v.(string)] = true
+	}
+	if !omitted["relays.rtmp_url_query"] || !omitted["relays.rtmp_url_userinfo"] {
+		t.Fatalf("omitted_fields missing relay URL entries: %v", exported["omitted_fields"])
+	}
+	relaysRaw, _ := exported["relays"].([]any)
+	if len(relaysRaw) != 1 {
+		t.Fatalf("export relays = %v", relaysRaw)
+	}
+	relayObj := relaysRaw[0].(map[string]any)
+	if relayObj["rtmp_url"] != "rtmp://live.twitch.tv/app" {
+		t.Fatalf("exported rtmp_url = %v, want sanitized base", relayObj["rtmp_url"])
+	}
+
+	// Re-importing the unchanged export into the same DB skips everything and
+	// leaves the hidden URL parts untouched.
+	rawDry, resp := e.doRaw("POST", "/api/v1/config/import?dry_run=true", e.adminTok, string(rawExport))
+	if resp.status != http.StatusOK {
+		t.Fatalf("dry-run same export: status %d body %s", resp.status, rawDry)
+	}
+	dry, dryMap := decodeImportResult(t, rawDry)
+	if dry.Summary.Added != 0 || dry.Summary.Updated != 0 || dry.Summary.Skipped != 6 {
+		t.Fatalf("dry-run summary = %+v sections=%+v warnings=%v", dry.Summary, dry.Sections, dryMap["warnings"])
+	}
+	warningsRaw, _ := dryMap["warnings"].([]any)
+	if len(warningsRaw) != 2 {
+		t.Fatalf("dry-run warnings = %v, want 2 duplicate-identity warnings", dryMap["warnings"])
+	}
+	rawApply, resp := e.doRaw("POST", "/api/v1/config/import", e.adminTok, string(rawExport))
+	if resp.status != http.StatusOK {
+		t.Fatalf("apply same export: status %d body %s", resp.status, rawApply)
+	}
+	applied, _ := decodeImportResult(t, rawApply)
+	if !applied.Applied || applied.Summary.Updated != 0 || applied.Summary.Added != 0 {
+		t.Fatalf("apply same export summary = %+v", applied.Summary)
+	}
+	relaysAfter, _ := e.db.ListRelayTargets(context.Background(), nil)
+	if len(relaysAfter) != 1 || relaysAfter[0].RTMPURL != "rtmp://user:pass@live.twitch.tv/app?token="+querySecret || relaysAfter[0].StreamSecret != relaySecret {
+		t.Fatalf("relay hidden URL parts not preserved after re-import: %+v", relaysAfter)
+	}
+
+	// Importing the export into a fresh server skips duplicate-identity keys
+	// (with warnings) and creates the relay disabled because its secret is omitted.
+	e2 := newTestEnv(t)
+	rawFresh, resp := e2.doRaw("POST", "/api/v1/config/import?dry_run=true", e2.adminTok, string(rawExport))
+	if resp.status != http.StatusOK {
+		t.Fatalf("fresh dry-run: status %d body %s", resp.status, rawFresh)
+	}
+	fresh, freshMap := decodeImportResult(t, rawFresh)
+	if fresh.Summary.Added != 1 || fresh.Summary.Updated != 0 || fresh.Summary.Skipped != 5 {
+		t.Fatalf("fresh dry-run summary = %+v sections=%+v warnings=%v", fresh.Summary, fresh.Sections, freshMap["warnings"])
+	}
+	freshWarnings, _ := freshMap["warnings"].([]any)
+	if len(freshWarnings) != 3 {
+		t.Fatalf("fresh dry-run warnings = %v, want 3", freshMap["warnings"])
 	}
 }

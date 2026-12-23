@@ -97,6 +97,10 @@ func (w *auditStatusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+func (w *auditStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *auditStatusWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
@@ -114,8 +118,17 @@ func (rt *Router) audited(action string, next http.HandlerFunc) http.HandlerFunc
 			return
 		}
 		cap := &auditCapture{action: action, targetType: auditTargetType(action)}
-		if id := r.PathValue("id"); id != "" {
-			cap.targetID = id
+		// Nested relay routes carry the stream key id in "id" and the relay id
+		// in "relayID"; only prefill when the single "id" names the target row
+		// itself. Success paths call auditSetTarget with the real target id.
+		if r.PathValue("relayID") == "" {
+			if id := r.PathValue("id"); id != "" {
+				// Only numeric row ids are recorded; never persist arbitrary path
+				// text (a client could put a stream key or secret in the id slot).
+				if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 && strconv.FormatInt(n, 10) == id {
+					cap.targetID = id
+				}
+			}
 		}
 		ctx := context.WithValue(r.Context(), auditCaptureKey{}, cap)
 		sw := &auditStatusWriter{ResponseWriter: w}

@@ -638,6 +638,7 @@ underlying request.
   "exported_at": "2026-12-23T05:00:00Z",
   "omitted_fields": [
     "users.password_hash", "stream_keys.stream_key", "relays.stream_secret",
+    "relays.rtmp_url_userinfo", "relays.rtmp_url_query",
     "webhooks.url", "webhooks.secret", "webhooks.bot_token"
   ],
   "users": [{ "username": "alice", "role": "user", "is_active": true }],
@@ -649,8 +650,10 @@ underlying request.
 ```
 
 Every secret field is omitted and listed in `omitted_fields`; webhooks include
-`chat_id` (only for `telegram`). Bindings are ordered by relay id, then stream
-key id.
+`chat_id` (only for `telegram`). `relays.rtmp_url` is exported as the base
+URL only: embedded userinfo, query string and fragment (which may carry
+publish tokens) are stripped. Bindings are ordered by relay id, then stream key
+id.
 
 ### Import
 
@@ -661,16 +664,25 @@ key id.
     relays, 20000 bindings, 32 webhooks total.
   - Validation covers username / role, app name / title, relay platform and
     `rtmp_url` (scheme/host rules; loopback/private/link-local hosts are
-    rejected unless `RELAY_ALLOW_PRIVATE_NETWORKS=true`), binding references,
-    webhook name / kind / events / `chat_id` rules, duplicate identities and
-    that every stream key / relay owner exists in `users` or the database.
+    rejected unless `RELAY_ALLOW_PRIVATE_NETWORKS=true`; userinfo/query/fragment
+    are rejected — store query secrets in `stream_secret`), binding references,
+    webhook name / kind / events / `chat_id` rules (telegram requires a valid
+    `chat_id`), duplicate usernames/bindings and that every stream key / relay
+    owner exists in `users` or the database.
   - Identity keys: users by `username`; stream keys by
     `owner + app_name + title`; relays by `owner + platform + name`; webhooks by
     `name`; bindings by both ends. Existing users are always skipped (roles,
     active flag and password hash are not changed). New users are created with
     an unusable password (`!`) until an admin resets it.
+  - Duplicate stream-key, relay or webhook identities inside the uploaded file
+    (or multiple existing database rows matching one identity) are skipped with
+    a warning, so an export of a database that contains legitimate duplicate
+    identities can be re-imported safely.
   - New stream keys get freshly generated `sk_` secrets; updates only adjust
     `is_enabled` / `record_enabled` and never overwrite an existing secret.
+  - For an existing relay whose stored URL has hidden userinfo/query parts and
+    whose imported base URL is unchanged, those hidden parts are preserved; if
+    the base URL changes they are cleared with a warning.
   - New non-one-time relays and all new webhooks are created disabled with a
     warning because secrets are not exported; one-time relays can stay enabled.
     Existing relays/webhooks keep their stored secrets and update
@@ -681,7 +693,9 @@ key id.
   - `dry_run=true` (default `false`) only validates and diffs: it writes nothing
     and is not audited. Applying records a `config.import` audit entry with
     `added` / `updated` / `skipped` counts; a failed apply is audited as
-    `failure`.
+    `failure`. If any write fails mid-apply, earlier writes are compensated in
+    reverse order before returning `500` and live hub/relay side effects are
+    only triggered after every database write succeeds.
   - → `200 ConfigImportResult`:
 
 ```json
