@@ -1,119 +1,277 @@
-# RTMP Relay — Pure Go Multi-Platform RTMP/RTMPS Relay Server
+# RTMP Relay
 
 [![CI](https://github.com/Miku0139oao/rtmp-go/actions/workflows/ci.yml/badge.svg)](https://github.com/Miku0139oao/rtmp-go/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-高效能、低資源佔用的多平台直播轉推伺服器（類似 nginx-rtmp 的 push 轉發），專為 VPS 部署設計。
+純 Go、零 CGo、零 FFmpeg 的 RTMP／RTMPS 多平台直播轉推伺服器，附內建 WebUI 控制台，打包成單一靜態執行檔，適合想在 VPS 自架多平台推流的人。
 
-- **純 Go、零 CGo、零 FFmpeg**：所有轉推都是原畫質封包直通（passthrough），由推流端（如 OBS）統一輸出所有平台相容的碼率（建議 1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps）。
-- **架構分工**：標準版 Caddy 負責 HTTPS（WebUI / API / WebSocket / HTTP-FLV）反向代理與憑證續期；Go 伺服器自行監聽明文 RTMP（1935）與 RTMPS（1936，憑證檔熱載入、續期免重啟），並內建 RTMP/RTMPS 出站客戶端轉推到外部平台。**只要啟用 RTMPS（`RTMPS_ENABLED=true`），明文 RTMP 入站會自動停用**（WebUI 也只顯示 RTMPS 位址），除非明確設定 `RTMP_ALLOW_PLAINTEXT=true`。
-- **WebUI**：Svelte 5 + Vite + Tailwind CSS v4 暗色控制台，以 `go:embed` 打包進單一靜態執行檔。
-- **功能**：JWT + HttpOnly Cookie 登入、bcrypt、**Passkey（WebAuthn）登入與管理**（可註冊多把平台/硬體金鑰，免密碼登入）、Admin/User RBAC、Stream Key 管理（可重新生成 `sk_` 推流金鑰）、多平台轉推（douyin / bilibili / youtube / twitch / facebook / custom、`rtmp://` 與 `rtmps://`）、**共享轉推目標**（轉推目標存於共享庫，可同時綁定多個推流金鑰，也可從金鑰解除綁定而不刪除目標）、**一次性串流**（適合每次開播都換串流碼的平台，如 Facebook：串流碼單次使用，來源直播結束後自動清除，下次開播前再輸入）、直播中熱開關/熱新增/強制重連、非阻塞 fan-out 與丟幀保護、GOP Cache、指數退避自動重連（1s→2s→4s→8s→10s）、HTTP-FLV 低延遲預覽、WebSocket 每秒即時統計、**存取日誌（Access Log）與 HTTP 延遲 p50/p95/p99 統計**（記錄 API／靜態資源／HTTP-FLV／WebSocket 請求，金鑰與 `?token=` 自動去識別化，admin 專用頁面）。
+![轉推目標頁](docs/screenshots/stream-keys.png)
 
-## 目錄結構
+*轉推目標頁：集中管理轉推目標、一次性串流碼與各把推流金鑰的套用狀態。*
 
+## 它有什麼
+
+**推流與轉推**
+
+- **一次推流，同步轉推多平台**：支援 `douyin`、`bilibili`、`youtube`、`twitch`、`facebook` 與 `custom`，出站同時支援 `rtmp://` 與 `rtmps://`。
+- **原畫質直通，省 CPU 資源**：伺服器不做轉碼，直接轉發原始影音封包（passthrough）。請在 OBS 統一輸出各平台相容的碼率，建議 `1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps`。
+- **單一平台不穩不拖累全局**：每個轉推目標各自使用非阻塞轉發與丟幀保護（佇列滿載時優先丟棄非關鍵影格），並搭配 GOP Cache（保存從關鍵影格起的影音資料，讓剛連上的預覽或重連後的平台能更快取得可解碼畫面）。目標斷線時會以指數退避（`1s → 2s → 4s → 8s → 10s`）自動重連。
+- **直播中熱切換**：正在直播時也能直接開關目標、新增目標、套用到金鑰或強制重連，不必中斷 OBS 推流。
+
+**加密與架構**
+
+- **RTMPS 加密入站，憑證免重啟**：只要設 `RTMPS_ENABLED=true`，明文 RTMP（1935）預設會自動停用，避免推流金鑰與畫面走明文；憑證檔更新後下一個連線就會自動生效。
+- **單一執行檔、分工單純**：標準版 Caddy（免外掛）負責 HTTPS 反代與憑證續期；Go 伺服器負責 RTMP／RTMPS 入站與出站轉推。前端（Svelte 5 + Vite + Tailwind CSS v4）以 `go:embed` 內嵌進執行檔。
+
+**WebUI 與管理**
+
+- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）與帳號管理（管理員）。
+- **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。
+- **HTTP-FLV 即時預覽與即時統計**：透過 `mpegts.js` 直接在瀏覽器看直播畫面，並以 WebSocket 每秒更新頻寬、推流與各轉推目標狀態。
+- **Passkey 登入與權限區隔**：內建 JWT + HttpOnly Cookie、bcrypt 雜湊、Admin／User 角色管理，以及 Passkey（WebAuthn，用指紋、Face ID 或硬體金鑰免密碼登入）。推流金鑰可隨時重新生成（格式為 `sk_` 加 24 位小寫十六進位字元）。
+- **存取日誌與延遲統計（管理員）**：記錄最近的 API、靜態資源、HTTP-FLV 與 WebSocket 請求（記憶體保留最近 500 筆，重啟清空），並計算近 5 分鐘 API 延遲的 p50／p95／p99；推流金鑰與 `?token=` 會自動遮罩。
+
+## 快速開始（本機試跑）
+
+1. **準備環境**：安裝 Go 1.26 以上（`go.mod` 指定 `go 1.26.0`）。只是試跑不需要 Node.js，因為前端編譯結果已內嵌在 repo 中。
+
+2. **啟動伺服器**：
+
+   ```bash
+   ADMIN_PASSWORD=admin12345 JWT_SECRET=dev-secret go run ./cmd/server
+   ```
+
+   （Windows PowerShell 請改用 `$env:ADMIN_PASSWORD="admin12345"; $env:JWT_SECRET="dev-secret"; go run ./cmd/server`。）
+
+3. **登入控制台**：打開 `http://localhost:8080`，以帳號 `admin`、密碼 `admin12345` 登入。本機測試 Passkey 請用 `localhost` 而非 `127.0.0.1`（瀏覽器不接受 IP 形式的 RP ID）。
+
+4. **建立推流金鑰與轉推目標**：到「轉推目標」頁新增一組轉推目標和一把推流金鑰，再把目標套用到那把金鑰。
+
+5. **設定 OBS 並開播**：
+   - **伺服器**：`rtmp://<domain>:1935/<app_name>`（預設 `RTMPS_ENABLED=false`；啟用 RTMPS 時為 `rtmps://<domain>:1936/<app_name>`）
+   - **推流金鑰**：填入剛才那把金鑰的 `stream_key`
+
+## WebUI 截圖
+
+轉推目標頁見開頭主視覺截圖；以下為其他兩個核心頁面。
+
+總覽頁（即時頻寬、活躍推流數、轉推狀態與近 5 分鐘 HTTP API 延遲）：
+
+![總覽 Dashboard](docs/screenshots/dashboard.png)
+
+存取日誌頁（管理員專用；查看 API、HTTP-FLV、WebSocket 與靜態資源請求，金鑰與 token 自動遮罩）：
+
+![存取日誌頁](docs/screenshots/access-log.png)
+
+## 核心概念
+
+- **推流金鑰（Stream Key）**：填進 OBS「串流金鑰」的那串密碼，決定誰能推流進這台伺服器。
+- **轉推目標（Relay Target）**：要轉發出去的目的地，包含平台、伺服器網址與串流碼。
+- **套用**：一個轉推目標可以同時套用到多把推流金鑰，共用同一份設定與串流碼（例如主用與備用 OBS 金鑰推到同一個頻道）。從某把金鑰移除時，只會取消這把金鑰的套用，目標本身會保留下來，其他金鑰也不受影響。
+- **一次性串流**：適合 Facebook 這類每次開播都會發新串流碼的平台。勾選後建立目標時可以先留空串流碼，等開播前或直播中再填入，直播結束後伺服器會自動清除這次用過的串流碼，避免下次誤推到舊場次。
+
+## 部署到 VPS（Caddy + systemd）
+
+假設你已經有網域（以下以 `stream.example.com` 為例）指向 VPS，且安裝了標準版 Caddy：
+
+1. **編譯執行檔**：執行 `make build-linux`，把產出的 `bin/rtmp-relay-linux-amd64` 放到 `/opt/rtmp-relay/rtmp-relay`。
+
+2. **建立環境變數檔**：參考 [`deploy/env.example`](deploy/env.example) 建立 `/etc/rtmp-relay/env`，執行 `chmod 600 /etc/rtmp-relay/env`。重點欄位：
+   - `PUBLIC_DOMAIN`：填你的網域；它同時決定 WebUI 顯示的 OBS 網址，以及 Passkey 的 WebAuthn RP ID（固定為 `https://<PUBLIC_DOMAIN>`）。
+   - `JWT_SECRET`：建議用 `openssl rand -hex 32` 產生，否則重啟後所有人得重新登入。
+   - `ADMIN_PASSWORD`：只在資料庫還沒有任何使用者時套用（8–72 bytes）；留空則會自動產生一組並印在 journal log。
+   - `TLS_CERT_FILE`／`TLS_KEY_FILE`：填入 Caddy 簽發的 `.crt`／`.key` 路徑。
+
+3. **設定 Caddy 反向代理**：參考 [`deploy/Caddyfile.example`](deploy/Caddyfile.example) 設定 `/etc/caddy/Caddyfile` 後重新載入 Caddy。`/live/*` 區塊會加上 `flush_interval -1` 關閉緩衝，讓 HTTP-FLV 即時送出（Caddy 只支援路徑尾端萬用字元，所以比對 `/live/*` 而非 `/live/*.flv`）。
+
+4. **安裝 systemd 服務**：參考 [`deploy/rtmp-relay.service`](deploy/rtmp-relay.service)。Caddy 簽發的憑證檔預設屬於 `caddy` 使用者且權限為 `0600`，最簡便的做法是讓 `rtmp-relay` 也以 `caddy` 使用者執行（記得先 `chown -R caddy:caddy /var/lib/rtmp-relay`）。若想改用獨立使用者，請透過 hook 或排程把憑證複製到該使用者可讀的路徑，詳見 service 檔註解。
+
+5. **設定防火牆**：放行 `tcp/80`、`tcp/443`（給 Caddy）與 `tcp/1936`（給 RTMPS）。明文 `tcp/1935` 在啟用 RTMPS 後預設不再監聽，可以一併關閉；`HTTP_ADDR` 保持在 loopback（`127.0.0.1:8080`），不要直接對外。
+
+RTMPS 憑證熱載入：伺服器會在每次 TLS 握手時比對憑證與私鑰檔的 mtime 與大小，Caddy 自動續期換檔後，下一個連線就會改用新憑證，不需要重啟服務（若新檔暫時無效，會繼續沿用舊憑證並寫入 log）。
+
+## Docker 部署（選項）
+
+repo 根目錄提供 [`Dockerfile`](Dockerfile)、[`docker-compose.yml`](docker-compose.yml) 與 `.dockerignore`（多階段建置：Node 22 + pnpm `10.12.3` 建置前端 → Go 1.26 建置靜態執行檔 → `alpine:3.22` 精簡執行環境，以非 root `10001:10001` 執行）。
+
+### 快速啟動
+
+```bash
+cp deploy/env.example .env           # 至少設定 PUBLIC_DOMAIN、JWT_SECRET、ADMIN_PASSWORD、RTMPS_ENABLED=true
+mkdir -p data certs
+# 把 Caddy 簽發的憑證與私鑰放進 ./certs/tls.crt 與 ./certs/tls.key
+sudo chown -R 10001:10001 data certs # 容器以 uid/gid 10001 執行，確保可讀寫 data/ 與讀取憑證
+docker compose up -d --build
 ```
-cmd/server/            程式入口（DB、RTMP/RTMPS listener、HTTP 服務、優雅關閉）
-internal/config/       環境變數與預設值
-internal/db/           modernc.org/sqlite（純 Go）Schema 與 Migration
-internal/auth/         JWT、bcrypt、RBAC 中介層
-internal/rtmp/         純 Go RTMP/RTMPS 引擎（handshake/chunk/amf0/handler/hub/client/relay/tls）
-internal/flv/          HTTP-FLV 即時封裝
-internal/api/          REST API、WebSocket、靜態檔與 SPA fallback（dist 由 go:embed 嵌入）
-web/                   Svelte 5 + Vite + Tailwind CSS v4 前端原始碼
-deploy/                Caddyfile.example、rtmp-relay.service、env.example
-docs/API.md            API 契約
-```
 
-## 環境變數
+### 設定說明
+
+- **服務與環境檔**：服務名為 `rtmp-relay`，映像由 [`Dockerfile`](Dockerfile) 建置，透過 `env_file: .env` 載入設定。
+- **連接埠**：
+  - `1936:1936`：RTMPS 入站，對外開放給 OBS 推流。
+  - `127.0.0.1:8080:8080`：WebUI／API／HTTP-FLV，只監聽主機 loopback，交由你既有的 Caddy 或 Nginx 反向代理做 HTTPS。
+- **由 Compose 覆寫的環境變數**（`.env` 不用另外改這四項）：
+  - `HTTP_ADDR=0.0.0.0:8080`（容器內需要監聽所有介面，主機端仍只綁 loopback）
+  - `DB_PATH=/var/lib/rtmp-relay/rtmp-relay.db`
+  - `TLS_CERT_FILE=/certs/tls.crt`
+  - `TLS_KEY_FILE=/certs/tls.key`
+- **磁碟區**：
+  - `./data:/var/lib/rtmp-relay`：SQLite 資料庫（`data/` 已列入 `.gitignore`）。
+  - `./certs:/certs:ro`：請把 Caddy 簽發的憑證放成 `certs/tls.crt` 與 `certs/tls.key`；更新檔案後下一個 TLS 連線即生效，免重啟容器。
+- **想改用明文 RTMP（1935）**：若不用 RTMPS，在 `.env` 設 `RTMPS_ENABLED=false`（或同時設 `RTMP_ALLOW_PLAINTEXT=true`），並取消註解 [`docker-compose.yml`](docker-compose.yml) 中的 `1935:1935` 對應。
+
+### 停止與更新
+
+- **停止**：`docker compose down`
+- **套用新設定或更新版本**：`docker compose up -d --build`
+
+資料庫存在 `./data`，重建容器不會影響既有資料。
+
+## 設定（環境變數）
+
+完整範例與註解見 [`deploy/env.example`](deploy/env.example)（註：該範例預設為 VPS 正式環境開啟 `RTMPS_ENABLED=true`，下表列出的是程式內預設值）。
+
+### 基本
 
 | 變數 | 預設值 | 說明 |
 |---|---|---|
-| `HTTP_ADDR` | `127.0.0.1:8080` | WebUI / API / HTTP-FLV 監聽位址（交由 Caddy 反代） |
-| `RTMP_ENABLED` | `true` | 是否啟用明文 RTMP 入站（**當 `RTMPS_ENABLED=true` 時自動停用**，除非同時設 `RTMP_ALLOW_PLAINTEXT=true`） |
-| `RTMP_ALLOW_PLAINTEXT` | `false` | 允許在啟用 RTMPS 的同時仍開放明文 RTMP（不建議；會讓推流金鑰與影音以明文傳輸） |
-| `RTMP_PORT` | `1935` | 明文 RTMP 監聽埠 |
-| `RTMPS_ENABLED` | `false` | 是否啟用加密 RTMPS 入站 |
-| `RTMPS_PORT` | `1936` | 加密 RTMPS 監聽埠 |
-| `TLS_CERT_FILE` | `""` | Caddy 憑證檔路徑（.crt） |
-| `TLS_KEY_FILE` | `""` | Caddy 私鑰檔路徑（.key） |
-| `PUBLIC_DOMAIN` | `""` | WebUI 顯示 OBS 推流網址用的主機名稱／網域，同時作為 Passkey 的 WebAuthn RP ID（固定為 `https://<PUBLIC_DOMAIN>` 來源） |
+| `HTTP_ADDR` | `127.0.0.1:8080` | WebUI／API／HTTP-FLV 監聽位址；正式環境交由 Caddy 反代，維持在 loopback |
+| `PUBLIC_DOMAIN` | `""` | WebUI 顯示 OBS 網址用的網域，同時固定 Passkey 的 WebAuthn RP ID；留空時依請求 Host／scheme 推導 |
 | `DB_PATH` | `./data/rtmp-relay.db` | SQLite 資料庫檔案路徑 |
-| `JWT_SECRET` | （啟動時隨機生成） | JWT 簽名密鑰；生產環境請固定，否則重啟後登入狀態失效。`replace-with...` 佔位值會被忽略並改用隨機密鑰 |
-| `ADMIN_USERNAME` | `admin` | 初始管理員帳號（僅在資料庫沒有使用者時建立） |
-| `ADMIN_PASSWORD` | （隨機生成並印出） | 初始管理員密碼（8–72 bytes；`replace-with...` 佔位值會在啟動時被拒絕） |
-| `RELAY_ALLOW_PRIVATE_NETWORKS` | `false` | 允許轉推目標指向 loopback／私有／link-local 位址；僅供本機 mock 平台測試，生產環境請保持 `false`（防 SSRF） |
 
-> 若 `RTMPS_ENABLED=true` 但啟動時憑證檔缺失、損壞或連接埠無法監聽，伺服器不會崩潰：明文 RTMP 仍保持停用（不會偷偷退回明文），背景每 15 秒重試憑證載入與監聽，成功後自動啟用 RTMPS（無需重啟）。WebUI 的 OBS 位址與 `server-info` 的 `rtmps_enabled` 都反映實際監聽狀態（沒有 ingest listener 時 WebUI 每 15 秒輪詢一次 `server-info`）。啟動時會印出一次 `WARNING: no ingest listener is active yet…`；若 `TLS_CERT_FILE`／`TLS_KEY_FILE` 未設定則不會啟動重試，並在 log 明確說明 RTMPS 設定不完整且明文已停用。
->
-> Passkey（WebAuthn）：登入頁與「帳號安全」頁支援 Passkey 註冊／登入（需 HTTPS 或 `http://localhost` 的安全上下文；RP ID 由 `PUBLIC_DOMAIN` 決定，設定後不受 Host 標頭影響）。註冊新 Passkey 需再次輸入目前密碼；每帳號最多 20 把（儲存時於資料庫交易內再檢查）；`login/begin` 每 IP 每分鐘最多 60 次（超過回 `429`）；登入時簽章計數與 backup flags 會回寫，偵測到計數倒退會記錄 clone warning；並行登入驗證會序列化以避免 clone warning 遺失。Passkey 憑證以公開金鑰與詮釋資料存於 SQLite `passkeys` 表（隨使用者刪除 cascade）。
->
-> 一次性串流（`is_one_time`）：轉推目標可勾選「一次性串流」，建立時可先留空串流碼（狀態為 `awaiting_secret`），開播前或直播中再設定本次串流碼（直播中設定會立即熱啟動轉推）。來源直播結束時，本場使用的串流碼會自動清除；若直播中把原本已設定的串流碼改為新碼，新碼視為下一場預填而保留。未設定串流碼時不會建立轉推 worker。共享轉推目標的所有綁定金鑰共用同一組串流碼：只要仍有其他綁定金鑰正在直播，本場串流碼會保留到最後一把直播中的金鑰結束才清除；編輯或切換共享目標不會覆寫已清除的串流碼（需明確輸入新串流碼才會更新）。
->
-> 安全性：登入失敗過多會暫時鎖定（429 + `Retry-After`，bcrypt 併發有上限）；Passkey 登入失敗以 IP 計數；登出或管理員重設密碼會立即使該使用者先前簽發的 JWT 失效；`?token=` 僅允許用於 WebSocket 與 HTTP-FLV，REST API 只接受 Cookie 或 `Authorization` 標頭。
+### RTMPS／RTMP 入站
 
-## 建置
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `RTMPS_ENABLED` | `false` | 是否啟用加密 RTMPS 入站；設為 `true` 時會自動停用明文 RTMP |
+| `RTMPS_PORT` | `1936` | 加密 RTMPS 監聽埠 |
+| `TLS_CERT_FILE` | `""` | TLS 憑證檔路徑（`.crt`） |
+| `TLS_KEY_FILE` | `""` | TLS 私鑰檔路徑（`.key`） |
+| `RTMP_ENABLED` | `true` | 是否啟用明文 RTMP 入站（啟用 RTMPS 時會自動停用） |
+| `RTMP_PORT` | `1935` | 明文 RTMP 監聽埠 |
+| `RTMP_ALLOW_PLAINTEXT` | `false` | 是否在啟用 RTMPS 的同時仍開放明文 RTMP（不建議，金鑰與影音會以明文傳輸） |
 
-需求：Go 1.26+、Node.js 22+、pnpm 10+。
+### 帳號與安全
+
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `JWT_SECRET` | （啟動時隨機產生） | JWT 簽名密鑰；正式環境請固定，否則重啟後登入失效。`replace-with...` 佔位值會被忽略並改用隨機密鑰 |
+| `ADMIN_USERNAME` | `admin` | 初始管理員帳號，只在資料庫沒有任何使用者時建立 |
+| `ADMIN_PASSWORD` | （隨機產生並印出） | 初始管理員密碼（8–72 bytes），只在資料庫沒有使用者時套用；`replace-with...` 佔位值會在啟動時被拒絕 |
+
+### 轉推
+
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `RELAY_ALLOW_PRIVATE_NETWORKS` | `false` | 是否允許轉推目標指向 loopback／私有／link-local 位址；僅供本機測試，正式環境請保持 `false` 以防 SSRF（伺服器端請求偽造） |
+
+## 建置與開發
+
+### 需求版本
+
+| 工具 | 版本需求 | 備註 |
+|---|---|---|
+| Go | 1.26+ | `go.mod` 指定 `go 1.26.0` |
+| Node.js | 22+ | 只有建置或修改前端時需要 |
+| pnpm | 10 | CI 使用 `10.12.3` |
+
+### Makefile 常用目標
 
 ```bash
-make build-web     # cd web && pnpm install --frozen-lockfile && pnpm build -> internal/api/dist
-make build-linux   # CGO_ENABLED=0 GOOS=linux GOARCH=amd64 -> bin/rtmp-relay-linux-amd64（單一靜態檔）
-make build         # 編譯本機平台版本 -> bin/rtmp-relay
-make test          # go test ./... -count=1
-make check         # go vet ./... + 前端 svelte-check
+make build-web     # 建置 Svelte 前端並輸出至 internal/api/dist（供 go:embed 嵌入）
+make build-linux   # 交叉編譯單一靜態 Linux amd64 執行檔 -> bin/rtmp-relay-linux-amd64
+make build         # 編譯本機平台執行檔 -> bin/rtmp-relay
+make test          # 執行 go test ./... -count=1
+make check         # 執行 go vet ./... 與前端 svelte-check
+make clean         # 刪除 bin/ 編譯輸出
 ```
 
-前端開發：`cd web && pnpm dev`（Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`）。
-
-## 本機執行
+### 前端開發
 
 ```bash
-ADMIN_PASSWORD=admin12345 JWT_SECRET=dev-secret \
-  go run ./cmd/server
+cd web && pnpm dev
 ```
 
-開啟 `http://localhost:8080`（本機測試 Passkey 請用 `localhost` 而非 `127.0.0.1` — WebAuthn 不支援 IP 形式的 RP ID；不設 `PUBLIC_DOMAIN` 時會依請求的 Host 與 scheme 推導顯示網址與 RP ID），以 `admin / admin12345` 登入。在「推流金鑰與轉推」建立 Stream Key 與轉推目標後，於 OBS 設定：
+Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 
-- 伺服器：`rtmp://<domain>:1935/<app_name>`（啟用 RTMPS 時預設只開 `rtmps://<domain>:1936/<app_name>`；若本機沒設定憑證而需要明文，保持 `RTMPS_ENABLED` 為預設 `false` 即可）
-- 推流金鑰：該 Stream Key 的 `stream_key`
+## 進階與行為細節
 
-## 部署（VPS + Caddy）
+<details>
+<summary>RTMPS 憑證尚未就緒或無效時的行為</summary>
 
-1. `make build-linux`，把 `bin/rtmp-relay-linux-amd64` 放到 `/opt/rtmp-relay/rtmp-relay`。
-2. 參考 `deploy/env.example` 建立 `/etc/rtmp-relay/env`（`chmod 600`），設定 `PUBLIC_DOMAIN`、`JWT_SECRET`、`ADMIN_PASSWORD`、Caddy 憑證路徑等。
-3. 參考 `deploy/Caddyfile.example` 設定 Caddy（`/live/*` 關閉 buffering：`flush_interval -1`；Caddy 不支援路徑中段萬用字元，所以用 `/live/*` 前綴而非 `/live/*.flv`），重新載入 Caddy。
-4. 參考 `deploy/rtmp-relay.service` 安裝 systemd 服務。Caddy 憑證檔為 `caddy` 使用者 0600，最簡便是讓服務同以 `caddy` 使用者執行（`chown -R caddy:caddy /var/lib/rtmp-relay`），詳見 service 檔註解。
-5. 防火牆放行 tcp/80、443（Caddy）、1936（RTMPS）；明文 1935 在啟用 RTMPS 後預設不再監聽，可一併關閉。`HTTP_ADDR` 保持在 loopback。
+- 設了 `RTMPS_ENABLED=true` 但啟動時找不到憑證、檔案損壞或埠被佔用，伺服器不會崩潰，也不會偷偷退回明文 RTMP。
+- 背景會每 15 秒重試載入憑證與監聽，成功後自動啟用 RTMPS（免重啟），啟動時會印出 `WARNING: no ingest listener is active yet…`。
+- WebUI 顯示的 OBS 位址與 `server-info` 的 `rtmps_enabled` 都反映實際監聽狀態；當沒有任何入站監聽器在線時，WebUI 會每 15 秒輪詢一次 `server-info`。
+- 若 `TLS_CERT_FILE` 或 `TLS_KEY_FILE` 未設定，不會啟動背景重試，只會在 log 明確提醒設定不完整且明文 RTMP 已停用。
 
-RTMPS 憑證熱載入：每次 TLS 握手時比對憑證/私鑰檔的 mtime 與大小，Caddy 續期替換檔案後下一個連線即使用新憑證；若新檔案暫時無效，會保留舊憑證繼續服務並記錄 log。
+</details>
+
+<details>
+<summary>Passkey（WebAuthn）規則</summary>
+
+- 需要安全上下文（HTTPS 或 `http://localhost`），不支援 IP 形式的 RP ID；設定 `PUBLIC_DOMAIN` 後固定為 `https://<PUBLIC_DOMAIN>`，不受請求的 `Host` 標頭影響。
+- 註冊新 Passkey 前必須再輸入一次目前密碼；每個帳號上限 20 把（寫入資料庫交易內會再檢查一次）。
+- `login/begin` 每 IP 每分鐘最多 60 次，超過會回傳 `429`。
+- 登入成功會回寫簽章計數與 backup flags；若偵測到計數倒退，會記錄 clone warning，並透過序列化驗證避免並行登入遺失警告。
+- Passkey 的公開金鑰與詮釋資料存於 SQLite 的 `passkeys` 表，隨使用者刪除一併清除。完整 API 流程見 [`docs/API.md`](docs/API.md)。
+
+</details>
+
+<details>
+<summary>一次性串流細節</summary>
+
+- 勾選一次性串流的目標，建立時可以不填串流碼，此時狀態為 `awaiting_secret`，不會啟動轉推 worker。
+- 開播前或直播中填入串流碼都會生效；直播中設定會立即熱啟動轉推。
+- 來源直播結束時會自動清除本場使用的串流碼（伺服器重啟造成的關閉不會清除）；若直播中把既有串流碼改成新碼，新碼會視為下一場預填而保留。
+- 當同一個目標套用到多把推流金鑰時，所有金鑰共用同一組串流碼，只要仍有其他金鑰正在直播，就會保留到最後一把結束才清除。
+- 單純編輯名稱／網址或切換開關不會覆寫已清除的串流碼，必須明確輸入新碼才會更新。
+
+</details>
+
+<details>
+<summary>安全機制</summary>
+
+- 登入失敗過多會暫時鎖定（回傳 `429` 與 `Retry-After`，並限制 bcrypt 併發數量）；Passkey 登入失敗依 IP 計數。
+- 登出或管理員重設密碼會立即讓該使用者先前簽發的所有 JWT 失效；停用或刪除帳號會同步踢除進行中的推流與 WebSocket 連線。
+- `?token=` 查詢參數僅允許用於 WebSocket 與 HTTP-FLV；REST API 只接受 Cookie 或 `Authorization` 標頭。
+- 更多驗證、CSRF 與去識別化規則請參考 [`docs/API.md`](docs/API.md) 與 [`deploy/env.example`](deploy/env.example)。
+
+</details>
+
+## 目錄結構
+
+| 路徑 | 說明 |
+|---|---|
+| `cmd/server/` | 程式入口：資料庫、RTMP／RTMPS 監聽、HTTP 服務、優雅關閉與一次性串流生命週期 |
+| `internal/config/` | 環境變數讀取與預設值 |
+| `internal/db/` | 純 Go SQLite（`modernc.org/sqlite`）Schema 與 Migration |
+| `internal/auth/` | JWT、bcrypt 與 RBAC 權限中介層 |
+| `internal/rtmp/` | 純 Go RTMP／RTMPS 引擎（握手、Chunk、AMF0、Hub、Client、轉推管理、憑證熱載入） |
+| `internal/flv/` | HTTP-FLV 即時封裝 |
+| `internal/api/` | REST API、WebSocket、存取日誌與靜態檔服務（前端 `dist` 由 `go:embed` 嵌入） |
+| `web/` | Svelte 5 + Vite + Tailwind CSS v4 前端原始碼 |
+| `deploy/` | `Caddyfile.example`、`rtmp-relay.service`、`env.example` |
+| `docs/` | `API.md` 與 WebUI 截圖 |
+| `Dockerfile` / `docker-compose.yml` | 容器多階段建置與 Compose 部署設定 |
 
 ## 測試
 
-`go test ./...` 涵蓋：
+執行 `make test`（即 `go test ./... -count=1`），主要涵蓋：
 
-- AMF0 編解碼 round-trip、wire format 與錯誤輸入
-- Chunk Stream 分段/重組、fmt0–3 標頭壓縮、交錯封包、extended timestamp
-- 握手、`CertReloader` 憑證熱載入（續期、損壞回退、恢復）與併發
-- JWT、bcrypt、RBAC 中介層（401/403、停用帳號即時失效）
-- Hub 非阻塞 fan-out（慢訂閱者不拖慢推流）、GOP Cache 與 init 封包、重複推流踢舊連線
-- Relay Worker 佇列滿載丟幀策略（非關鍵影格優先丟棄、關鍵影格保留）
-- **本地雙埠 Mock 轉推**：主推流 → 兩模擬平台；中斷單一平台後自動重連、補發 Sequence Headers，主推流與另一平台不受影響；另驗證直播中熱新增/熱停用/強制重連
-- API：Auth、**Passkey（WebAuthn）完整流程**（虛擬 ES256 驗證器：註冊、使用者提示／discoverable 登入、重放與錯誤來源/挑戰拒絕、停用帳號、刪除、CSRF、限流、每帳號上限、RP ID 解析）、帳號管理（停用帳號同步踢流）、Stream Key/Relay 權限與密鑰遮罩、Facebook 平台與一次性串流（空密碼建立/`awaiting_secret`/補設密碼/關閉一次性需密碼、直播結束清除規則、空密碼不啟動 worker）、WebSocket 每秒統計與使用者過濾、HTTP-FLV 串流
-- Config：RTMPS 啟用時明文 RTMP 自動停用的判斷（含 `RTMP_ALLOW_PLAINTEXT` 覆寫）
-- HTTP-FLV 封裝與時間戳重基準
+- **協定與串流引擎**：AMF0 編解碼、Chunk Stream 分段與重組、握手、時間戳處理、`CertReloader` 憑證熱載入與併發、Hub 非阻塞轉發與 GOP Cache、重複推流踢舊連線、轉推佇列丟幀策略、HTTP-FLV 封裝。
+- **本地雙埠模擬轉推**：主推流同步轉推到兩個模擬平台，驗證單一平台斷線後自動重連並補發 Sequence Headers（不影響主推流與另一平台），以及直播中熱新增、熱停用與強制重連。
+- **認證、API 與設定**：JWT／bcrypt／RBAC、Passkey 完整流程（註冊、登入、防重放、限流、上限、RP ID）、帳號停用踢流、推流金鑰與轉推權限／密鑰遮罩、一次性串流與多金鑰共用清除規則、存取日誌與遮罩、WebSocket 統計與使用者過濾、RTMPS 啟用時自動停用明文 RTMP 的設定判斷。
 
 ## CI
 
 GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 push 到 `main` 與 pull request 時執行兩個 job：
 
-- **Go**：`gofmt` 檢查、`go mod tidy -diff`、`go vet ./...`、`go test -race ./... -count=1`、Linux amd64 靜態建置
-- **Web**：`pnpm install --frozen-lockfile`、`pnpm check`（svelte-check）、`pnpm build`，並驗證提交的 `internal/api/dist` 與前端原始碼同步
-
-本機可用 `make check`、`make test`、`make build-linux`（需 Go、Node 22、pnpm 10）。
+- **Go**：`gofmt` 檢查、`go mod tidy -diff`、`go vet ./...`、`go test -race ./... -count=1` 與 Linux amd64 靜態建置。
+- **Web**：`pnpm install --frozen-lockfile`、`pnpm check`、`pnpm build`，並驗證提交的 `internal/api/dist` 與前端原始碼同步。
 
 ## API
 
-詳見 [`docs/API.md`](docs/API.md)。
+完整端點與資料格式見 [`docs/API.md`](docs/API.md)。
 
 ## License
 
