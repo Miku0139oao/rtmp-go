@@ -39,7 +39,7 @@ func TestMediaClassification(t *testing.T) {
 	if isSeq, isKey, codec := videoPacketInfo(enhSeq); !isSeq || isKey || codec != CodecH265 {
 		t.Fatalf("enhanced HEVC seq: seq=%v key=%v codec=%q", isSeq, isKey, codec)
 	}
-	enhKey := []byte{0x80 | 0x10 | 0x01, 'h', 'v', 'c', '1', 0xAA}
+	enhKey := []byte{0x80 | 0x10 | 0x01, 'h', 'v', 'c', '1', 0x00, 0x00, 0x00, 0xAA}
 	if isSeq, isKey, codec := videoPacketInfo(enhKey); isSeq || !isKey || codec != CodecH265 {
 		t.Fatalf("enhanced HEVC key: seq=%v key=%v codec=%q", isSeq, isKey, codec)
 	}

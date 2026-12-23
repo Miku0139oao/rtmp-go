@@ -309,7 +309,11 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
 ```
 
 `video_codec` is `"H.264"`, `"H.265"`, `"AV1"`, `"VP9"` or `""`; `audio_codec` is
-`"AAC"`, `"MP3"`, `"Opus"` or `""`;
+`"AAC"`, `"MP3"`, `"Opus"` or `""`. Enhanced RTMP (FourCC `avc1`, `hvc1`, `hev1`,
+`av01`, `vp09`) packets are passed through unchanged; an unsupported FourCC or
+legacy FLV codec, or a malformed Enhanced video header, closes the publisher
+with an `onStatus` error (`NetStream.Publish.BadMedia`) and a readable
+description instead of forwarding the packet;
 `width` / `height` are `0` until known. `viewers` = HTTP-FLV preview clients.
 `relays` lists **all** shared relay targets bound to the stream's key, with
 runtime state merged in and `bound_stream_key_ids` showing every key the target

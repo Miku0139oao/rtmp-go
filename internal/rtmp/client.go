@@ -415,6 +415,9 @@ func (c *Client) negotiate() error {
 		"audioCodecs":   float64(4071),
 		"videoCodecs":   float64(252),
 		"videoFunction": float64(1),
+		// Advertise Enhanced RTMP FourCC support so target platforms accept
+		// forwarded HEVC / AV1 / VP9 packets (H.264 avc1 packets are unchanged).
+		"fourCcList": enhancedFourCCList(),
 	}
 	if err := c.sendCommand(0, "connect", float64(1), connectObj); err != nil {
 		return fmt.Errorf("rtmp: send connect: %w", err)

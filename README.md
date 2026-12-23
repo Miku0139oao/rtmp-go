@@ -14,7 +14,7 @@
 **推流與轉推**
 
 - **一次推流，同步轉推多平台**：支援 `douyin`、`bilibili`、`youtube`、`twitch`、`facebook` 與 `custom`，出站同時支援 `rtmp://` 與 `rtmps://`。
-- **原畫質直通，省 CPU 資源**：伺服器不做轉碼，直接轉發原始影音封包（passthrough）。請在 OBS 統一輸出各平台相容的碼率，建議 `1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps`。
+- **原畫質直通，省 CPU 資源**：伺服器不做轉碼，直接轉發原始影音封包（passthrough），支援 H.264／AAC，也能原樣直通 Enhanced RTMP 的 HEVC／AV1／VP9 封包（見下方「支援的編碼」）。請在 OBS 統一輸出各平台相容的碼率，建議 `1080p60 / 6000 kbps / GOP 2s / AAC 128–160 kbps`（H.264＋AAC 相容性最好）。
 - **單一平台不穩不拖累全局**：每個轉推目標各自使用非阻塞轉發與丟幀保護（佇列滿載時優先丟棄非關鍵影格），並搭配 GOP Cache（保存從關鍵影格起的影音資料，讓剛連上的預覽或重連後的平台能更快取得可解碼畫面）。目標斷線時會以指數退避（`1s → 2s → 4s → 8s → 10s`）自動重連。
 - **轉推錯誤分類與停損**：平台明確拒絕（串流碼錯誤、目標被封鎖或格式無效）等永久性錯誤會立刻停止重連並在介面標示原因；可重試錯誤才會退避重連，連續失敗達 `RELAY_MAX_RETRIES` 次後停止並標示「重試已達上限」，不會無止境地重試。
 - **直播中熱切換**：正在直播時也能直接開關目標、新增目標、套用到金鑰或強制重連，不必中斷 OBS 推流。
@@ -73,6 +73,18 @@
 - **轉推目標（Relay Target）**：要轉發出去的目的地，包含平台、伺服器網址與串流碼。
 - **套用**：一個轉推目標可以同時套用到多把推流金鑰，共用同一份設定與串流碼（例如主用與備用 OBS 金鑰推到同一個頻道）。從某把金鑰移除時，只會取消這把金鑰的套用，目標本身會保留下來，其他金鑰也不受影響。
 - **一次性串流**：適合 Facebook 這類每次開播都會發新串流碼的平台。勾選後建立目標時可以先留空串流碼，等開播前或直播中再填入，直播結束後伺服器會自動清除這次用過的串流碼，避免下次誤推到舊場次。
+
+## 支援的編碼（Codec）與 Enhanced RTMP
+
+本伺服器只做原封包直通（passthrough），不轉碼；「支援」指的是能正確辨識封包並原樣轉送。建議一律使用 **H.264/AVC＋AAC**。
+
+| 類別 | 格式 | 行為 |
+|---|---|---|
+| 建議基準 | 舊式 FLV H.264/AVC（video codec id `7`，OBS 預設輸出）＋ AAC | 所有轉推平台與瀏覽器 HTTP-FLV 預覽皆相容；OBS 請使用這個組合。 |
+| Enhanced RTMP 直通 | H.264（FourCC `avc1`）、HEVC/H.265（`hvc1`／`hev1`，或舊式 codec id `12`）、AV1（`av01`）、VP9（`vp09`） | 封包（含 Enhanced 標頭與 FourCC）原樣保留並轉送到轉推目標、HTTP-FLV 與 DVR 錄影檔；入站 `connect` 結果與出站 `connect` 都會宣告 `fourCcList`。播不播得出來取決於下游平台是否支援 Enhanced RTMP；WebUI 的 HTTP-FLV 預覽走 `mpegts.js`，對 Enhanced 封包的支援有限且取決於瀏覽器／作業系統（可能只有黑畫面，但轉推本身仍會照送）。 |
+| 不支援 | 其他 Enhanced RTMP FourCC、其他舊式 FLV 影像 codec（H.263／VP6 等）、空封包或缺少 FourCC 的畸形 Enhanced 封包 | 入站即拒絕：記錄一行含 codec／FourCC 與 stream key `#id`（不含金鑰明文）的 log，透過 RTMP `onStatus` 回傳可讀錯誤（`NetStream.Publish.BadMedia`）並關閉該連線；無效封包不會進入 Hub、轉推、HTTP-FLV 或錄影。 |
+
+音訊建議使用 AAC（MP3、Opus 也能辨識並原樣轉送）。若推流端誤開 HEVC／AV1／VP9 而轉推目標不支援 Enhanced RTMP，平台端會自行拒絕或顯示黑畫面；此時請把 OBS 輸出改回 H.264＋AAC。詳細欄位說明見 [`docs/API.md`](docs/API.md)。
 
 ## 部署到 VPS（Caddy + systemd）
 
