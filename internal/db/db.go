@@ -172,6 +172,11 @@ CREATE TABLE IF NOT EXISTS alert_webhooks (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 `,
+	// v7: per-stream-key DVR recording toggle. New and existing keys default to
+	// recording on; the global RECORD_ENABLED master switch still wins.
+	`
+ALTER TABLE stream_keys ADD COLUMN record_enabled BOOLEAN NOT NULL DEFAULT 1;
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

@@ -102,6 +102,7 @@ export interface ServerInfo {
   rtmp_port: number;
   rtmps_enabled: boolean;
   rtmps_port: number;
+  record_enabled: boolean;
 }
 
 export interface StreamKey {
@@ -112,6 +113,7 @@ export interface StreamKey {
   stream_key: string;
   title: string;
   is_enabled: boolean;
+  record_enabled: boolean;
   created_at: string;
   is_live: boolean;
   relay_count: number;
@@ -211,6 +213,15 @@ export interface UpdateWebhookInput {
 
 export type StreamState = 'live' | 'reconnecting';
 
+export type RecordingState = 'recording' | 'limit_reached' | 'error';
+
+export interface Recording {
+  state: RecordingState;
+  bytes: number;
+  started_at: string;
+  filename?: string;
+}
+
 export interface Stream {
   id: number;
   stream_key_id: number;
@@ -233,6 +244,7 @@ export interface Stream {
   relays: Relay[];
   state: StreamState;
   grace_until?: string;
+  recording?: Recording;
 }
 
 export interface LatencySummary {
@@ -286,6 +298,7 @@ export interface CreateStreamKeyInput {
   stream_key?: string;
   title?: string;
   is_enabled?: boolean;
+  record_enabled?: boolean;
   user_id?: number;
 }
 
@@ -294,6 +307,7 @@ export interface UpdateStreamKeyInput {
   stream_key?: string;
   title?: string;
   is_enabled?: boolean;
+  record_enabled?: boolean;
 }
 
 export interface CreateRelayInput {

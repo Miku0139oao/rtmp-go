@@ -10,6 +10,7 @@ func clearEnv(t *testing.T) {
 		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_ALLOW_PLAINTEXT", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
 		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
 		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
+		"RECORD_ENABLED", "RECORD_DIR", "RECORD_MAX_SIZE_MB", "RECORD_MAX_TOTAL_GB", "RECORD_RETENTION_DAYS",
 	} {
 		t.Setenv(k, "")
 	}
@@ -156,5 +157,30 @@ func TestLoadIngestGracePeriod(t *testing.T) {
 		if got := Load().IngestGracePeriodSec; got != 10 {
 			t.Fatalf("invalid INGEST_GRACE_PERIOD_SEC=%q = %d, want default 10", bad, got)
 		}
+	}
+}
+
+func TestLoadRecording(t *testing.T) {
+	clearEnv(t)
+	cfg := Load()
+	if cfg.RecordEnabled || cfg.RecordDir != "./data/recordings" || cfg.RecordMaxSizeMB != 0 || cfg.RecordMaxTotalGB != 10 || cfg.RecordRetentionDays != 0 {
+		t.Fatalf("recording defaults = %+v", cfg)
+	}
+	t.Setenv("RECORD_ENABLED", "true")
+	t.Setenv("RECORD_DIR", "/var/lib/rtmp-relay/recordings")
+	t.Setenv("RECORD_MAX_SIZE_MB", "2048")
+	t.Setenv("RECORD_MAX_TOTAL_GB", "50")
+	t.Setenv("RECORD_RETENTION_DAYS", "14")
+	cfg = Load()
+	if !cfg.RecordEnabled || cfg.RecordDir != "/var/lib/rtmp-relay/recordings" || cfg.RecordMaxSizeMB != 2048 || cfg.RecordMaxTotalGB != 50 || cfg.RecordRetentionDays != 14 {
+		t.Fatalf("recording overrides not applied: %+v", cfg)
+	}
+	// Invalid or out-of-range values fall back to defaults.
+	t.Setenv("RECORD_MAX_SIZE_MB", "-1")
+	t.Setenv("RECORD_MAX_TOTAL_GB", "many")
+	t.Setenv("RECORD_RETENTION_DAYS", "999999")
+	cfg = Load()
+	if cfg.RecordMaxSizeMB != 0 || cfg.RecordMaxTotalGB != 10 || cfg.RecordRetentionDays != 0 {
+		t.Fatalf("invalid recording values not defaulted: %+v", cfg)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"rtmp-relay/internal/auth"
 	"rtmp-relay/internal/config"
 	"rtmp-relay/internal/db"
+	"rtmp-relay/internal/record"
 	"rtmp-relay/internal/rtmp"
 )
 
@@ -131,6 +132,22 @@ func main() {
 	keyLocker := api.NewStreamKeyLocker()
 	lifecycle := newRelayLifecycle(hub, database, relays, keyLocker)
 	lifecycle.alertNotify = alerts.Notify
+	// Local FLV backup recording (DVR): off unless RECORD_ENABLED=true. The
+	// recorder runs on its own goroutines with bounded buffers and never blocks
+	// ingest fan-out or relays.
+	var recorder *record.Manager
+	if cfg.RecordEnabled {
+		recorder = record.NewManager(hub, record.Options{
+			Enabled:       true,
+			Dir:           cfg.RecordDir,
+			MaxFileBytes:  int64(cfg.RecordMaxSizeMB) << 20,
+			MaxTotalBytes: int64(cfg.RecordMaxTotalGB) << 30,
+			Retention:     time.Duration(cfg.RecordRetentionDays) * 24 * time.Hour,
+			Logf:          log.Printf,
+		})
+		lifecycle.recorder = recorder
+		log.Printf("DVR recording enabled: dir=%s max_file=%dMiB max_total=%dGiB retention=%dd", cfg.RecordDir, cfg.RecordMaxSizeMB, cfg.RecordMaxTotalGB, cfg.RecordRetentionDays)
+	}
 	ingest := rtmp.NewServer(hub)
 	// Grace streams expired without a reconnect are finalized through the same
 	// lifecycle hook (stops relays, clears one-time secrets, emits alerts).
@@ -307,6 +324,7 @@ func main() {
 		LiveOneTimeTracker:        lifecycle,
 		Alerts:                    alerts,
 		AlertAllowPrivateNetworks: cfg.AlertAllowPrivateNetworks,
+		Recorder:                  recorder,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
@@ -341,6 +359,11 @@ func main() {
 	// running (Close prevents new publishes from starting relay sessions).
 	hub.KickAll()
 	relays.StopAll()
+	if recorder != nil {
+		// Streams finalize their recordings through the lifecycle on KickAll;
+		// Close flushes anything left and stops the retention sweeper.
+		recorder.Close()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {

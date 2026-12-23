@@ -112,6 +112,7 @@
   let keyTitle = $state('');
   let keyCustomSecret = $state('');
   let keyEnabled = $state(true);
+  let keyRecordEnabled = $state(true);
   let keyOwnerId = $state('');
   let keyFormError = $state<string | null>(null);
   let keySubmitting = $state(false);
@@ -372,6 +373,8 @@
   const noIngestListener = $derived(
     Boolean(serverInfo && !serverInfo.rtmp_enabled && !serverInfo.rtmps_enabled)
   );
+
+  const serverRecordDisabled = $derived(serverInfo !== null && !serverInfo.record_enabled);
 
   // Secret reveal helpers
   function clearAllRevealedSecrets() {
@@ -1050,6 +1053,7 @@
     keyTitle = '';
     keyCustomSecret = '';
     keyEnabled = true;
+    keyRecordEnabled = true;
     keyOwnerId = authStore.user ? String(authStore.user.id) : '';
     keyFormError = null;
     keyModalOpen = true;
@@ -1061,6 +1065,7 @@
     keyTitle = item.title;
     keyCustomSecret = item.stream_key;
     keyEnabled = item.is_enabled;
+    keyRecordEnabled = item.record_enabled;
     keyOwnerId = String(item.user_id);
     keyFormError = null;
     keyModalOpen = true;
@@ -1093,7 +1098,8 @@
           app_name: keyAppName.trim(),
           title: keyTitle.trim(),
           stream_key: keyCustomSecret.trim() || undefined,
-          is_enabled: keyEnabled
+          is_enabled: keyEnabled,
+          record_enabled: keyRecordEnabled
         });
         keysRequestSeq += 1;
         hideKeySecret(editingKey.id);
@@ -1105,11 +1111,13 @@
           title?: string;
           stream_key?: string;
           is_enabled?: boolean;
+          record_enabled?: boolean;
           user_id?: number;
         } = {
           app_name: keyAppName.trim(),
           title: keyTitle.trim(),
-          is_enabled: keyEnabled
+          is_enabled: keyEnabled,
+          record_enabled: keyRecordEnabled
         };
         if (keyCustomSecret.trim()) {
           payload.stream_key = keyCustomSecret.trim();
@@ -1833,6 +1841,26 @@
                         <span>{t('common.live')}</span>
                       </span>
                     {/if}
+                  {/if}
+                  {#if item.record_enabled}
+                    <span
+                      title={serverRecordDisabled
+                        ? t('targets.keyDvrServerDisabledTitle')
+                        : t('targets.keyDvrTitle')}
+                      class={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                        serverRecordDisabled
+                          ? 'border-white/12 bg-zinc-800/70 text-zinc-400'
+                          : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                      }`}
+                    >
+                      <span
+                        class={`h-1.5 w-1.5 rounded-full ${
+                          serverRecordDisabled ? 'bg-zinc-500' : 'bg-rose-400'
+                        }`}
+                        aria-hidden="true"
+                      ></span>
+                      <span>{t('targets.keyDvrBadge')}</span>
+                    </span>
                   {/if}
                 </div>
                 <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
@@ -2674,6 +2702,26 @@
         label={t('targets.enableKeyAria')}
         onchange={(next) => (keyEnabled = next)}
       />
+    </div>
+
+    <div class="flex items-start justify-between gap-4 rounded-xl border border-white/8 bg-zinc-900/60 px-4 py-3">
+      <div class="min-w-0">
+        <div class="text-sm font-medium text-zinc-200">{t('targets.recordKeyTitle')}</div>
+        <div class="mt-0.5 text-xs leading-relaxed text-zinc-400">{t('targets.recordKeyDesc')}</div>
+        {#if serverRecordDisabled}
+          <div class="mt-1.5 flex items-start gap-1.5 text-xs leading-relaxed text-amber-300/90">
+            <Icon name="info" size={13} class="mt-0.5 shrink-0 text-amber-400" />
+            <span>{t('targets.recordKeyServerDisabledHint')}</span>
+          </div>
+        {/if}
+      </div>
+      <div class="pt-0.5">
+        <Toggle
+          checked={keyRecordEnabled}
+          label={t('targets.recordKeyAria')}
+          onchange={(next) => (keyRecordEnabled = next)}
+        />
+      </div>
     </div>
   </form>
 

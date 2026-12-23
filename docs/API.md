@@ -140,7 +140,7 @@ passkeys.
 - `GET /api/v1/server-info` (any logged-in user) →
 
 ```json
-{ "public_domain": "stream.example.com", "rtmp_enabled": true, "rtmp_port": 1935, "rtmps_enabled": false, "rtmps_port": 1936 }
+{ "public_domain": "stream.example.com", "rtmp_enabled": true, "rtmp_port": 1935, "rtmps_enabled": false, "rtmps_port": 1936, "record_enabled": false }
 ```
 
 OBS server URLs are `rtmp://<public_domain>:<rtmp_port>/<app_name>` (when
@@ -153,6 +153,11 @@ may start as `false` and flip to `true` once the certificate files appear
 listener is active). If `public_domain` is empty the frontend should fall back
 to `window.location.hostname`.
 
+`record_enabled` is the global DVR master switch (`RECORD_ENABLED`, default
+`false`). When it is `false`, nothing is recorded regardless of per-key
+settings; when `true`, each stream key with `record_enabled: true` is written
+to a local FLV file while live.
+
 ## Stream Keys
 
 A normal user only sees and manages their own stream keys. An admin sees and
@@ -164,15 +169,20 @@ manages all.
 {
   "id": 3, "user_id": 1, "username": "admin",
   "app_name": "live", "stream_key": "sk_xxx", "title": "Main stream",
-  "is_enabled": true, "created_at": "2026-12-22T10:00:00Z",
+  "is_enabled": true, "record_enabled": true, "created_at": "2026-12-22T10:00:00Z",
   "is_live": true, "relay_count": 2, "enabled_relay_count": 1
 }
 ```
 
+`record_enabled` is the per-key DVR backup recording toggle (default `true`). It
+only takes effect while the server's global `record_enabled` master switch is
+on. Toggling it on a live stream starts or stops (finalizes) its recording
+immediately.
+
 - `GET /api/v1/stream-keys` → `{ "stream_keys": [StreamKey] }`
-- `POST /api/v1/stream-keys` — body `{ "app_name"?: string, "stream_key"?: string, "title"?: string, "is_enabled"?: bool, "user_id"?: number (admin only) }`
+- `POST /api/v1/stream-keys` — body `{ "app_name"?: string, "stream_key"?: string, "title"?: string, "is_enabled"?: bool, "record_enabled"?: bool, "user_id"?: number (admin only) }`
   - `stream_key` is generated server-side when omitted. → `201 { "stream_key": StreamKey }`
-- `PUT /api/v1/stream-keys/{id}` — body any subset of `{ "app_name", "stream_key", "title", "is_enabled" }` → `200 { "stream_key": StreamKey }`. Changing `stream_key` / `app_name` or disabling a live key kicks its live stream (changing `stream_key` also invalidates the old OBS ingest URL until OBS is updated). `stream_key` is limited to `[A-Za-z0-9_.-]{4,64}`; generated keys are `sk_` + 24 lowercase hex characters.
+- `PUT /api/v1/stream-keys/{id}` — body any subset of `{ "app_name", "stream_key", "title", "is_enabled", "record_enabled" }` → `200 { "stream_key": StreamKey }`. Changing `stream_key` / `app_name` or disabling a live key kicks its live stream (changing `stream_key` also invalidates the old OBS ingest URL until OBS is updated). `stream_key` is limited to `[A-Za-z0-9_.-]{4,64}`; generated keys are `sk_` + 24 lowercase hex characters.
 - `DELETE /api/v1/stream-keys/{id}` → `200 { "ok": true }` (kicks live stream and removes the key's relay bindings; shared relay targets themselves are kept in the owner's library).
 
 ## Relays
@@ -320,6 +330,23 @@ is bound to.
   enter the grace state.
 - `grace_until`: RFC3339 deadline of the reconnect window; present only while
   `state` is `"reconnecting"`.
+- `recording`: local FLV backup recording status; omitted when the stream is
+  not being recorded (recording disabled, or the key's `record_enabled` is
+  off). While present:
+
+```json
+{ "state": "recording", "bytes": 52428800, "started_at": "2026-12-22T10:00:01Z", "filename": "key3_20261222-100001Z_s12.flv" }
+```
+
+  - `state`: `"recording"` while writing; `"limit_reached"` when
+    `RECORD_MAX_SIZE_MB` / `RECORD_MAX_TOTAL_GB` stopped the recording;
+    `"error"` when the file could not be written. A stopped recording stays
+    visible (with its last byte count) until the broadcast ends.
+  - `filename` is the base name inside `RECORD_DIR`: key row id, UTC start
+    time and runtime stream id only — it never contains the stream key.
+  - During the ingest grace period the same recording continues across a
+    resume; it is finalized when the broadcast ends or the grace window
+    expires. Reconnecting FLV preview clients do not affect the recording.
 
 - `GET /api/v1/streams` → `{ "streams": [Stream] }` (admin: all; user: own only)
 - `DELETE /api/v1/streams/{id}` → `200 { "ok": true }` — kick the publisher (closes RTMP connection and all relays).
@@ -418,7 +445,8 @@ text frame immediately on connect and then every second:
   `GET /api/v1/access-log`); included only on admin connections (re-read on
   every tick, so a demoted user stops receiving it) and omitted otherwise.
 - `streams` uses the same `Stream` shape as `GET /streams` (including `state`
-  and, while reconnecting, `grace_until`, and `relays` with `state`,
+  and, while reconnecting, `grace_until`; `recording` while a DVR recording
+  session exists; and `relays` with `state`,
   `dropped_frames`, `reconnect_count`, `last_error`, `last_error_class`,
   `retry_exhausted`, `bitrate_kbps`, `bytes_sent`, `queue_len`).
 - For a non-admin connection, only that user's streams are included and the

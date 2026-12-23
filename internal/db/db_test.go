@@ -37,7 +37,7 @@ func TestUsersAndCascade(t *testing.T) {
 		t.Fatalf("EnsureAdmin on non-empty db = (%v,%v), want (false,nil)", created, err)
 	}
 
-	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "Title", true)
+	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "Title", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestLookupPublish(t *testing.T) {
 	ctx := context.Background()
 	d := openTest(t)
 	u, _ := d.CreateUser(ctx, "bob", "hash", RoleUser)
-	k, _ := d.CreateStreamKey(ctx, u.ID, "live", "secret-key", "Live", true)
+	k, _ := d.CreateStreamKey(ctx, u.ID, "live", "secret-key", "Live", true, true)
 
 	p, err := d.LookupPublish(ctx, "live", "secret-key")
 	if err != nil {
@@ -255,11 +255,11 @@ func TestOneTimeRelayTargetsAndSecretCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "One time", true)
+	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "One time", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
-	k2, err := d.CreateStreamKey(ctx, u.ID, "live", "key-2", "Other", true)
+	k2, err := d.CreateStreamKey(ctx, u.ID, "live", "key-2", "Other", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey 2: %v", err)
 	}
@@ -418,7 +418,7 @@ func TestOneTimeRelayTargetsAndSecretCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser carol: %v", err)
 	}
-	carolKey, err := d.CreateStreamKey(ctx, otherOwner.ID, "live", "carol-key", "Carol", true)
+	carolKey, err := d.CreateStreamKey(ctx, otherOwner.ID, "live", "carol-key", "Carol", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey carol: %v", err)
 	}
@@ -447,11 +447,11 @@ func TestSharedRelayTargetsBindings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	k1, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "One", true)
+	k1, err := d.CreateStreamKey(ctx, u.ID, "live", "key-1", "One", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
-	k2, err := d.CreateStreamKey(ctx, u.ID, "live", "key-2", "Two", true)
+	k2, err := d.CreateStreamKey(ctx, u.ID, "live", "key-2", "Two", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey 2: %v", err)
 	}
@@ -713,9 +713,9 @@ func TestVisibleRelayTargetsAndBindingHelpers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser bob: %v", err)
 	}
-	a1, _ := d.CreateStreamKey(ctx, alice.ID, "live", "alice-1", "A1", true)
-	a2, _ := d.CreateStreamKey(ctx, alice.ID, "live", "alice-2", "A2", true)
-	b1, _ := d.CreateStreamKey(ctx, bob.ID, "live", "bob-1", "B1", true)
+	a1, _ := d.CreateStreamKey(ctx, alice.ID, "live", "alice-1", "A1", true, true)
+	a2, _ := d.CreateStreamKey(ctx, alice.ID, "live", "alice-2", "A2", true, true)
+	b1, _ := d.CreateStreamKey(ctx, bob.ID, "live", "bob-1", "B1", true, true)
 	mk := func(owner, keyID int64, name string, keys []int64) *RelayTarget {
 		t.Helper()
 		rt, err := d.CreateRelayTargetWithBindings(ctx, &RelayTarget{
@@ -785,7 +785,7 @@ func TestUpdateRelayTargetFieldsGuardsSecretInvariant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
-	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-ot", "OT", true)
+	k, err := d.CreateStreamKey(ctx, u.ID, "live", "key-ot", "OT", true, true)
 	if err != nil {
 		t.Fatalf("CreateStreamKey: %v", err)
 	}
@@ -848,5 +848,94 @@ func TestUpdateRelayTargetFieldsGuardsSecretInvariant(t *testing.T) {
 	}
 	if _, err := d.SetRelayEnabled(ctx, 99999, true); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("SetRelayEnabled missing id err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestStreamKeyRecordEnabled(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k, err := d.CreateStreamKey(ctx, u.ID, "live", "rec-key", "Rec", true, false)
+	if err != nil {
+		t.Fatalf("CreateStreamKey: %v", err)
+	}
+	if k.RecordEnabled {
+		t.Fatalf("created key RecordEnabled = true, want false")
+	}
+	k.RecordEnabled = true
+	updated, err := d.UpdateStreamKey(ctx, k)
+	if err != nil {
+		t.Fatalf("UpdateStreamKey: %v", err)
+	}
+	if !updated.RecordEnabled {
+		t.Fatalf("updated key RecordEnabled = false, want true")
+	}
+	got, err := d.GetStreamKey(ctx, k.ID)
+	if err != nil || !got.RecordEnabled {
+		t.Fatalf("GetStreamKey RecordEnabled = %v err=%v, want true", got != nil && got.RecordEnabled, err)
+	}
+	listed, err := d.ListStreamKeys(ctx, &u.ID)
+	if err != nil || len(listed) != 1 || !listed[0].RecordEnabled {
+		t.Fatalf("ListStreamKeys record_enabled not persisted: %+v err=%v", listed, err)
+	}
+}
+
+func TestMigrationV6ToV7RecordEnabledDefaultsTrue(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v6.db")
+
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 6`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'alice', 'h', 'user', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled) VALUES
+  (1, 1, 'live', 'sk_alice', 'Alice', 1),
+  (2, 1, 'live', 'sk_bob', 'Bob', 0);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v6 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, len(migrations))
+	}
+	for _, id := range []int64{1, 2} {
+		got, err := d.GetStreamKey(ctx, id)
+		if err != nil {
+			t.Fatalf("GetStreamKey %d: %v", id, err)
+		}
+		if !got.RecordEnabled {
+			t.Fatalf("migrated stream key %d record_enabled = false, want true", id)
+		}
+	}
+	// New keys without an explicit flag also default to recording enabled.
+	created, err := d.CreateStreamKey(ctx, 1, "live", "sk_carol", "Carol", true, true)
+	if err != nil {
+		t.Fatalf("CreateStreamKey: %v", err)
+	}
+	if !created.RecordEnabled {
+		t.Fatal("new stream key record_enabled = false, want true")
 	}
 }

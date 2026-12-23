@@ -11,11 +11,23 @@ import (
 
 // ServerInfo is returned by GET /api/v1/server-info.
 type ServerInfo struct {
-	PublicDomain string `json:"public_domain"`
-	RTMPEnabled  bool   `json:"rtmp_enabled"`
-	RTMPPort     int    `json:"rtmp_port"`
-	RTMPSEnabled bool   `json:"rtmps_enabled"`
-	RTMPSPort    int    `json:"rtmps_port"`
+	PublicDomain  string `json:"public_domain"`
+	RTMPEnabled   bool   `json:"rtmp_enabled"`
+	RTMPPort      int    `json:"rtmp_port"`
+	RTMPSEnabled  bool   `json:"rtmps_enabled"`
+	RTMPSPort     int    `json:"rtmps_port"`
+	RecordEnabled bool   `json:"record_enabled"`
+}
+
+// RecordingView describes the local FLV backup recording of a live stream.
+// State is "recording", "limit_reached" (a size cap stopped recording) or
+// "error" (the file could not be written). Filename is the base name inside
+// the server's recording directory and never contains the stream key.
+type RecordingView struct {
+	State     string    `json:"state"`
+	Bytes     int64     `json:"bytes"`
+	StartedAt time.Time `json:"started_at"`
+	Filename  string    `json:"filename,omitempty"`
 }
 
 // RelayView is the API representation of a shared relay target merged with
@@ -69,6 +81,26 @@ type StreamView struct {
 	// when the reconnect window closes; omitted unless State is reconnecting.
 	State      string     `json:"state"`
 	GraceUntil *time.Time `json:"grace_until,omitempty"`
+	// Recording describes the stream's local FLV backup recording; omitted when
+	// no recording session exists (recording disabled or turned off for the key).
+	Recording *RecordingView `json:"recording,omitempty"`
+}
+
+// recordingViewFor returns the recording status of streamID, or nil.
+func (rt *Router) recordingViewFor(streamID uint64) *RecordingView {
+	if rt.recorder == nil {
+		return nil
+	}
+	st, ok := rt.recorder.Status(streamID)
+	if !ok {
+		return nil
+	}
+	return &RecordingView{
+		State:     st.State,
+		Bytes:     st.Bytes,
+		StartedAt: st.StartedAt,
+		Filename:  st.Filename,
+	}
 }
 
 // MaskSecret masks a secret, exposing only its last 4 characters. An empty

@@ -17,6 +17,7 @@ type StreamKey struct {
 	StreamKey         string    `json:"stream_key"`
 	Title             string    `json:"title"`
 	IsEnabled         bool      `json:"is_enabled"`
+	RecordEnabled     bool      `json:"record_enabled"`
 	CreatedAt         time.Time `json:"created_at"`
 	IsLive            bool      `json:"is_live"`
 	RelayCount        int       `json:"relay_count"`
@@ -37,7 +38,7 @@ type PublishAuth struct {
 }
 
 const streamKeySelect = `
-SELECT sk.id, sk.user_id, u.username, sk.app_name, sk.stream_key, sk.title, sk.is_enabled, sk.created_at,
+SELECT sk.id, sk.user_id, u.username, sk.app_name, sk.stream_key, sk.title, sk.is_enabled, sk.record_enabled, sk.created_at,
        (SELECT COUNT(*) FROM stream_key_relays skr WHERE skr.stream_key_id = sk.id),
        (SELECT COUNT(*) FROM stream_key_relays skr JOIN relay_targets rt ON rt.id = skr.relay_target_id WHERE skr.stream_key_id = sk.id AND rt.is_enabled = 1)
 FROM stream_keys sk
@@ -45,7 +46,7 @@ JOIN users u ON u.id = sk.user_id`
 
 func scanStreamKey(s interface{ Scan(...any) error }) (*StreamKey, error) {
 	var k StreamKey
-	if err := s.Scan(&k.ID, &k.UserID, &k.Username, &k.AppName, &k.StreamKey, &k.Title, &k.IsEnabled, &k.CreatedAt, &k.RelayCount, &k.EnabledRelayCount); err != nil {
+	if err := s.Scan(&k.ID, &k.UserID, &k.Username, &k.AppName, &k.StreamKey, &k.Title, &k.IsEnabled, &k.RecordEnabled, &k.CreatedAt, &k.RelayCount, &k.EnabledRelayCount); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -56,10 +57,10 @@ func scanStreamKey(s interface{ Scan(...any) error }) (*StreamKey, error) {
 }
 
 // CreateStreamKey inserts a new stream key.
-func (d *DB) CreateStreamKey(ctx context.Context, userID int64, appName, key, title string, enabled bool) (*StreamKey, error) {
+func (d *DB) CreateStreamKey(ctx context.Context, userID int64, appName, key, title string, enabled, recordEnabled bool) (*StreamKey, error) {
 	res, err := d.sql.ExecContext(ctx,
-		`INSERT INTO stream_keys (user_id, app_name, stream_key, title, is_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		userID, appName, key, title, enabled, now())
+		`INSERT INTO stream_keys (user_id, app_name, stream_key, title, is_enabled, record_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		userID, appName, key, title, enabled, recordEnabled, now())
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrConflict
@@ -103,8 +104,8 @@ func (d *DB) ListStreamKeys(ctx context.Context, userID *int64) ([]StreamKey, er
 // UpdateStreamKey writes all mutable fields of an existing stream key.
 func (d *DB) UpdateStreamKey(ctx context.Context, k *StreamKey) (*StreamKey, error) {
 	res, err := d.sql.ExecContext(ctx,
-		`UPDATE stream_keys SET app_name = ?, stream_key = ?, title = ?, is_enabled = ? WHERE id = ?`,
-		k.AppName, k.StreamKey, k.Title, k.IsEnabled, k.ID)
+		`UPDATE stream_keys SET app_name = ?, stream_key = ?, title = ?, is_enabled = ?, record_enabled = ? WHERE id = ?`,
+		k.AppName, k.StreamKey, k.Title, k.IsEnabled, k.RecordEnabled, k.ID)
 	if err != nil {
 		if isUniqueErr(err) {
 			return nil, ErrConflict

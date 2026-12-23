@@ -94,11 +94,12 @@ func (rt *Router) handleListStreamKeys(w http.ResponseWriter, r *http.Request) {
 func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) {
 	caller := auth.UserFromContext(r.Context())
 	var req struct {
-		AppName   *string `json:"app_name"`
-		StreamKey *string `json:"stream_key"`
-		Title     *string `json:"title"`
-		IsEnabled *bool   `json:"is_enabled"`
-		UserID    *int64  `json:"user_id"`
+		AppName       *string `json:"app_name"`
+		StreamKey     *string `json:"stream_key"`
+		Title         *string `json:"title"`
+		IsEnabled     *bool   `json:"is_enabled"`
+		RecordEnabled *bool   `json:"record_enabled"`
+		UserID        *int64  `json:"user_id"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -126,6 +127,10 @@ func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) 
 	enabled := true
 	if req.IsEnabled != nil {
 		enabled = *req.IsEnabled
+	}
+	recordEnabled := true
+	if req.RecordEnabled != nil {
+		recordEnabled = *req.RecordEnabled
 	}
 	ownerID := caller.ID
 	if auth.IsAdmin(caller) && req.UserID != nil && *req.UserID > 0 {
@@ -161,7 +166,7 @@ func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) 
 				writeErr(w, http.StatusInternalServerError, "failed to generate stream key")
 				return
 			}
-			created, err = rt.db.CreateStreamKey(r.Context(), ownerID, appName, gen, title, enabled)
+			created, err = rt.db.CreateStreamKey(r.Context(), ownerID, appName, gen, title, enabled, recordEnabled)
 			if err == nil {
 				break
 			}
@@ -170,7 +175,7 @@ func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	} else {
-		created, err = rt.db.CreateStreamKey(r.Context(), ownerID, appName, key, title, enabled)
+		created, err = rt.db.CreateStreamKey(r.Context(), ownerID, appName, key, title, enabled, recordEnabled)
 	}
 	if err != nil {
 		if errors.Is(err, db.ErrConflict) {
@@ -201,16 +206,18 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		AppName   *string `json:"app_name"`
-		StreamKey *string `json:"stream_key"`
-		Title     *string `json:"title"`
-		IsEnabled *bool   `json:"is_enabled"`
+		AppName       *string `json:"app_name"`
+		StreamKey     *string `json:"stream_key"`
+		Title         *string `json:"title"`
+		IsEnabled     *bool   `json:"is_enabled"`
+		RecordEnabled *bool   `json:"record_enabled"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	oldApp, oldKey := k.AppName, k.StreamKey
+	oldRecord := k.RecordEnabled
 	if req.AppName != nil {
 		app := db.NormalizeApp(*req.AppName)
 		if msg := validateAppName(app); msg != "" {
@@ -238,6 +245,9 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 	if req.IsEnabled != nil {
 		k.IsEnabled = *req.IsEnabled
 	}
+	if req.RecordEnabled != nil {
+		k.RecordEnabled = *req.RecordEnabled
+	}
 	updated, err := rt.db.UpdateStreamKey(r.Context(), k)
 	if err != nil {
 		if errors.Is(err, db.ErrConflict) {
@@ -254,6 +264,18 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 	// Disabling the key or changing its publish path disconnects a live publisher.
 	if !updated.IsEnabled || updated.AppName != oldApp || updated.StreamKey != oldKey {
 		rt.hub.KickStreamKey(updated.ID)
+	}
+	// Toggling the per-key recording switch applies to a live broadcast at once
+	// (the global RECORD_ENABLED master switch still wins inside the recorder;
+	// Stop/Start never block on disk I/O while this handler holds the key lock).
+	if updated.RecordEnabled != oldRecord {
+		if stream := rt.hub.FindByStreamKeyID(updated.ID); stream != nil && rt.recorder != nil {
+			if updated.RecordEnabled {
+				rt.recorder.Start(stream)
+			} else {
+				rt.recorder.Stop(stream)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"stream_key": rt.streamKeyView(updated)})
 }

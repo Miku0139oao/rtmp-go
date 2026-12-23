@@ -289,6 +289,16 @@ export const zhHant = {
   'streams.stateReconnectingCountdown': '等待重連（{seconds}s）',
   'streams.reconnectingHintCountdown': '推流端已斷線，保留轉推連線等待重連（剩餘 {seconds} 秒）',
   'streams.reconnectingHint': '推流端已斷線，保留轉推連線等待重連',
+  'streams.recordingBadge': '錄影中',
+  'streams.recordingTooltip': '錄影寫入中：{filename}',
+  'streams.recordingLimitBadge': '錄影已停止',
+  'streams.recordingLimitTooltip': '已達錄影容量上限',
+  'streams.recordingErrorBadge': '錄影失敗',
+  'streams.recordingErrorTooltip': '無法寫入錄影檔案',
+  'streams.recordingLimitHint':
+    '本地錄影已停止：已達伺服器容量上限（RECORD_MAX_SIZE_MB / RECORD_MAX_TOTAL_GB）。已錄製 {size}。',
+  'streams.recordingErrorHint':
+    '本地錄影失敗：無法寫入錄影檔案，請檢查伺服器日誌與磁碟空間／權限。',
   'streams.preview': '預覽',
   'streams.kick': '踢出推流',
   'streams.relaysCount': '轉推 ({connected}/{total})',
@@ -402,6 +412,10 @@ export const zhHant = {
   'targets.emptyKeysDesc':
     '建立後即可在 OBS 填入伺服器位址與推流金鑰；既有的轉推目標可再套用到新金鑰。',
   'targets.toggleKeyAria': '啟用或停用金鑰「{name}」',
+  'targets.keyDvrBadge': '錄影',
+  'targets.keyDvrTitle': '開播時將進行本地 FLV 錄影備份',
+  'targets.keyDvrServerDisabledTitle':
+    '伺服器目前未啟用錄影（RECORD_ENABLED=false）；啟用後此金鑰將會自動錄影',
   'targets.obsServerLabel': 'OBS 推流伺服器',
   'targets.streamKeyLabel': '推流金鑰',
   'targets.showKeyAria': '顯示推流金鑰',
@@ -555,6 +569,12 @@ export const zhHant = {
   'targets.enableKeyTitle': '啟用此推流金鑰',
   'targets.enableKeyDesc': '關閉後將禁止此金鑰推流。',
   'targets.enableKeyAria': '啟用推流金鑰',
+  'targets.recordKeyTitle': '本地錄影備份',
+  'targets.recordKeyDesc':
+    '開播時將原始串流存為伺服器本地 FLV 備份檔（需伺服器啟用 RECORD_ENABLED）。直播中切換會即時生效，不中斷推流。',
+  'targets.recordKeyAria': '本地錄影備份',
+  'targets.recordKeyServerDisabledHint':
+    '伺服器目前未啟用全域錄影（RECORD_ENABLED=false）；此金鑰的設定會儲存，待伺服器啟用後生效。',
   'targets.keySubmitCreate': '建立金鑰',
 
   // Targets confirm dialogs
