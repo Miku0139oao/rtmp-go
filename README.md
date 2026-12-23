@@ -37,6 +37,27 @@
 - **操作稽核紀錄（管理員）**：帳號、Passkey、推流金鑰、轉推目標（新增／修改／刪除、綁定、熱開關、強制重連）、Webhook 與設定匯入等關鍵寫入操作都會寫入 SQLite 的 `audit_logs` 表；「稽核紀錄」頁可依動作、操作者、結果、目標類型與關鍵字篩選並分頁檢視。每筆記錄含操作者帳號／角色、動作、目標 ID 與名稱、來源 IP、成功或失敗與 HTTP 狀態碼；密碼、推流金鑰、轉推串流碼、Webhook URL／密鑰／Token 等敏感欄位絕不寫入 detail。
 - **設定匯出與匯入（管理員）**：在「稽核紀錄」頁可將使用者、推流金鑰、共享轉推目標、綁定關係與 Webhook 結構匯出為帶 `schema_version` 的 JSON（所有秘密欄位一律省略並列於 `omitted_fields`）；匯入前可先 dry-run 預覽各區段的新增／更新／跳過數量與警告，確認後才寫入並記錄 Audit Log。匯入不會刪除既有資料，缺少秘密的新轉推目標與 Webhook 會以停用狀態建立並提示重新輸入。
 
+## 與其他方案的差異
+
+| 方案 | 定位 | 和本專案的差別 |
+|---|---|---|
+| **MediaMTX** | 純 Go 多協議媒體伺服器（RTSP／RTMP／WebRTC／SRT／HLS 等） | 協議與輸出格式最完整，適合通用串流與邊緣分發；本專案不做 HLS／DASH／SRT／WebRTC，專注 RTMP／RTMPS 入站、多平台「共享轉推目標」、一次性串流碼，以及內建 WebUI／RBAC／Passkey／稽核／告警 |
+| **SRS** | C++ 功能完整的媒體伺服器（轉碼、HLS／WebRTC／SRT、叢集） | 功能多、資源與部署需求也較高；本專案零轉碼、零 CGo、零 FFmpeg，單一靜態執行檔即可在小型 VPS 上把 OBS 同步轉推到多個平台 |
+| **nginx-rtmp-module** | 經典 nginx C 模組 | 需自行編譯 nginx 與手寫設定，沒有內建管理介面、帳號權限、稽核與共享轉推目標；本專案內嵌 WebUI 與完整管理 API，HTTPS WebUI 仍可交給 Caddy 等反向代理 |
+| **rtmp-relay（本專案）** | 專為「一次推流、多平台轉推」設計的輕量直播轉推器 | 純 Go 單一靜態執行檔；RTMPS 入站與憑證熱載入內建；適合自架 VPS 的個人／小團隊直播 |
+
+限制：不做轉碼（平台需要不同編碼時請在 OBS 端設定），不提供 HLS／DASH／SRT／WebRTC 輸出；HTTPS 的 WebUI 由 Caddy 等反向代理提供。
+
+## 介面截圖
+
+實際執行畫面（非示意圖）：
+
+| 總覽 Dashboard | 轉推目標 | 存取日誌 |
+|---|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![轉推目標](docs/screenshots/stream-keys.png) | ![存取日誌](docs/screenshots/access-log.png) |
+
+> 即時預覽（HTTP-FLV）畫面截圖尚未收錄，歡迎維護者補上。
+
 ## 快速開始（本機試跑）
 
 1. **準備環境**：安裝 Go 1.26 以上（`go.mod` 指定 `go 1.26.0`）。只是試跑不需要 Node.js，因為前端編譯結果已內嵌在 repo 中。
@@ -128,6 +149,7 @@ docker compose up -d --build
 - **連接埠**：
   - `1936:1936`：RTMPS 入站，對外開放給 OBS 推流。
   - `127.0.0.1:8080:8080`：WebUI／API／HTTP-FLV，只監聽主機 loopback，交由你既有的 Caddy 或 Nginx 反向代理做 HTTPS。
+- **健康檢查**：`GET /healthz` 免登入、輕量且不洩漏任何設定或串流狀態，回傳 `{"status":"ok"}`；[`Dockerfile`](Dockerfile) 與 [`docker-compose.yml`](docker-compose.yml) 的 `HEALTHCHECK` 都打這個端點。
 - **由 Compose 覆寫的環境變數**（`.env` 不用另外改這四項）：
   - `HTTP_ADDR=0.0.0.0:8080`（容器內需要監聽所有介面，主機端仍只綁 loopback）
   - `DB_PATH=/var/lib/rtmp-relay/rtmp-relay.db`
@@ -358,12 +380,14 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - **操作稽核與設定備份**：稽核紀錄寫入與篩選分頁、各類變更操作的 action／失敗狀態碼、敏感值遮罩、留存筆數與天數清理、設定匯出不含任何秘密與 `omitted_fields`、匯入 dry-run 與正式套用、冪等重匯、使用者／金鑰／轉推／Webhook 規則與警告、SSRF 與欄位驗證、1 MiB 上限、schema 版本與未知欄位拒絕。
 - **本地 FLV 備份錄影（DVR）**：預設關閉；輸出檔案含有效 FLV Header、metadata、Sequence Headers 與連續 Tag、檔名不含推流金鑰、跨斷線緩衝重連時間戳單調、mid-GOP 開錄等待關鍵影格、單檔與總容量上限停止錄影並標示 `limit_reached`、慢速磁碟佇列滿載時丟棄錄影封包而不阻塞 Hub 廣播、過期檔案清理、推流結束與優雅關閉時 flush 收尾、逐把金鑰開關與直播中熱切換、API `recording` 狀態與 `record_enabled` 欄位。
 
-## CI
+## CI 與 Release
 
 GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 push 到 `main` 與 pull request 時執行兩個 job：
 
 - **Go**：`gofmt` 檢查、`go mod tidy -diff`、`go vet ./...`、`go test -race ./... -count=1` 與 Linux amd64 靜態建置。
 - **Web**：`pnpm install --frozen-lockfile`、`pnpm check`、`pnpm build`，並驗證提交的 `internal/api/dist` 與前端原始碼同步。
+
+推送 `v*` tag（例如 `git tag v1.0.0 && git push origin v1.0.0`）會觸發 [`.github/workflows/release.yml`](.github/workflows/release.yml)：執行測試後以 `CGO_ENABLED=0` 建置 Linux `amd64`／`arm64` 靜態執行檔，透過 `-ldflags -X main.version／main.commit／main.buildTime` 注入版本、commit 與建置時間（啟動 log 與 `GET /api/v1/server-info` 會顯示），產生 `SHA256SUMS` 並上傳到 GitHub Release。
 
 ## API
 

@@ -16,7 +16,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web /src/internal/api/dist ./internal/api/dist
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/rtmp-relay ./cmd/server
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildTime=${BUILD_TIME}" \
+    -o /out/rtmp-relay ./cmd/server
 
 # ---- Stage 3: minimal runtime image (non-root) ----
 FROM alpine:3.22
@@ -39,6 +44,6 @@ EXPOSE 1936 8080
 VOLUME ["/var/lib/rtmp-relay"]
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1
+    CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 
 ENTRYPOINT ["/usr/local/bin/rtmp-relay"]

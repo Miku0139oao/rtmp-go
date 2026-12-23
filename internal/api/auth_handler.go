@@ -197,5 +197,8 @@ func (rt *Router) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 		RTMPSEnabled:  rtmpsEnabled,
 		RTMPSPort:     rt.opts.RTMPSPort,
 		RecordEnabled: rt.recorder.Enabled(),
+		Version:       rt.opts.Version,
+		Commit:        rt.opts.Commit,
+		BuiltAt:       rt.opts.BuildTime,
 	})
 }

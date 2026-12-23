@@ -45,6 +45,7 @@ func validateAdminPassword(pw string, placeholder bool) string {
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("[rtmp-relay] ")
+	log.Printf("starting version=%s commit=%s built=%s", version, commit, buildTime)
 	cfg := config.Load()
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -327,6 +328,9 @@ func main() {
 		Recorder:                  recorder,
 		AuditRetentionDays:        cfg.AuditRetentionDays,
 		AuditMaxEntries:           cfg.AuditMaxEntries,
+		Version:                   version,
+		Commit:                    commit,
+		BuildTime:                 buildTime,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
