@@ -11,6 +11,7 @@ func clearEnv(t *testing.T) {
 		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
 		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
 		"RECORD_ENABLED", "RECORD_DIR", "RECORD_MAX_SIZE_MB", "RECORD_MAX_TOTAL_GB", "RECORD_RETENTION_DAYS",
+		"AUDIT_LOG_RETENTION_DAYS", "AUDIT_LOG_MAX_ENTRIES",
 	} {
 		t.Setenv(k, "")
 	}
@@ -182,5 +183,38 @@ func TestLoadRecording(t *testing.T) {
 	cfg = Load()
 	if cfg.RecordMaxSizeMB != 0 || cfg.RecordMaxTotalGB != 10 || cfg.RecordRetentionDays != 0 {
 		t.Fatalf("invalid recording values not defaulted: %+v", cfg)
+	}
+}
+
+func TestLoadAuditLog(t *testing.T) {
+	clearEnv(t)
+	cfg := Load()
+	if cfg.AuditRetentionDays != 90 || cfg.AuditMaxEntries != 10000 {
+		t.Fatalf("audit defaults = days:%d max:%d", cfg.AuditRetentionDays, cfg.AuditMaxEntries)
+	}
+	t.Setenv("AUDIT_LOG_RETENTION_DAYS", "30")
+	t.Setenv("AUDIT_LOG_MAX_ENTRIES", "500")
+	cfg = Load()
+	if cfg.AuditRetentionDays != 30 || cfg.AuditMaxEntries != 500 {
+		t.Fatalf("audit overrides not applied: days:%d max:%d", cfg.AuditRetentionDays, cfg.AuditMaxEntries)
+	}
+	// Zero disables the corresponding pruning rule.
+	t.Setenv("AUDIT_LOG_RETENTION_DAYS", "0")
+	t.Setenv("AUDIT_LOG_MAX_ENTRIES", "0")
+	cfg = Load()
+	if cfg.AuditRetentionDays != 0 || cfg.AuditMaxEntries != 0 {
+		t.Fatalf("audit zero values not applied: days:%d max:%d", cfg.AuditRetentionDays, cfg.AuditMaxEntries)
+	}
+	for _, bad := range []string{"-1", "3651", "abc"} {
+		t.Setenv("AUDIT_LOG_RETENTION_DAYS", bad)
+		if got := Load().AuditRetentionDays; got != 90 {
+			t.Fatalf("invalid AUDIT_LOG_RETENTION_DAYS=%q = %d, want default 90", bad, got)
+		}
+	}
+	for _, bad := range []string{"-1", "1000001", "many"} {
+		t.Setenv("AUDIT_LOG_MAX_ENTRIES", bad)
+		if got := Load().AuditMaxEntries; got != 10000 {
+			t.Fatalf("invalid AUDIT_LOG_MAX_ENTRIES=%q = %d, want default 10000", bad, got)
+		}
 	}
 }

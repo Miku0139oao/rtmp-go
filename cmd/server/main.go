@@ -325,6 +325,8 @@ func main() {
 		Alerts:                    alerts,
 		AlertAllowPrivateNetworks: cfg.AlertAllowPrivateNetworks,
 		Recorder:                  recorder,
+		AuditRetentionDays:        cfg.AuditRetentionDays,
+		AuditMaxEntries:           cfg.AuditMaxEntries,
 	}, database, hub, relays, tokens)
 
 	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)

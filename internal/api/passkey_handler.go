@@ -547,6 +547,7 @@ func (rt *Router) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Req
 		return
 	}
 	log.Printf("api: passkey %d registered for user %d (%q)", saved.ID, caller.ID, saved.Name)
+	auditSetTarget(r, saved.ID, saved.Name)
 	writeJSON(w, http.StatusCreated, map[string]any{"passkey": passkeyView(saved)})
 }
 
@@ -571,6 +572,9 @@ func (rt *Router) handleDeletePasskey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid passkey id")
 		return
+	}
+	if p, perr := rt.db.GetPasskeyByID(r.Context(), id); perr == nil && p.UserID == caller.ID {
+		auditSetTarget(r, p.ID, p.Name)
 	}
 	if err := rt.db.DeletePasskey(r.Context(), id, caller.ID); err != nil {
 		if errors.Is(err, db.ErrNotFound) {

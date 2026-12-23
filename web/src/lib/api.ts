@@ -1,6 +1,9 @@
 import { t } from './i18n/index.svelte';
 import type {
   AccessLogResponse,
+  AuditLogQuery,
+  AuditLogResponse,
+  ConfigImportResult,
   CreateRelayInput,
   CreateStreamKeyInput,
   CreateUserInput,
@@ -342,5 +345,146 @@ export const api = {
   },
   deleteUser(id: number): Promise<{ ok: boolean }> {
     return request<{ ok: boolean }>(`/users/${id}`, { method: 'DELETE' });
+  },
+
+  // Audit Log (admin only)
+  listAuditLogs(params: AuditLogQuery = {}): Promise<AuditLogResponse> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) {
+      query.set('limit', String(params.limit));
+    }
+    if (params.offset !== undefined) {
+      query.set('offset', String(params.offset));
+    }
+    if (params.action?.trim()) {
+      query.set('action', params.action.trim());
+    }
+    if (params.actor?.trim()) {
+      query.set('actor', params.actor.trim());
+    }
+    if (params.result === 'success' || params.result === 'failure') {
+      query.set('result', params.result);
+    }
+    if (params.target_type?.trim()) {
+      query.set('target_type', params.target_type.trim());
+    }
+    if (params.q?.trim()) {
+      query.set('q', params.q.trim());
+    }
+    const qs = query.toString();
+    return request<AuditLogResponse>(qs ? `/audit-logs?${qs}` : '/audit-logs');
+  },
+
+  // Config Export / Import (admin only)
+  async exportConfig(): Promise<string> {
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/config/export`, {
+        credentials: 'include'
+      });
+    } catch {
+      throw new ApiError(0, t('errors.network'));
+    }
+
+    if (!response.ok) {
+      const contentType = response.headers.get('content-type') ?? '';
+      let data: unknown = null;
+      if (contentType.includes('application/json')) {
+        try {
+          data = await response.json();
+        } catch {
+          data = null;
+        }
+      } else {
+        const text = await response.text().catch(() => '');
+        data = text ? { error: text } : null;
+      }
+
+      const message =
+        data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+          ? data.error
+          : t('errors.requestFailed', { status: response.status });
+
+      if (response.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+      throw new ApiError(response.status, message);
+    }
+
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const filename = parseContentDispositionFilename(disposition) ?? 'rtmp-relay-config.json';
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return filename;
+  },
+
+  async importConfig(file: File, dryRun: boolean): Promise<ConfigImportResult> {
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/config/import?dry_run=${dryRun ? 'true' : 'false'}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json'
+        },
+        body: file
+      });
+    } catch {
+      throw new ApiError(0, t('errors.network'));
+    }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    let data: unknown = null;
+    if (contentType.includes('application/json')) {
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+    } else {
+      const text = await response.text().catch(() => '');
+      data = text ? { error: text } : null;
+    }
+
+    if (!response.ok) {
+      const message =
+        data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+          ? data.error
+          : t('errors.requestFailed', { status: response.status });
+
+      if (response.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+      throw new ApiError(response.status, message);
+    }
+
+    return data as ConfigImportResult;
   }
 };
+
+function parseContentDispositionFilename(header: string): string | null {
+  if (!header) return null;
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim()).replace(/[/\\]/g, '').trim();
+      if (decoded) return decoded;
+    } catch {
+      // Fallback to standard filename parameter below
+    }
+  }
+  const match = header.match(/filename\s*=\s*"?([^";]+)"?/i);
+  if (match?.[1]) {
+    const cleaned = match[1].trim().replace(/[/\\]/g, '').trim();
+    if (cleaned) return cleaned;
+  }
+  return null;
+}

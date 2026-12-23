@@ -59,6 +59,12 @@ type Config struct {
 	// (0 = keep forever).
 	RecordRetentionDays int
 
+	// AuditRetentionDays deletes audit log entries older than this many days
+	// (0 = keep forever).
+	AuditRetentionDays int
+	// AuditMaxEntries keeps at most this many audit log entries (0 = unlimited).
+	AuditMaxEntries int
+
 	JWTSecret          string
 	JWTSecretGenerated bool
 
@@ -95,6 +101,9 @@ func Load() *Config {
 		RecordMaxSizeMB:     envIntInRange("RECORD_MAX_SIZE_MB", 0, 0, 1<<20),
 		RecordMaxTotalGB:    envIntInRange("RECORD_MAX_TOTAL_GB", 10, 0, 1024),
 		RecordRetentionDays: envIntInRange("RECORD_RETENTION_DAYS", 0, 0, 3650),
+
+		AuditRetentionDays: envIntInRange("AUDIT_LOG_RETENTION_DAYS", 90, 0, 3650),
+		AuditMaxEntries:    envIntInRange("AUDIT_LOG_MAX_ENTRIES", 10000, 0, 1000000),
 
 		JWTSecret:     strings.TrimSpace(os.Getenv("JWT_SECRET")),
 		AdminUsername: env("ADMIN_USERNAME", "admin"),

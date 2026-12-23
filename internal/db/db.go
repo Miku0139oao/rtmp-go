@@ -177,6 +177,28 @@ CREATE TABLE IF NOT EXISTS alert_webhooks (
 	`
 ALTER TABLE stream_keys ADD COLUMN record_enabled BOOLEAN NOT NULL DEFAULT 1;
 `,
+	// v8: admin audit log for configuration write operations. Detail stores only
+	// sanitized, non-secret metadata.
+	`
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actor_id       INTEGER NOT NULL DEFAULT 0,
+    actor_username TEXT NOT NULL DEFAULT '',
+    actor_role     TEXT NOT NULL DEFAULT '',
+    action         TEXT NOT NULL,
+    target_type    TEXT NOT NULL DEFAULT '',
+    target_id      TEXT NOT NULL DEFAULT '',
+    target_name    TEXT NOT NULL DEFAULT '',
+    ip             TEXT NOT NULL DEFAULT '',
+    result         TEXT NOT NULL,
+    status_code    INTEGER NOT NULL DEFAULT 0,
+    detail         TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

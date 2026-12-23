@@ -278,6 +278,101 @@ export interface AccessLogResponse {
   summary: LatencySummary;
 }
 
+export type AuditResult = 'success' | 'failure';
+
+export type AuditActorRole = 'admin' | 'user' | '';
+
+export interface AuditLogEntry {
+  id: number;
+  time: string;
+  actor_id: number;
+  actor_username: string;
+  actor_role: AuditActorRole;
+  action: string;
+  target_type: string;
+  target_id: string;
+  target_name: string;
+  ip: string;
+  result: AuditResult;
+  status_code?: number;
+  detail?: Record<string, unknown>;
+}
+
+export interface AuditLogQuery {
+  limit?: number;
+  offset?: number;
+  action?: string;
+  actor?: string;
+  result?: AuditResult | '';
+  target_type?: string;
+  q?: string;
+}
+
+export interface AuditLogResponse {
+  entries: AuditLogEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export const AUDIT_ACTIONS: readonly string[] = [
+  'user.create',
+  'user.update',
+  'user.password_reset',
+  'user.delete',
+  'passkey.create',
+  'passkey.delete',
+  'stream_key.create',
+  'stream_key.update',
+  'stream_key.regenerate',
+  'stream_key.delete',
+  'relay.create',
+  'relay.update',
+  'relay.delete',
+  'relay.bind',
+  'relay.unbind',
+  'relay.toggle',
+  'relay.restart',
+  'relay.bindings_update',
+  'webhook.create',
+  'webhook.update',
+  'webhook.delete',
+  'webhook.test',
+  'config.import'
+];
+
+export const AUDIT_TARGET_TYPES: readonly string[] = [
+  'user',
+  'passkey',
+  'stream_key',
+  'relay',
+  'webhook',
+  'config'
+];
+
+export interface ConfigImportSectionSummary {
+  added: number;
+  updated: number;
+  skipped: number;
+}
+
+export interface ConfigImportSections {
+  users: ConfigImportSectionSummary;
+  stream_keys: ConfigImportSectionSummary;
+  relays: ConfigImportSectionSummary;
+  bindings: ConfigImportSectionSummary;
+  webhooks: ConfigImportSectionSummary;
+}
+
+export interface ConfigImportResult {
+  dry_run: boolean;
+  applied: boolean;
+  schema_version: number;
+  summary: ConfigImportSectionSummary;
+  sections: ConfigImportSections;
+  warnings?: string[];
+}
+
 export interface WsStatsMessage {
   type: 'stats';
   timestamp: string;

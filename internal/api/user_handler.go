@@ -81,6 +81,10 @@ func (rt *Router) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := rt.db.CreateUser(r.Context(), req.Username, hash, req.Role)
+	if err == nil {
+		auditSetTarget(r, u.ID, u.Username)
+		auditSetDetail(r, map[string]any{"role": u.Role})
+	}
 	if err != nil {
 		if errors.Is(err, db.ErrConflict) {
 			writeErr(w, http.StatusConflict, "username already exists")
@@ -147,6 +151,31 @@ func (rt *Router) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	updated, err := rt.db.UpdateUserAtomic(r.Context(), id, caller.ID, patch)
+	if err == nil {
+		fields := make([]string, 0, 4)
+		if patch.Username != nil {
+			fields = append(fields, "username")
+		}
+		if patch.PasswordHash != nil {
+			fields = append(fields, "password")
+			auditSetAction(r, "user.password_reset")
+		}
+		if patch.Role != nil {
+			fields = append(fields, "role")
+		}
+		if patch.IsActive != nil {
+			fields = append(fields, "is_active")
+		}
+		auditSetTarget(r, updated.ID, updated.Username)
+		detail := map[string]any{"fields": fields}
+		if patch.Role != nil {
+			detail["role"] = updated.Role
+		}
+		if patch.IsActive != nil {
+			detail["is_active"] = updated.IsActive
+		}
+		auditSetDetail(r, detail)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrNotFound):
@@ -180,6 +209,9 @@ func (rt *Router) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "invalid user id")
 		return
+	}
+	if target, terr := rt.db.GetUserByID(r.Context(), id); terr == nil {
+		auditSetTarget(r, target.ID, target.Username)
 	}
 	if id == caller.ID {
 		writeErr(w, http.StatusBadRequest, "you cannot delete your own account")

@@ -312,6 +312,36 @@ func (d *DB) UpdateRelayTargetFields(ctx context.Context, t *RelayTarget, newSec
 	return updated, nil
 }
 
+// UpdateRelayTargetConfig writes the configuration fields of an existing
+// target (rtmp_url, is_enabled, is_one_time) without touching stream_secret,
+// so config import can update targets whose secret was omitted and is
+// currently empty. The UPDATE and read-back share one transaction.
+func (d *DB) UpdateRelayTargetConfig(ctx context.Context, t *RelayTarget) (*RelayTarget, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE relay_targets SET rtmp_url = ?, is_enabled = ?, is_one_time = ? WHERE id = ?`,
+		t.RTMPURL, t.IsEnabled, t.IsOneTime, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	updated, err := scanRelay(tx.QueryRowContext(ctx,
+		`SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, t.ID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 // SetRelayEnabled toggles is_enabled without touching any other column, so a
 // target-level toggle cannot overwrite a concurrently cleared secret. The
 // UPDATE and read-back share one transaction so cancellation after the write

@@ -28,12 +28,14 @@
 
 **WebUI 與管理**
 
-- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）、告警通知（管理員）與帳號管理（管理員）。
+- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）、稽核紀錄（管理員）、告警通知（管理員）與帳號管理（管理員）。
 - **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。
 - **HTTP-FLV 即時預覽與即時統計**：透過 `mpegts.js` 直接在瀏覽器看直播畫面，並以 WebSocket 每秒更新頻寬、推流與各轉推目標狀態。
 - **Passkey 登入與權限區隔**：內建 JWT + HttpOnly Cookie、bcrypt 雜湊、Admin／User 角色管理，以及 Passkey（WebAuthn，用指紋、Face ID 或硬體金鑰免密碼登入）。推流金鑰可隨時重新生成（格式為 `sk_` 加 24 位小寫十六進位字元）。
 - **存取日誌與延遲統計（管理員）**：記錄最近的 API、靜態資源、HTTP-FLV 與 WebSocket 請求（記憶體保留最近 500 筆，重啟清空），並計算近 5 分鐘 API 延遲的 p50／p95／p99；推流金鑰與 `?token=` 會自動遮罩。
 - **Webhook 主動告警（管理員）**：在「告警通知」頁設定 Generic（附 HMAC-SHA256 簽章）、Discord 或 Telegram webhook，事件涵蓋推流異常斷線／停滯、轉推斷線與停止重連、RTMPS 憑證載入失敗；同一事件有冷卻時間避免重複洗版，並可逐一發送測試通知確認設定。
+- **操作稽核紀錄（管理員）**：帳號、Passkey、推流金鑰、轉推目標（新增／修改／刪除、綁定、熱開關、強制重連）、Webhook 與設定匯入等關鍵寫入操作都會寫入 SQLite 的 `audit_logs` 表；「稽核紀錄」頁可依動作、操作者、結果、目標類型與關鍵字篩選並分頁檢視。每筆記錄含操作者帳號／角色、動作、目標 ID 與名稱、來源 IP、成功或失敗與 HTTP 狀態碼；密碼、推流金鑰、轉推串流碼、Webhook URL／密鑰／Token 等敏感欄位絕不寫入 detail。
+- **設定匯出與匯入（管理員）**：在「稽核紀錄」頁可將使用者、推流金鑰、共享轉推目標、綁定關係與 Webhook 結構匯出為帶 `schema_version` 的 JSON（所有秘密欄位一律省略並列於 `omitted_fields`）；匯入前可先 dry-run 預覽各區段的新增／更新／跳過數量與警告，確認後才寫入並記錄 Audit Log。匯入不會刪除既有資料，缺少秘密的新轉推目標與 Webhook 會以停用狀態建立並提示重新輸入。
 
 ## 快速開始（本機試跑）
 
@@ -201,6 +203,13 @@ docker compose up -d --build
 | `RECORD_MAX_TOTAL_GB` | `10` | 錄影目錄總容量上限（GiB）；`0` 代表不限。達到上限時停止錄影（`recording.state=limit_reached`） |
 | `RECORD_RETENTION_DAYS` | `0` | 自動刪除超過天數的 `.flv` 錄影檔（啟動時與每小時清理）；`0` 代表永久保留 |
 
+### 稽核紀錄
+
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `AUDIT_LOG_RETENTION_DAYS` | `90` | 自動刪除超過天數的稽核紀錄（每次寫入稽核紀錄後清理）；`0` 代表不依天數刪除。上限 3650 |
+| `AUDIT_LOG_MAX_ENTRIES` | `10000` | 最多保留最新幾筆稽核紀錄，超過時刪除最舊資料；`0` 代表不限筆數。上限 1000000 |
+
 ## 建置與開發
 
 ### 需求版本
@@ -287,6 +296,18 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 </details>
 
 <details>
+<summary>稽核紀錄與設定匯出／匯入</summary>
+
+- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.toggle`／`relay.restart`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
+- 只有管理員可查詢 `GET /api/v1/audit-logs`；篩選條件（`q`、`actor`、`action`、`target_type`、`result`）與 `limit`（1–200）／`offset` 分頁見 [`docs/API.md`](docs/API.md)。留存量由 `AUDIT_LOG_RETENTION_DAYS` 與 `AUDIT_LOG_MAX_ENTRIES` 控制，兩者皆為 `0` 時不自動清理。
+- Detail 只記錄白名單欄位（例如 `fields`、`kind`、`enabled`、`added`／`updated`／`skipped` 統計），`password`、`secret`、`token`、`stream_key`、`url`、`hash` 等敏感鍵與其值會被剝除；推流金鑰、轉推串流碼、Webhook URL／密鑰／Bot Token 與密碼雜湊不會出現在稽核紀錄、匯出檔或錯誤訊息中。
+- 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示。
+- 匯入（`POST /api/v1/config/import`，上限 1 MiB、拒絕未知欄位）比對身分：使用者以 `username`、推流金鑰與轉推目標以擁有者＋app／平台＋名稱、Webhook 以名稱、綁定以兩端參照。既有使用者一律跳過（不覆寫密碼或角色）；新建使用者沒有可用密碼，需由管理員重設。新建推流金鑰會自動產生新的 `sk_` 密鑰；更新既有金鑰只調整啟用與錄影旗標，不覆寫原密鑰。
+- 新轉推目標與 Webhook 因未匯出秘密而強制以停用狀態建立並附警告（一次性轉推目標可保持啟用）；既有目標有秘密時保留原值、只更新名稱／網址／旗標。同名但種類不同的 Webhook、或資料庫中已有多筆相符項目會被跳過並警告；匯入不會刪除匯出檔未列出的既有資料。dry-run 不寫入也不記稽核，正式套用會記一筆 `config.import`。
+
+</details>
+
+<details>
 <summary>Webhook 告警與轉推重連策略</summary>
 
 - 事件：`ingest.disconnected`（推流非預期斷線，例如網路中斷或編碼器崩潰；推流端正常結束推流（`FCUnpublish`）、管理員踢流、金鑰輪替、停用帳號、重複推流取代與伺服器關閉都不會觸發）、`ingest.stalled`（推流仍在線但沒有影音封包）、`relay.disconnected`（轉推連線中斷）、`relay.retry_exhausted`（永久性錯誤或連續失敗達 `RELAY_MAX_RETRIES` 後停止重連）、`tls.reload_failed`（RTMPS 憑證載入或熱重載失敗）與 `webhook.test`（測試通知，不受事件訂閱與冷卻限制）。
@@ -334,6 +355,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - **認證、API 與設定**：JWT／bcrypt／RBAC、Passkey 完整流程（註冊、登入、防重放、限流、上限、RP ID）、帳號停用踢流、推流金鑰與轉推權限／密鑰遮罩、一次性串流與多金鑰共用清除規則、存取日誌與遮罩、WebSocket 統計與使用者過濾、RTMPS 啟用時自動停用明文 RTMP 的設定判斷。
 - **告警與轉推錯誤處理**：Generic／Discord／Telegram 格式與 HMAC 簽章、冷卻與佇列滿載丟棄、SSRF 位址檢查、測試通知、告警事件組裝與去重、非預期斷線與主動停止的區分、停滯監控與恢復、永久性錯誤立即停止、重試上限與一次性串流提示、錯誤訊息敏感資料去除、Webhook CRUD API 與遮罩。
 - **斷線緩衝（Grace Period）**：Hub 狀態機（live／reconnecting／結束）、時限內重連接回同一工作階段且不重建轉推 worker、時間戳不倒退（轉推跨 epoch 單調遞增、HTTP-FLV 於 epoch 切換時正常結束讓播放器重連）、重連時更新推流來源位址與標題、超過時限關閉訂閱與轉推並清除一次性串流碼、緩衝期間踢流立即原子收尾（含伺服器關閉時一併收尾緩衝串流並拒絕晚到的推流）、重連與踢流競態不會留下殭屍推流、停滯監控不誤報。
+- **操作稽核與設定備份**：稽核紀錄寫入與篩選分頁、各類變更操作的 action／失敗狀態碼、敏感值遮罩、留存筆數與天數清理、設定匯出不含任何秘密與 `omitted_fields`、匯入 dry-run 與正式套用、冪等重匯、使用者／金鑰／轉推／Webhook 規則與警告、SSRF 與欄位驗證、1 MiB 上限、schema 版本與未知欄位拒絕。
 - **本地 FLV 備份錄影（DVR）**：預設關閉；輸出檔案含有效 FLV Header、metadata、Sequence Headers 與連續 Tag、檔名不含推流金鑰、跨斷線緩衝重連時間戳單調、mid-GOP 開錄等待關鍵影格、單檔與總容量上限停止錄影並標示 `limit_reached`、慢速磁碟佇列滿載時丟棄錄影封包而不阻塞 Hub 廣播、過期檔案清理、推流結束與優雅關閉時 flush 收尾、逐把金鑰開關與直播中熱切換、API `recording` 狀態與 `record_enabled` 欄位。
 
 ## CI
