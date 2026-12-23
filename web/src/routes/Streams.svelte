@@ -22,7 +22,7 @@
   import { router } from '../lib/stores/router.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
   import { toast } from '../lib/stores/toast.svelte';
-  import type { Relay, Stream } from '../lib/types';
+  import { getRelayErrorClassBadge, type Relay, type Stream } from '../lib/types';
 
   type SharedRelayAction =
     | {
@@ -460,6 +460,15 @@
                         relayBoundIds.some((id) => id !== stream.stream_key_id)
                     )}
                     {const canManage = $derived(canManageRelay(relay))}
+                    {const errorClass = $derived(relay.last_error_class ?? '')}
+                    {const errorClassBadge = $derived(getRelayErrorClassBadge(relay))}
+                    {const isStoppedError = $derived(relay.state === 'error')}
+                    {const isReconnecting = $derived(relay.state === 'reconnecting')}
+                    {const errorHint = $derived(relayErrorHint(relay.last_error))}
+                    {const showPermanentHint = $derived(isStoppedError && errorClass === 'permanent')}
+                    {const showOneTimeFallbackHint = $derived(
+                      isStoppedError && relay.is_one_time && !showPermanentHint && !errorHint
+                    )}
                     <div
                       class="flex min-w-0 flex-col justify-between gap-3.5 rounded-xl border border-white/8 bg-zinc-900/75 p-4 transition-colors hover:border-white/14"
                     >
@@ -496,7 +505,16 @@
                               {maskRelayUrl(relay.rtmp_url)}
                             </p>
                           </div>
-                          <StatusBadge state={relay.state} />
+                          <div class="flex shrink-0 flex-col items-end gap-1">
+                            <StatusBadge state={relay.state} />
+                            {#if isReconnecting && errorClassBadge}
+                              <span
+                                class="inline-flex shrink-0 items-center rounded-full border border-amber-500/25 bg-amber-500/10 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-amber-300/90"
+                              >
+                                {errorClassBadge.label}
+                              </span>
+                            {/if}
+                          </div>
                         </div>
 
                         <div class="grid grid-cols-3 gap-2 rounded-lg border border-white/6 bg-zinc-950/60 px-2.5 py-2 text-[11px]">
@@ -546,19 +564,64 @@
                           </div>
                         {/if}
 
-                        {#if relay.last_error}
-                          {const errorHint = $derived(relayErrorHint(relay.last_error))}
+                        {#if relay.last_error || isStoppedError}
                           <div
-                            title={relay.last_error}
-                            class="flex items-start gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300"
+                            title={relay.last_error || t('relay.autoReconnectStopped')}
+                            class={`flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                              isReconnecting
+                                ? 'border-amber-500/25 bg-amber-500/10 text-amber-200'
+                                : 'border-rose-500/25 bg-rose-500/10 text-rose-300'
+                            }`}
                           >
-                            <Icon name="alert" size={13} class="mt-0.5 shrink-0 text-rose-400" />
-                            <div class="min-w-0 flex-1">
+                            <Icon
+                              name="alert"
+                              size={13}
+                              class={`mt-0.5 shrink-0 ${isReconnecting ? 'text-amber-400' : 'text-rose-400'}`}
+                            />
+                            <div class="min-w-0 flex-1 space-y-1">
+                              {#if isStoppedError}
+                                <div class="flex flex-wrap items-center gap-1">
+                                  <span class="font-semibold text-rose-200">
+                                    {t('relay.autoReconnectStopped')}
+                                  </span>
+                                  {#if errorClassBadge}
+                                    <span
+                                      class="inline-flex shrink-0 items-center rounded border border-rose-400/35 bg-rose-500/20 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-rose-100"
+                                    >
+                                      {errorClassBadge.label}
+                                    </span>
+                                  {/if}
+                                </div>
+                              {/if}
+
+                              {#if showPermanentHint}
+                                <p class="break-words leading-snug text-rose-200/95">
+                                  {relay.is_one_time
+                                    ? t('relay.errorHint.permanentOneTime')
+                                    : t('relay.errorHint.permanent')}
+                                </p>
+                              {/if}
+
                               {#if errorHint}
                                 <p class="break-words font-medium leading-snug">{errorHint}</p>
-                                <p class="mt-1 line-clamp-2 break-words font-mono text-[10px] leading-snug text-rose-300/70">{relay.last_error}</p>
-                              {:else}
-                                <span class="line-clamp-2 break-words">{relay.last_error}</span>
+                              {:else if showOneTimeFallbackHint}
+                                <p class="break-words font-medium leading-snug text-rose-200/95">
+                                  {t('relay.errorHint.oneTimeError')}
+                                </p>
+                              {/if}
+
+                              {#if relay.last_error}
+                                {#if errorHint || showPermanentHint || isStoppedError}
+                                  <p
+                                    class={`line-clamp-2 break-words font-mono text-[10px] leading-snug ${
+                                      isReconnecting ? 'text-amber-300/75' : 'text-rose-300/75'
+                                    }`}
+                                  >
+                                    {relay.last_error}
+                                  </p>
+                                {:else}
+                                  <span class="line-clamp-2 break-words">{relay.last_error}</span>
+                                {/if}
                               {/if}
                             </div>
                           </div>

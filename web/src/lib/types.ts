@@ -129,6 +129,8 @@ export type RelayState =
   | 'offline'
   | 'awaiting_secret';
 
+export type RelayErrorClass = '' | 'retryable' | 'permanent';
+
 export interface Relay {
   id: number;
   user_id: number;
@@ -144,9 +146,67 @@ export interface Relay {
   dropped_frames: number;
   reconnect_count: number;
   last_error: string;
+  last_error_class?: RelayErrorClass;
+  retry_exhausted?: boolean;
   bytes_sent: number;
   bitrate_kbps: number;
   queue_len: number;
+}
+
+export type WebhookKind = 'generic' | 'discord' | 'telegram';
+
+export type WebhookEvent =
+  | 'ingest.disconnected'
+  | 'ingest.stalled'
+  | 'relay.disconnected'
+  | 'relay.retry_exhausted'
+  | 'tls.reload_failed';
+
+export const WEBHOOK_KINDS: readonly WebhookKind[] = ['generic', 'discord', 'telegram'];
+
+export const WEBHOOK_EVENTS: readonly WebhookEvent[] = [
+  'ingest.disconnected',
+  'ingest.stalled',
+  'relay.disconnected',
+  'relay.retry_exhausted',
+  'tls.reload_failed'
+];
+
+export interface Webhook {
+  id: number;
+  name: string;
+  kind: WebhookKind;
+  url: string;
+  secret: string;
+  has_secret: boolean;
+  bot_token: string;
+  chat_id: string;
+  events: WebhookEvent[];
+  is_enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateWebhookInput {
+  name: string;
+  kind: WebhookKind;
+  url?: string;
+  secret?: string;
+  bot_token?: string;
+  chat_id?: string;
+  events?: WebhookEvent[];
+  is_enabled?: boolean;
+}
+
+export interface UpdateWebhookInput {
+  name?: string;
+  url?: string;
+  secret?: string;
+  bot_token?: string;
+  chat_id?: string;
+  events?: WebhookEvent[];
+  is_enabled?: boolean;
+  clear_secret?: boolean;
 }
 
 export interface Stream {
@@ -422,4 +482,69 @@ export function getRelayStateMeta(state: RelayState): {
         description: t('relayState.offline.desc')
       };
   }
+}
+
+export function getWebhookKindLabel(kind: WebhookKind): string {
+  switch (kind) {
+    case 'generic':
+      return t('webhook.kind.generic');
+    case 'discord':
+      return t('webhook.kind.discord');
+    case 'telegram':
+      return t('webhook.kind.telegram');
+    default:
+      return kind;
+  }
+}
+
+export function getWebhookEventMeta(event: WebhookEvent): { label: string; description: string } {
+  switch (event) {
+    case 'ingest.disconnected':
+      return {
+        label: t('webhook.event.ingest.disconnected.label'),
+        description: t('webhook.event.ingest.disconnected.desc')
+      };
+    case 'ingest.stalled':
+      return {
+        label: t('webhook.event.ingest.stalled.label'),
+        description: t('webhook.event.ingest.stalled.desc')
+      };
+    case 'relay.disconnected':
+      return {
+        label: t('webhook.event.relay.disconnected.label'),
+        description: t('webhook.event.relay.disconnected.desc')
+      };
+    case 'relay.retry_exhausted':
+      return {
+        label: t('webhook.event.relay.retry_exhausted.label'),
+        description: t('webhook.event.relay.retry_exhausted.desc')
+      };
+    case 'tls.reload_failed':
+      return {
+        label: t('webhook.event.tls.reload_failed.label'),
+        description: t('webhook.event.tls.reload_failed.desc')
+      };
+    default:
+      return { label: event, description: '' };
+  }
+}
+
+export function getRelayErrorClassBadge(
+  relay: Pick<Relay, 'state' | 'last_error_class' | 'retry_exhausted'>
+): { label: string; tone: 'error' | 'warning' } | null {
+  const errorClass = relay.last_error_class ?? '';
+  const retryExhausted = relay.retry_exhausted ?? false;
+  if (relay.state === 'error') {
+    if (errorClass === 'permanent') {
+      return { label: t('relay.errorClass.permanent'), tone: 'error' };
+    }
+    if (errorClass === 'retryable' && retryExhausted) {
+      return { label: t('relay.errorClass.retryExhausted'), tone: 'error' };
+    }
+    return null;
+  }
+  if (relay.state === 'reconnecting' && errorClass === 'retryable') {
+    return { label: t('relay.errorClass.retryable'), tone: 'warning' };
+  }
+  return null;
 }

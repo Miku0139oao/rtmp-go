@@ -175,6 +175,24 @@ export function validateAppName(appName: string): string | null {
   return null;
 }
 
+export function validateWebhookUrl(url: string): string | null {
+  const trimmed = url.trim();
+  if (!trimmed) return t('validation.webhookUrlRequired');
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return t('validation.webhookUrlProtocol');
+  }
+  if (/\s/.test(trimmed)) {
+    return t('validation.webhookUrlInvalid');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname) return t('validation.webhookUrlInvalid');
+  } catch {
+    return t('validation.webhookUrlInvalid');
+  }
+  return null;
+}
+
 export function relayErrorHint(lastError: string | null | undefined): string | null {
   if (typeof lastError !== 'string' || !lastError.trim()) return null;
   if (/publish start|publish rejected|publish error|stream key may be/i.test(lastError)) {

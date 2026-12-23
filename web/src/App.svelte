@@ -10,6 +10,7 @@
   import { statsStore } from './lib/stores/stats.svelte';
   import { streamsStore } from './lib/stores/streams.svelte';
   import AccessLog from './routes/AccessLog.svelte';
+  import Alerts from './routes/Alerts.svelte';
   import Dashboard from './routes/Dashboard.svelte';
   import Login from './routes/Login.svelte';
   import Security from './routes/Security.svelte';
@@ -19,7 +20,7 @@
 
   let mobileNavOpen = $state(false);
 
-  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/security', '/access-log', '/users', '/login']);
+  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/security', '/access-log', '/alerts', '/users', '/login']);
 
   onMount(() => {
     router.init();
@@ -67,7 +68,7 @@
       return;
     }
 
-    if ((router.path === '/users' || router.path === '/access-log') && !authStore.isAdmin) {
+    if ((router.path === '/users' || router.path === '/access-log' || router.path === '/alerts') && !authStore.isAdmin) {
       router.navigate('/', { replace: true });
     }
   });
@@ -90,6 +91,8 @@
         return t('nav.security');
       case '/access-log':
         return t('nav.accessLog');
+      case '/alerts':
+        return t('nav.alerts');
       case '/users':
         return t('nav.users');
       default:
@@ -239,6 +242,8 @@
           <Security />
         {:else if router.path === '/access-log' && authStore.isAdmin}
           <AccessLog />
+        {:else if router.path === '/alerts' && authStore.isAdmin}
+          <Alerts />
         {:else if router.path === '/users' && authStore.isAdmin}
           <Users />
         {:else if isNotFound}

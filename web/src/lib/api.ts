@@ -4,6 +4,7 @@ import type {
   CreateRelayInput,
   CreateStreamKeyInput,
   CreateUserInput,
+  CreateWebhookInput,
   LoginResponse,
   MeResponse,
   Passkey,
@@ -18,7 +19,9 @@ import type {
   UpdateRelayInput,
   UpdateStreamKeyInput,
   UpdateUserInput,
-  User
+  UpdateWebhookInput,
+  User,
+  Webhook
 } from './types';
 
 const API_BASE = '/api/v1';
@@ -290,6 +293,35 @@ export const api = {
     }
     const qs = query.toString();
     return request<AccessLogResponse>(qs ? `/access-log?${qs}` : '/access-log');
+  },
+
+  // Webhooks / Alerting (admin only)
+  async listWebhooks(): Promise<Webhook[]> {
+    const res = await request<{ webhooks: Webhook[] }>('/webhooks');
+    return Array.isArray(res.webhooks) ? res.webhooks : [];
+  },
+  async createWebhook(input: CreateWebhookInput): Promise<Webhook> {
+    const res = await request<{ webhook: Webhook }>('/webhooks', {
+      method: 'POST',
+      body: input
+    });
+    return res.webhook;
+  },
+  async updateWebhook(id: number, input: UpdateWebhookInput): Promise<Webhook> {
+    const res = await request<{ webhook: Webhook }>(`/webhooks/${id}`, {
+      method: 'PUT',
+      body: input
+    });
+    return res.webhook;
+  },
+  async deleteWebhook(id: number): Promise<void> {
+    await request<{ ok: boolean }>(`/webhooks/${id}`, { method: 'DELETE' });
+  },
+  async testWebhook(id: number): Promise<void> {
+    await request<{ ok: boolean }>(`/webhooks/${id}/test`, {
+      method: 'POST',
+      body: {}
+    });
   },
 
   // Users (admin only)

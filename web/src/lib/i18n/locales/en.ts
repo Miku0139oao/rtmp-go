@@ -59,8 +59,41 @@ export const en: Record<MessageKey, string> = {
   'validation.passwordLength': 'Password must be at least 8 characters.',
   'validation.appNameRequired': 'Enter an app name (e.g. live).',
   'validation.appNameChars': 'App name may only contain letters, numbers, and _ . -.',
+  'validation.webhookNameRequired': 'Enter a webhook name.',
+  'validation.webhookNameLength': 'Name must be 1–64 characters.',
+  'validation.webhookUrlRequired': 'Enter a webhook URL.',
+  'validation.webhookUrlProtocol': 'Webhook URL must start with http:// or https://.',
+  'validation.webhookUrlInvalid': 'Enter a valid webhook URL (no spaces).',
+  'validation.telegramBotTokenRequired': 'Enter a Telegram Bot Token.',
+  'validation.telegramChatIdRequired': 'Enter a Telegram Chat ID.',
   'relay.errorHint.publishRejected':
     'The platform rejected this publish connection. The stream secret may be invalid, expired, or already in use. Platforms like Facebook may issue a new secret for each broadcast—update the stream secret (or enable "One-time stream" to clear it automatically after each broadcast).',
+  'relay.errorHint.permanent':
+    'Retrying will not resolve this error. Check the stream secret, URL, or platform settings.',
+  'relay.errorHint.permanentOneTime':
+    'Retrying will not resolve this error. Check the stream secret, URL, or platform settings. Since this is a one-time target, update the stream secret for this broadcast.',
+  'relay.errorHint.oneTimeError':
+    'This is a one-time target. Update the stream secret for this broadcast before forcing a reconnect.',
+  'relay.autoReconnectStopped': 'Auto-reconnect stopped',
+  'relay.errorClass.permanent': 'Permanent error',
+  'relay.errorClass.retryExhausted': 'Retries exhausted',
+  'relay.errorClass.retryable': 'Retryable',
+
+  // Webhooks
+  'webhook.kind.generic': 'Generic',
+  'webhook.kind.discord': 'Discord',
+  'webhook.kind.telegram': 'Telegram',
+  'webhook.event.ingest.disconnected.label': 'Publisher disconnected',
+  'webhook.event.ingest.disconnected.desc': 'The publisher disconnected unexpectedly.',
+  'webhook.event.ingest.stalled.label': 'Ingest stalled',
+  'webhook.event.ingest.stalled.desc': 'Connection is open but no media packets are arriving.',
+  'webhook.event.relay.disconnected.label': 'Relay target disconnected',
+  'webhook.event.relay.disconnected.desc': 'A relay target lost its connection to the platform.',
+  'webhook.event.relay.retry_exhausted.label': 'Relay stopped retrying',
+  'webhook.event.relay.retry_exhausted.desc':
+    'A relay target hit a permanent error or the retry limit.',
+  'webhook.event.tls.reload_failed.label': 'RTMPS certificate reload failed',
+  'webhook.event.tls.reload_failed.desc': 'The RTMPS certificate could not be loaded or reloaded.',
 
   // Platforms
   'platform.douyin': 'Douyin',
@@ -160,6 +193,7 @@ export const en: Record<MessageKey, string> = {
   'nav.streamKeys': 'Relay Targets',
   'nav.security': 'Account Security',
   'nav.accessLog': 'Access Log',
+  'nav.alerts': 'Alert Webhooks',
   'nav.users': 'Users',
 
   // BandwidthChart
@@ -670,6 +704,75 @@ export const en: Record<MessageKey, string> = {
   'accessLog.colSize': 'Size',
   'accessLog.colUser': 'User',
   'accessLog.colIp': 'IP',
+
+  // Alerts (Webhooks)
+  'alerts.title': 'Alert Webhooks',
+  'alerts.subtitle':
+    'Send alerts to external webhooks when something goes wrong, so you do not have to watch the console. Supports Generic, Discord, and Telegram.',
+  'alerts.addWebhook': 'Add webhook',
+  'alerts.listTitle': 'Webhooks',
+  'alerts.emptyTitle': 'No alert webhooks yet',
+  'alerts.emptyDesc':
+    'Add a Generic, Discord, or Telegram webhook to receive alerts on unexpected disconnects, stalled ingests, stopped relay retries, or RTMPS certificate reload failures.',
+  'alerts.errLoad': 'Failed to load alert webhooks.',
+  'alerts.errSave': 'Failed to save webhook.',
+  'alerts.errToggle': 'Failed to update webhook status.',
+  'alerts.errDelete': 'Failed to delete webhook.',
+  'alerts.toastCreated': 'Added webhook "{name}"',
+  'alerts.toastUpdated': 'Updated webhook "{name}"',
+  'alerts.toastEnabled': 'Enabled webhook "{name}"',
+  'alerts.toastDisabled': 'Disabled webhook "{name}"',
+  'alerts.toastDeleted': 'Deleted webhook "{name}"',
+  'alerts.toastTestSent': 'Test notification sent',
+  'alerts.toastTestFailed': 'Failed to send test notification.',
+  'alerts.toggleAria': 'Enable or disable webhook "{name}"',
+  'alerts.urlLabel': 'Webhook URL',
+  'alerts.botTokenLabel': 'Bot Token',
+  'alerts.chatIdLabel': 'Chat ID',
+  'alerts.signedBadge': 'Signed',
+  'alerts.signedTooltip': 'HMAC-SHA256 signing secret configured ({secret})',
+  'alerts.signedTooltipFallback': 'HMAC-SHA256 signing secret configured',
+  'alerts.eventsLabel': 'Subscribed events',
+  'alerts.noEvents': 'No events subscribed',
+  'alerts.sendTest': 'Send test',
+  'alerts.sendingTest': 'Sending…',
+  'alerts.modalCreateTitle': 'Add webhook',
+  'alerts.modalEditTitle': 'Edit webhook',
+  'alerts.modalCreateDesc':
+    'Configure an alert destination and its subscribed events. URLs and secrets are masked after saving.',
+  'alerts.modalEditDesc':
+    'Update the name, destination, or subscribed events. Leave masked fields blank to keep them unchanged.',
+  'alerts.fieldName': 'Name',
+  'alerts.fieldNamePlaceholder': 'e.g. Ops Discord',
+  'alerts.fieldKind': 'Type',
+  'alerts.fieldKindGroupAria': 'Select webhook type',
+  'alerts.kindImmutableHint': 'Type cannot be changed after creation.',
+  'alerts.urlPlaceholderGeneric': 'https://example.com/webhook',
+  'alerts.urlPlaceholderDiscord': 'https://discord.com/api/webhooks/...',
+  'alerts.keepUnchangedHint': 'Leave blank to keep unchanged.',
+  'alerts.fieldSecret': 'Signing secret',
+  'alerts.secretOptionalPlaceholder': 'Optional, used for HMAC-SHA256 signing',
+  'alerts.secretMaskedPlaceholder': 'Configured (leave blank to keep)',
+  'alerts.secretHint': 'Adds an X-RTMP-Relay-Signature: sha256=… header when configured.',
+  'alerts.showSecretAria': 'Show signing secret',
+  'alerts.hideSecretAria': 'Hide signing secret',
+  'alerts.clearSecretLabel': 'Clear signing secret',
+  'alerts.clearSecretDesc': 'Removes the stored HMAC signing secret on save.',
+  'alerts.botTokenPlaceholder': 'e.g. 123456:ABC-DEF…',
+  'alerts.showBotTokenAria': 'Show Bot Token',
+  'alerts.hideBotTokenAria': 'Hide Bot Token',
+  'alerts.chatIdPlaceholder': 'e.g. -1001234567890',
+  'alerts.chatIdHint': 'Group, channel, or user ID (stored and displayed in plain text).',
+  'alerts.eventsFieldHint':
+    '{selected}/{total} selected. Uncheck all events to pause automatic alerts.',
+  'alerts.enableTitle': 'Enable this webhook',
+  'alerts.enableDesc':
+    'Disabled webhooks skip automatic alerts, though manual test notifications still work.',
+  'alerts.enableAria': 'Enable webhook',
+  'alerts.submitCreate': 'Add webhook',
+  'alerts.confirmDeleteTitle': 'Delete webhook',
+  'alerts.confirmDeleteMsg':
+    'Delete webhook "{name}"? Alert notifications will stop going to this destination. This cannot be undone.',
 
   // Users
   'users.title': 'Users',
