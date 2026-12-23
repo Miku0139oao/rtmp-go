@@ -1,0 +1,16 @@
+.git
+.github
+.agy
+.playwright-cli
+bin
+data
+certs
+.env
+*.db
+*.db-shm
+*.db-wal
+*.log
+web/node_modules
+web/.svelte-kit
+web/.vite
+docs/screenshots
