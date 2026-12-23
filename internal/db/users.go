@@ -70,6 +70,30 @@ func (d *DB) CreateUser(ctx context.Context, username, passwordHash, role string
 	return d.GetUserByID(ctx, id)
 }
 
+// CreateUserImported inserts a user with an explicit active flag and an
+// unusable password hash (the caller supplies a placeholder such as "!"). It
+// is used by configuration import, where password hashes are never exported.
+func (d *DB) CreateUserImported(ctx context.Context, username, passwordHash, role string, active bool) (*User, error) {
+	username = strings.TrimSpace(username)
+	if username == "" || passwordHash == "" {
+		return nil, errors.New("db: username and password hash required")
+	}
+	if role == "" {
+		role = RoleUser
+	}
+	res, err := d.sql.ExecContext(ctx,
+		`INSERT INTO users (username, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?)`,
+		username, passwordHash, role, active, now())
+	if err != nil {
+		if isUniqueErr(err) {
+			return nil, ErrConflict
+		}
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return d.GetUserByID(ctx, id)
+}
+
 // GetUserByID fetches a user by primary key.
 func (d *DB) GetUserByID(ctx context.Context, id int64) (*User, error) {
 	return scanUser(d.sql.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE id = ?`, id))

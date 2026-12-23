@@ -40,7 +40,12 @@
     | 'log'
     | 'globe'
     | 'bell'
-    | 'send';
+    | 'send'
+    | 'clipboard-list'
+    | 'download'
+    | 'upload'
+    | 'search'
+    | 'chevron-down';
 
   let {
     name,
@@ -225,5 +230,25 @@
   {:else if name === 'send'}
     <path d="m22 2-7 20-4-9-9-4Z" />
     <path d="M22 2 11 13" />
+  {:else if name === 'clipboard-list'}
+    <rect x="8" y="2" width="8" height="4" rx="1" />
+    <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+    <path d="M12 11h4" />
+    <path d="M12 16h4" />
+    <path d="M8 11h.01" />
+    <path d="M8 16h.01" />
+  {:else if name === 'download'}
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="7 10 12 15 17 10" />
+    <line x1="12" y1="15" x2="12" y2="3" />
+  {:else if name === 'upload'}
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="17 8 12 3 7 8" />
+    <line x1="12" y1="3" x2="12" y2="15" />
+  {:else if name === 'search'}
+    <circle cx="11" cy="11" r="8" />
+    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+  {:else if name === 'chevron-down'}
+    <polyline points="6 9 12 15 18 9" />
   {/if}
 </svg>

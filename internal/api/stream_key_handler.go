@@ -185,6 +185,13 @@ func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, "failed to create stream key")
 		return
 	}
+	auditSetTarget(r, created.ID, created.Title)
+	auditSetDetail(r, map[string]any{
+		"app_name":       created.AppName,
+		"owner":          created.Username,
+		"is_enabled":     created.IsEnabled,
+		"record_enabled": created.RecordEnabled,
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{"stream_key": rt.streamKeyView(created)})
 }
 
@@ -277,6 +284,26 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+	fields := make([]string, 0, 5)
+	regenerated := req.StreamKey != nil && updated.StreamKey != oldKey
+	if req.AppName != nil && updated.AppName != oldApp {
+		fields = append(fields, "app_name")
+	}
+	if req.Title != nil {
+		fields = append(fields, "title")
+	}
+	if req.IsEnabled != nil {
+		fields = append(fields, "is_enabled")
+	}
+	if req.RecordEnabled != nil {
+		fields = append(fields, "record_enabled")
+	}
+	if regenerated {
+		fields = append(fields, "regenerated")
+		auditSetAction(r, "stream_key.regenerate")
+	}
+	auditSetTarget(r, updated.ID, updated.Title)
+	auditSetDetail(r, map[string]any{"fields": fields})
 	writeJSON(w, http.StatusOK, map[string]any{"stream_key": rt.streamKeyView(updated)})
 }
 
@@ -289,10 +316,12 @@ func (rt *Router) handleDeleteStreamKey(w http.ResponseWriter, r *http.Request) 
 	}
 	unlock := rt.lockStreamKey(id)
 	defer unlock()
-	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, id); status != 0 {
+	k, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, id)
+	if status != 0 {
 		writeErr(w, status, msg)
 		return
 	}
+	auditSetTarget(r, k.ID, k.Title)
 	// Kick a live publisher first; its cleanup stops the relay session. The
 	// stream is unregistered synchronously so the row and UI reflect it at once.
 	rt.hub.KickStreamKey(id)

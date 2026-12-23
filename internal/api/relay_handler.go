@@ -243,6 +243,12 @@ func (rt *Router) handleCreateRelayStandalone(w http.ResponseWriter, r *http.Req
 	for _, keyID := range keyIDs {
 		rt.trackLiveOneTimeSecret(keyID, created)
 	}
+	auditSetTarget(r, created.ID, created.Name)
+	auditSetDetail(r, map[string]any{
+		"platform":        created.Platform,
+		"is_one_time":     created.IsOneTime,
+		"bound_key_count": len(keyIDs),
+	})
 	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), created)
 	writeJSON(w, http.StatusCreated, map[string]any{"relay": view})
 }
@@ -443,6 +449,8 @@ func (rt *Router) handleSetRelayStreamKeys(w http.ResponseWriter, r *http.Reques
 	for _, keyID := range additions {
 		rt.trackLiveOneTimeSecret(keyID, t)
 	}
+	auditSetTarget(r, t.ID, t.Name)
+	auditSetDetail(r, map[string]any{"added": len(additions), "removed": len(removals)})
 	view := rt.relayViewForTarget(readCtx, t)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
@@ -558,6 +566,12 @@ func (rt *Router) handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	rt.syncRelays(keyID)
 	rt.trackLiveOneTimeSecret(keyID, created)
+	auditSetTarget(r, created.ID, created.Name)
+	auditSetDetail(r, map[string]any{
+		"platform":     created.Platform,
+		"is_one_time":  created.IsOneTime,
+		"bound_key_id": keyID,
+	})
 	view := rt.relayViewForKey(context.WithoutCancel(r.Context()), keyID, created)
 	writeJSON(w, http.StatusCreated, map[string]any{"relay": view})
 }
@@ -605,6 +619,8 @@ func (rt *Router) handleBindRelay(w http.ResponseWriter, r *http.Request) {
 		t = fresh
 	}
 	rt.trackLiveOneTimeSecret(keyID, t)
+	auditSetTarget(r, t.ID, t.Name)
+	auditSetDetail(r, map[string]any{"bound_key_id": keyID})
 	view := rt.relayViewForKey(readCtx, keyID, t)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
@@ -623,6 +639,9 @@ func (rt *Router) handleUnbindRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid relay id")
 		return
 	}
+	if t, terr := rt.db.GetRelayTarget(r.Context(), relayID); terr == nil {
+		auditSetTarget(r, t.ID, t.Name)
+	}
 	rt.relayMu.Lock()
 	defer rt.relayMu.Unlock()
 	unlock := rt.lockStreamKey(keyID)
@@ -640,6 +659,7 @@ func (rt *Router) handleUnbindRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt.syncRelays(keyID)
+	auditSetDetail(r, map[string]any{"bound_key_id": keyID})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -757,6 +777,27 @@ func (rt *Router) handleUpdateRelay(w http.ResponseWriter, r *http.Request) {
 	for _, keyID := range boundIDs {
 		rt.trackLiveOneTimeSecret(keyID, updated)
 	}
+	fields := make([]string, 0, 6)
+	if req.Platform != nil {
+		fields = append(fields, "platform")
+	}
+	if req.Name != nil {
+		fields = append(fields, "name")
+	}
+	if req.RTMPURL != nil {
+		fields = append(fields, "rtmp_url")
+	}
+	if req.StreamSecret != nil {
+		fields = append(fields, "stream_secret")
+	}
+	if req.IsEnabled != nil {
+		fields = append(fields, "is_enabled")
+	}
+	if req.IsOneTime != nil {
+		fields = append(fields, "is_one_time")
+	}
+	auditSetTarget(r, updated.ID, updated.Name)
+	auditSetDetail(r, map[string]any{"fields": fields})
 	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
@@ -768,9 +809,11 @@ func (rt *Router) handleDeleteRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid relay id")
 		return
 	}
-	if _, status, msg := rt.loadRelayOwned(r.Context(), caller, id); status != 0 {
+	if target, status, msg := rt.loadRelayOwned(r.Context(), caller, id); status != 0 {
 		writeErr(w, status, msg)
 		return
+	} else {
+		auditSetTarget(r, target.ID, target.Name)
 	}
 	rt.relayMu.Lock()
 	defer rt.relayMu.Unlock()
@@ -822,6 +865,7 @@ func (rt *Router) handleToggleRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "relay not found")
 		return
 	}
+	auditSetTarget(r, t.ID, t.Name)
 	boundIDs, err := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to load relay")
@@ -846,6 +890,7 @@ func (rt *Router) handleToggleRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	// Hot switch: starts or stops the worker immediately on every live bound key.
 	rt.syncRelaysForKeys(boundIDs)
+	auditSetDetail(r, map[string]any{"enabled": updated.IsEnabled})
 	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
@@ -862,9 +907,11 @@ func (rt *Router) handleRestartRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, msg)
 		return
 	}
+	auditSetTarget(r, t.ID, t.Name)
 	restarted := false
 	if t.IsEnabled {
 		restarted = rt.relays.RestartTarget(t.ID)
 	}
+	auditSetDetail(r, map[string]any{"restarted": restarted})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": restarted})
 }

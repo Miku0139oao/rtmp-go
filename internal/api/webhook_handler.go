@@ -245,6 +245,8 @@ func (rt *Router) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to create webhook")
 		return
 	}
+	auditSetTarget(r, created.ID, created.Name)
+	auditSetDetail(r, map[string]any{"kind": created.Kind})
 	writeJSON(w, http.StatusCreated, map[string]any{"webhook": webhookView(created)})
 }
 
@@ -280,6 +282,7 @@ func (rt *Router) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to load webhook")
 		return
 	}
+	auditSetTarget(r, wh.ID, wh.Name)
 	if req.Kind != nil && strings.TrimSpace(*req.Kind) != "" {
 		if strings.ToLower(strings.TrimSpace(*req.Kind)) != wh.Kind {
 			writeErr(w, http.StatusBadRequest, "kind cannot be changed; create a new webhook instead")
@@ -373,6 +376,30 @@ func (rt *Router) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to update webhook")
 		return
 	}
+	fields := make([]string, 0, 7)
+	if req.Name != nil {
+		fields = append(fields, "name")
+	}
+	if req.URL != nil {
+		fields = append(fields, "url")
+	}
+	if req.Secret != nil || req.ClearSecret != nil {
+		fields = append(fields, "secret")
+	}
+	if req.BotToken != nil {
+		fields = append(fields, "bot_token")
+	}
+	if req.ChatID != nil {
+		fields = append(fields, "chat_id")
+	}
+	if req.Events != nil {
+		fields = append(fields, "events")
+	}
+	if req.IsEnabled != nil {
+		fields = append(fields, "is_enabled")
+	}
+	auditSetTarget(r, updated.ID, updated.Name)
+	auditSetDetail(r, map[string]any{"fields": fields})
 	writeJSON(w, http.StatusOK, map[string]any{"webhook": webhookView(updated)})
 }
 
@@ -384,6 +411,16 @@ func (rt *Router) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	rt.webhookMu.Lock()
 	defer rt.webhookMu.Unlock()
+	wh, err := rt.db.GetWebhook(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "webhook not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to delete webhook")
+		return
+	}
+	auditSetTarget(r, wh.ID, wh.Name)
 	if err := rt.db.DeleteWebhook(r.Context(), id); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "webhook not found")
@@ -410,6 +447,7 @@ func (rt *Router) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to load webhook")
 		return
 	}
+	auditSetTarget(r, wh.ID, wh.Name)
 	if rt.alerts == nil {
 		writeErr(w, http.StatusServiceUnavailable, "alerting is not configured")
 		return

@@ -585,6 +585,139 @@ Endpoints:
 - `DELETE /api/v1/webhooks/{id}` → `200 { "ok": true }`
 - `POST /api/v1/webhooks/{id}/test` — sends a `webhook.test` notification synchronously, ignoring `is_enabled`, `events` and cooldown → `200 { "ok": true }`, or `502 { "error": "test notification failed: <sanitized reason>" }`
 
+## Audit Log (admin only; non-admin → `403`)
+
+Key write operations are recorded in the SQLite `audit_logs` table (see
+[`README.md`](../README.md) for the full action list). Every entry stores the
+timestamp, actor id / username / role, action name, non-sensitive target
+identifier (`target_type`, `target_id`, `target_name`), source IP, result
+(`success` or `failure`) and HTTP status code. A request is recorded as
+`failure` when its HTTP status is `>= 400`. `detail` only contains whitelisted
+metadata; sensitive keys (password, secret, token, stream_key, url, hash, …)
+and values are stripped before insertion. Passwords, stream keys, relay stream
+secrets, webhook URLs / secrets / bot tokens and JWT values are never stored.
+
+- `GET /api/v1/audit-logs?limit=50&offset=0&action=&actor=&result=&target_type=&q=`
+  - `limit`: 1–200 (default 50). `offset`: ≥ 0 (default 0). `result`:
+    `success` | `failure`; other values → `400`. `action`, `actor` (matches
+    username) and `target_type` are exact filters; `q` is a case-insensitive
+    substring search across action, actor, target fields and ip.
+  - → `200 { "entries": [AuditEntry], "total": 123, "limit": 50, "offset": 0 }`,
+    newest first.
+
+`AuditEntry`:
+
+```json
+{
+  "id": 91, "time": "2026-12-23T05:00:00.123Z",
+  "actor_id": 1, "actor_username": "admin", "actor_role": "admin",
+  "action": "relay.update", "target_type": "relay", "target_id": "4",
+  "target_name": "YT Main", "ip": "203.0.113.5",
+  "result": "success", "status_code": 200,
+  "detail": { "fields": ["stream_secret", "name"] }
+}
+```
+
+`status_code` is omitted when zero; `detail` is omitted when empty. Retention
+is configured with `AUDIT_LOG_RETENTION_DAYS` (default 90, `0` = no age
+pruning) and `AUDIT_LOG_MAX_ENTRIES` (default 10000, `0` = unlimited); pruning
+runs after each insert. Audit write failures are logged and never fail the
+underlying request.
+
+## Config Export & Import (admin only; non-admin → `403`)
+
+### Export
+
+- `GET /api/v1/config/export` → `200` JSON attachment
+  (`Content-Disposition: attachment; filename="rtmp-relay-config-YYYYMMDD-HHMMSSZ.json"`,
+  `Cache-Control: no-store`).
+
+```json
+{
+  "schema_version": 1,
+  "exported_at": "2026-12-23T05:00:00Z",
+  "omitted_fields": [
+    "users.password_hash", "stream_keys.stream_key", "relays.stream_secret",
+    "relays.rtmp_url_userinfo", "relays.rtmp_url_query",
+    "webhooks.url", "webhooks.secret", "webhooks.bot_token"
+  ],
+  "users": [{ "username": "alice", "role": "user", "is_active": true }],
+  "stream_keys": [{ "owner": "alice", "app_name": "live", "title": "Main Key", "is_enabled": true, "record_enabled": false }],
+  "relays": [{ "owner": "alice", "platform": "youtube", "name": "YT Main", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "is_enabled": true, "is_one_time": false }],
+  "bindings": [{ "stream_key": { "owner": "alice", "app_name": "live", "title": "Main Key" }, "relay": { "owner": "alice", "platform": "youtube", "name": "YT Main" } }],
+  "webhooks": [{ "name": "Ops Hook", "kind": "generic", "events": ["ingest.disconnected"], "is_enabled": true }]
+}
+```
+
+Every secret field is omitted and listed in `omitted_fields`; webhooks include
+`chat_id` (only for `telegram`). `relays.rtmp_url` is exported as the base
+URL only: embedded userinfo, query string and fragment (which may carry
+publish tokens) are stripped. Bindings are ordered by relay id, then stream key
+id.
+
+### Import
+
+- `POST /api/v1/config/import?dry_run=true|false` — body is the export JSON
+  (`Content-Type: application/json`, max **1 MiB** → `413`; unknown JSON fields
+  and trailing data → `400`).
+  - `schema_version` must be `1`. Caps: 1000 users, 5000 stream keys, 5000
+    relays, 20000 bindings, 32 webhooks total.
+  - Validation covers username / role, app name / title, relay platform and
+    `rtmp_url` (scheme/host rules; loopback/private/link-local hosts are
+    rejected unless `RELAY_ALLOW_PRIVATE_NETWORKS=true`; userinfo/query/fragment
+    are rejected — store query secrets in `stream_secret`), binding references,
+    webhook name / kind / events / `chat_id` rules (telegram requires a valid
+    `chat_id`), duplicate usernames/bindings and that every stream key / relay
+    owner exists in `users` or the database.
+  - Identity keys: users by `username`; stream keys by
+    `owner + app_name + title`; relays by `owner + platform + name`; webhooks by
+    `name`; bindings by both ends. Existing users are always skipped (roles,
+    active flag and password hash are not changed). New users are created with
+    an unusable password (`!`) until an admin resets it.
+  - Duplicate stream-key, relay or webhook identities inside the uploaded file
+    (or multiple existing database rows matching one identity) are skipped with
+    a warning, so an export of a database that contains legitimate duplicate
+    identities can be re-imported safely.
+  - New stream keys get freshly generated `sk_` secrets; updates only adjust
+    `is_enabled` / `record_enabled` and never overwrite an existing secret.
+  - For an existing relay whose stored URL has hidden userinfo/query parts and
+    whose imported base URL is unchanged, those hidden parts are preserved; if
+    the base URL changes they are cleared with a warning.
+  - New non-one-time relays and all new webhooks are created disabled with a
+    warning because secrets are not exported; one-time relays can stay enabled.
+    Existing relays/webhooks keep their stored secrets and update
+    URL/name/flags/events (webhooks are disabled if their credentials are now
+    missing; a same-name webhook with a different `kind` is skipped with a
+    warning). Multiple existing matches are skipped with a warning. Data not
+    listed in the file is never deleted.
+  - `dry_run=true` (default `false`) only validates and diffs: it writes nothing
+    and is not audited. Applying records a `config.import` audit entry with
+    `added` / `updated` / `skipped` counts; a failed apply is audited as
+    `failure`. If any write fails mid-apply, earlier writes are compensated in
+    reverse order before returning `500` and live hub/relay side effects are
+    only triggered after every database write succeeds.
+  - → `200 ConfigImportResult`:
+
+```json
+{
+  "dry_run": true, "applied": false, "schema_version": 1,
+  "summary": { "added": 5, "updated": 3, "skipped": 7 },
+  "sections": {
+    "users": { "added": 1, "updated": 0, "skipped": 3 },
+    "stream_keys": { "added": 1, "updated": 1, "skipped": 1 },
+    "relays": { "added": 1, "updated": 1, "skipped": 1 },
+    "bindings": { "added": 1, "updated": 0, "skipped": 2 },
+    "webhooks": { "added": 1, "updated": 1, "skipped": 0 }
+  },
+  "warnings": ["relay \"Backup\" imported disabled: stream secret is not exported; re-enter it"]
+}
+```
+
+`applied` is `true` only for a non-dry-run request that wrote the changes;
+`warnings` is omitted when empty. Errors → `400 { "error": "..." }` with
+validation details, `413` for oversized bodies, `500 { "error": "config import
+failed" }` on database errors (details are only logged).
+
 ## Static WebUI
 
 All non-`/api`, non-`/live` paths serve the embedded Svelte SPA; unknown paths

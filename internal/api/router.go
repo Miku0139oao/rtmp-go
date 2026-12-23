@@ -57,6 +57,10 @@ type Options struct {
 	// Recorder, when set and enabled, records live streams to local FLV files
 	// and reports per-stream recording status in the API.
 	Recorder *record.Manager
+	// AuditRetentionDays and AuditMaxEntries configure audit-log pruning after
+	// each recorded write action (0 disables that dimension).
+	AuditRetentionDays int
+	AuditMaxEntries    int
 }
 
 // LiveOneTimeTracker records a one-time relay secret that became active on an
@@ -248,42 +252,45 @@ func (rt *Router) routes() {
 	m.Handle("GET /api/v1/auth/me", rt.protect(rt.handleMe))
 	m.Handle("GET /api/v1/auth/passkeys", rt.protect(rt.handleListPasskeys))
 	m.Handle("POST /api/v1/auth/passkeys/register/begin", rt.protect(rt.handlePasskeyRegisterBegin))
-	m.Handle("POST /api/v1/auth/passkeys/register/finish", rt.protect(rt.handlePasskeyRegisterFinish))
-	m.Handle("DELETE /api/v1/auth/passkeys/{id}", rt.protect(rt.handleDeletePasskey))
+	m.Handle("POST /api/v1/auth/passkeys/register/finish", rt.protect(rt.audited("passkey.create", rt.handlePasskeyRegisterFinish)))
+	m.Handle("DELETE /api/v1/auth/passkeys/{id}", rt.protect(rt.audited("passkey.delete", rt.handleDeletePasskey)))
 	m.Handle("GET /api/v1/server-info", rt.protect(rt.handleServerInfo))
 	m.Handle("GET /api/v1/access-log", rt.admin(rt.handleAccessLog))
+	m.Handle("GET /api/v1/audit-logs", rt.admin(rt.handleListAuditLogs))
+	m.Handle("GET /api/v1/config/export", rt.admin(rt.handleExportConfig))
+	m.Handle("POST /api/v1/config/import", rt.admin(rt.audited("config.import", rt.handleImportConfig)))
 
 	m.Handle("GET /api/v1/webhooks", rt.admin(rt.handleListWebhooks))
-	m.Handle("POST /api/v1/webhooks", rt.admin(rt.handleCreateWebhook))
-	m.Handle("PUT /api/v1/webhooks/{id}", rt.admin(rt.handleUpdateWebhook))
-	m.Handle("DELETE /api/v1/webhooks/{id}", rt.admin(rt.handleDeleteWebhook))
-	m.Handle("POST /api/v1/webhooks/{id}/test", rt.admin(rt.handleTestWebhook))
+	m.Handle("POST /api/v1/webhooks", rt.admin(rt.audited("webhook.create", rt.handleCreateWebhook)))
+	m.Handle("PUT /api/v1/webhooks/{id}", rt.admin(rt.audited("webhook.update", rt.handleUpdateWebhook)))
+	m.Handle("DELETE /api/v1/webhooks/{id}", rt.admin(rt.audited("webhook.delete", rt.handleDeleteWebhook)))
+	m.Handle("POST /api/v1/webhooks/{id}/test", rt.admin(rt.audited("webhook.test", rt.handleTestWebhook)))
 
 	m.Handle("GET /api/v1/streams", rt.protect(rt.handleListStreams))
 	m.Handle("DELETE /api/v1/streams/{id}", rt.protect(rt.handleKickStream))
 
 	m.Handle("GET /api/v1/stream-keys", rt.protect(rt.handleListStreamKeys))
-	m.Handle("POST /api/v1/stream-keys", rt.protect(rt.handleCreateStreamKey))
-	m.Handle("PUT /api/v1/stream-keys/{id}", rt.protect(rt.handleUpdateStreamKey))
-	m.Handle("DELETE /api/v1/stream-keys/{id}", rt.protect(rt.handleDeleteStreamKey))
+	m.Handle("POST /api/v1/stream-keys", rt.protect(rt.audited("stream_key.create", rt.handleCreateStreamKey)))
+	m.Handle("PUT /api/v1/stream-keys/{id}", rt.protect(rt.audited("stream_key.update", rt.handleUpdateStreamKey)))
+	m.Handle("DELETE /api/v1/stream-keys/{id}", rt.protect(rt.audited("stream_key.delete", rt.handleDeleteStreamKey)))
 
 	m.Handle("GET /api/v1/stream-keys/{id}/relays", rt.protect(rt.handleListRelays))
-	m.Handle("POST /api/v1/stream-keys/{id}/relays", rt.protect(rt.handleCreateRelay))
-	m.Handle("PUT /api/v1/stream-keys/{id}/relays/{relayID}", rt.protect(rt.handleBindRelay))
-	m.Handle("DELETE /api/v1/stream-keys/{id}/relays/{relayID}", rt.protect(rt.handleUnbindRelay))
+	m.Handle("POST /api/v1/stream-keys/{id}/relays", rt.protect(rt.audited("relay.create", rt.handleCreateRelay)))
+	m.Handle("PUT /api/v1/stream-keys/{id}/relays/{relayID}", rt.protect(rt.audited("relay.bind", rt.handleBindRelay)))
+	m.Handle("DELETE /api/v1/stream-keys/{id}/relays/{relayID}", rt.protect(rt.audited("relay.unbind", rt.handleUnbindRelay)))
 	m.Handle("GET /api/v1/relays", rt.protect(rt.handleListAllRelays))
-	m.Handle("POST /api/v1/relays", rt.protect(rt.handleCreateRelayStandalone))
+	m.Handle("POST /api/v1/relays", rt.protect(rt.audited("relay.create", rt.handleCreateRelayStandalone)))
 	m.Handle("GET /api/v1/relays/{id}/secret", rt.protect(rt.handleRevealRelaySecret))
-	m.Handle("PUT /api/v1/relays/{id}", rt.protect(rt.handleUpdateRelay))
-	m.Handle("PUT /api/v1/relays/{id}/stream-keys", rt.protect(rt.handleSetRelayStreamKeys))
-	m.Handle("DELETE /api/v1/relays/{id}", rt.protect(rt.handleDeleteRelay))
-	m.Handle("POST /api/v1/relays/{id}/toggle", rt.protect(rt.handleToggleRelay))
-	m.Handle("POST /api/v1/relays/{id}/restart", rt.protect(rt.handleRestartRelay))
+	m.Handle("PUT /api/v1/relays/{id}", rt.protect(rt.audited("relay.update", rt.handleUpdateRelay)))
+	m.Handle("PUT /api/v1/relays/{id}/stream-keys", rt.protect(rt.audited("relay.bindings_update", rt.handleSetRelayStreamKeys)))
+	m.Handle("DELETE /api/v1/relays/{id}", rt.protect(rt.audited("relay.delete", rt.handleDeleteRelay)))
+	m.Handle("POST /api/v1/relays/{id}/toggle", rt.protect(rt.audited("relay.toggle", rt.handleToggleRelay)))
+	m.Handle("POST /api/v1/relays/{id}/restart", rt.protect(rt.audited("relay.restart", rt.handleRestartRelay)))
 
 	m.Handle("GET /api/v1/users", rt.admin(rt.handleListUsers))
-	m.Handle("POST /api/v1/users", rt.admin(rt.handleCreateUser))
-	m.Handle("PUT /api/v1/users/{id}", rt.admin(rt.handleUpdateUser))
-	m.Handle("DELETE /api/v1/users/{id}", rt.admin(rt.handleDeleteUser))
+	m.Handle("POST /api/v1/users", rt.admin(rt.audited("user.create", rt.handleCreateUser)))
+	m.Handle("PUT /api/v1/users/{id}", rt.admin(rt.audited("user.update", rt.handleUpdateUser)))
+	m.Handle("DELETE /api/v1/users/{id}", rt.admin(rt.audited("user.delete", rt.handleDeleteUser)))
 
 	m.Handle("GET /api/v1/ws", rt.protect(rt.handleWS))
 }

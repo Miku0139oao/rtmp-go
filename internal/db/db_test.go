@@ -939,3 +939,136 @@ INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled) V
 		t.Fatal("new stream key record_enabled = false, want true")
 	}
 }
+
+func TestAuditLogInsertListFilterAndPrune(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	entries := []*AuditLog{
+		{ActorID: 1, ActorUsername: "admin", ActorRole: "admin", Action: "user.create", TargetType: "user", TargetID: "2", TargetName: "alice", IP: "203.0.113.1", Result: AuditResultSuccess, StatusCode: 201, Detail: map[string]any{"role": "user"}},
+		{ActorID: 1, ActorUsername: "admin", ActorRole: "admin", Action: "stream_key.regenerate", TargetType: "stream_key", TargetID: "7", TargetName: "Main", IP: "203.0.113.1", Result: AuditResultSuccess, StatusCode: 200, Detail: map[string]any{"fields": []string{"regenerated"}}},
+		{ActorID: 2, ActorUsername: "alice", ActorRole: "user", Action: "relay.toggle", TargetType: "relay", TargetID: "3", TargetName: "YT", IP: "198.51.100.9", Result: AuditResultFailure, StatusCode: 403},
+	}
+	for _, e := range entries {
+		if err := d.InsertAuditLog(ctx, e); err != nil {
+			t.Fatalf("InsertAuditLog: %v", err)
+		}
+	}
+	got, total, err := d.ListAuditLogs(ctx, AuditQuery{Limit: 2})
+	if err != nil {
+		t.Fatalf("ListAuditLogs: %v", err)
+	}
+	if total != 3 || len(got) != 2 {
+		t.Fatalf("list = %d total %d, want 2 of 3", len(got), total)
+	}
+	// Newest first.
+	if got[0].Action != "relay.toggle" || got[1].Action != "stream_key.regenerate" {
+		t.Fatalf("order = %s, %s", got[0].Action, got[1].Action)
+	}
+	if got[0].Detail != nil {
+		t.Fatalf("empty detail decoded as %v, want nil", got[0].Detail)
+	}
+	if got[1].Detail == nil || got[1].Detail["fields"] == nil {
+		t.Fatalf("detail = %v, want fields", got[1].Detail)
+	}
+
+	page2, total, err := d.ListAuditLogs(ctx, AuditQuery{Limit: 2, Offset: 2})
+	if err != nil || total != 3 || len(page2) != 1 || page2[0].Action != "user.create" {
+		t.Fatalf("page2 = %+v total=%d err=%v", page2, total, err)
+	}
+	// Filters.
+	byAction, total, err := d.ListAuditLogs(ctx, AuditQuery{Action: "relay.toggle"})
+	if err != nil || total != 1 || len(byAction) != 1 || byAction[0].ActorUsername != "alice" {
+		t.Fatalf("filter action = %+v total=%d err=%v", byAction, total, err)
+	}
+	byResult, total, err := d.ListAuditLogs(ctx, AuditQuery{Result: AuditResultFailure, TargetType: "relay"})
+	if err != nil || total != 1 || byResult[0].TargetName != "YT" {
+		t.Fatalf("filter result = %+v total=%d err=%v", byResult, total, err)
+	}
+	byActor, total, err := d.ListAuditLogs(ctx, AuditQuery{Actor: "admin"})
+	if err != nil || total != 2 || len(byActor) != 2 {
+		t.Fatalf("filter actor = %+v total=%d err=%v", byActor, total, err)
+	}
+	bySearch, total, err := d.ListAuditLogs(ctx, AuditQuery{Search: "203.0.113.1"})
+	if err != nil || total != 2 {
+		t.Fatalf("search ip = %+v total=%d err=%v", bySearch, total, err)
+	}
+	// LIKE wildcards in search are escaped, not treated as patterns.
+	if _, total, err = d.ListAuditLogs(ctx, AuditQuery{Search: "%"}); err != nil || total != 0 {
+		t.Fatalf("search wildcard total = %d err=%v, want 0", total, err)
+	}
+
+	// Retention by count keeps the newest entries.
+	if removed, err := d.PruneAuditLogs(ctx, 0, 2); err != nil || removed != 1 {
+		t.Fatalf("PruneAuditLogs max=2 removed=%d err=%v, want 1", removed, err)
+	}
+	got, total, _ = d.ListAuditLogs(ctx, AuditQuery{Limit: 10})
+	if total != 2 || got[0].Action != "relay.toggle" || got[1].Action != "stream_key.regenerate" {
+		t.Fatalf("after count prune = %+v total=%d", got, total)
+	}
+	// Age prune.
+	if _, err := d.sql.ExecContext(ctx, `UPDATE audit_logs SET created_at = ? WHERE action = ?`, time.Now().UTC().AddDate(0, 0, -100), "stream_key.regenerate"); err != nil {
+		t.Fatalf("age seeding: %v", err)
+	}
+	if removed, err := d.PruneAuditLogs(ctx, 30, 0); err != nil || removed != 1 {
+		t.Fatalf("PruneAuditLogs age removed=%d err=%v, want 1", removed, err)
+	}
+	got, total, _ = d.ListAuditLogs(ctx, AuditQuery{Limit: 10})
+	if total != 1 || got[0].Action != "relay.toggle" {
+		t.Fatalf("after age prune = %+v total=%d", got, total)
+	}
+	// No-op prune with both disabled.
+	if removed, err := d.PruneAuditLogs(ctx, 0, 0); err != nil || removed != 0 {
+		t.Fatalf("disabled prune removed=%d err=%v, want 0", removed, err)
+	}
+}
+
+func TestMigrationV7ToV8AuditLogs(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v7.db")
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 7; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 7`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'admin', 'h', 'admin', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled, record_enabled) VALUES (1, 1, 'live', 'sk_old', 'Old Key', 1, 1);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v7 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, len(migrations))
+	}
+	if k, err := d.GetStreamKey(ctx, 1); err != nil || !k.RecordEnabled || k.StreamKey != "sk_old" {
+		t.Fatalf("existing stream key after migration = %+v err=%v", k, err)
+	}
+	if err := d.InsertAuditLog(ctx, &AuditLog{ActorID: 1, ActorUsername: "admin", ActorRole: "admin", Action: "user.create", TargetType: "user", TargetID: "2", IP: "127.0.0.1", Result: AuditResultSuccess, StatusCode: 201}); err != nil {
+		t.Fatalf("InsertAuditLog after migration: %v", err)
+	}
+	got, total, err := d.ListAuditLogs(ctx, AuditQuery{})
+	if err != nil || total != 1 || len(got) != 1 || got[0].Action != "user.create" {
+		t.Fatalf("audit log after migration = %+v total=%d err=%v", got, total, err)
+	}
+}
