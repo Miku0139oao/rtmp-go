@@ -274,6 +274,9 @@ func (c *serverConn) handlePublish(rawName string) bool {
 	if c.publishing {
 		return c.rejectPublish("Already publishing")
 	}
+	if c.srv.Closed() {
+		return c.rejectPublish("Server is shutting down")
+	}
 	streamName := rawName
 	if i := strings.IndexByte(streamName, '?'); i >= 0 {
 		streamName = streamName[:i]
@@ -309,6 +312,13 @@ func (c *serverConn) handlePublish(rawName string) bool {
 		return c.rejectPublish(desc)
 	}
 
+	// Shutdown may have started while this publish was being authorized (the
+	// shutdown kick can run before the stream is registered). Never register or
+	// start a grace period during shutdown.
+	if c.srv.Closed() {
+		return c.rejectPublish("Server is shutting down")
+	}
+
 	// Ensure chunk stream 2 has a header before commands go out on csid 3
 	// (already sent during connect). Re-send Set Chunk Size only once per stream.
 	_ = c.writeMessage(csidControl, msgUserControl, 0, 0, userControlPayload(ucStreamBegin, c.streamID))
@@ -332,6 +342,15 @@ func (c *serverConn) handlePublish(rawName string) bool {
 	c.app = app
 	c.publishing = true
 
+	// Shutdown may have started between the check above and Hub.Register. The
+	// stream was registered after the shutdown kick snapshot, so finalize it
+	// here as an intentional stop instead of entering the grace state.
+	if c.srv.Closed() {
+		cur.MarkIntentionalStop()
+		c.stopPublish()
+		return false
+	}
+
 	// Re-validate now that the stream is registered. An admin may have
 	// disabled or deleted the key (or deactivated the user) between the first
 	// authorization check and Hub.Register; that revoke's Kick may have run
@@ -348,6 +367,14 @@ func (c *serverConn) handlePublish(rawName string) bool {
 			desc = recheck.Reason
 		}
 		return c.rejectPublish(desc)
+	}
+
+	if c.srv.Closed() || cur.State() == StreamStateEnded {
+		// Shutdown or a concurrent kick/replacement removed the stream while
+		// re-validating; never start relaying for a stream that is gone.
+		cur.MarkIntentionalStop()
+		c.stopPublish()
+		return false
 	}
 
 	c.sendOnStatus("status", "NetStream.Publish.Start", "Start publishing")

@@ -311,7 +311,8 @@ is bound to.
   reconnecting the stream stays listed, its subscribers (HTTP-FLV preview) and
   relay workers stay alive, and no `ingest.disconnected` alert is sent yet. A
   publisher that reconnects under the same app/key within the window resumes
-  the same stream (same `id`, timestamps continue monotonically, fresh
+  the same stream (same `id`, `remote_addr`/`title`/`username` refreshed from
+  the new connection, relayed timestamps continue monotonically, fresh
   metadata/sequence headers are forwarded); if the window expires the stream
   is removed, relays stop, one-time relay secrets are cleared and the alert is
   emitted. Intentional stops (clean publisher unpublish, admin kick, key
@@ -433,6 +434,11 @@ text frame immediately on connect and then every second:
   - `401` not logged in, `404` stream not live.
   - `stream_key` may contain URL-safe characters; always `encodeURIComponent`
     each path segment. Cookie is sent automatically for same-origin requests.
+  - When the publisher reconnects inside the ingest grace period, an in-progress
+    FLV response ends cleanly at the publisher epoch change so the player
+    reconnects and receives a fresh FLV header matching the resumed publisher's
+    tracks (for example audio turned on/off). Relayed RTMP targets instead keep
+    their connection and continue monotonically from the last sent timestamp.
 
 ## Webhooks / Alerting (admin only; non-admin → `403`)
 

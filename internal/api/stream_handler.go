@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"rtmp-relay/internal/auth"
+	"rtmp-relay/internal/rtmp"
 )
 
 func (rt *Router) handleListStreams(w http.ResponseWriter, r *http.Request) {
@@ -28,17 +29,37 @@ func (rt *Router) handleKickStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "stream not found")
 		return
 	}
-	if !auth.IsAdmin(caller) && stream.Info.UserID != caller.ID {
+	if !auth.IsAdmin(caller) && stream.Info().UserID != caller.ID {
 		writeErr(w, http.StatusNotFound, "stream not found")
 		return
 	}
-	// Mark first so the ingest lifecycle knows this disconnect was requested by
-	// the operator and suppresses the ingest.disconnected alert. Unregister
-	// immediately so a stream in the ingest grace period (whose publisher
-	// handler has already exited) is finalized right away instead of lingering
-	// until its grace timer fires.
-	stream.MarkIntentionalStop()
-	stream.Kick()
-	rt.hub.Unregister(stream)
+	rt.kickStream(stream)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// kickStream atomically removes s from the hub and closes its publisher
+// connection. It holds the stream key lock across the removal and, for a
+// stream in the ingest grace state (whose publisher handler has already
+// exited), the synchronous relay and one-time-secret finalization, so a
+// reconnect cannot start a new broadcast on the same key with the kicked
+// broadcast's one-time secrets.
+func (rt *Router) kickStream(s *rtmp.Stream) {
+	if s == nil {
+		return
+	}
+	unlock := rt.lockStreamKey(s.Info().StreamKeyID)
+	defer unlock()
+	wasGrace, finalize := rt.hub.KickStream(s)
+	if !wasGrace {
+		// Live stream: the publisher handler reports the end via OnPublishEnd
+		// once its connection closes.
+		return
+	}
+	if rt.graceFinalize != nil {
+		rt.graceFinalize.FinalizeKickedStream(s)
+		return
+	}
+	if finalize != nil {
+		finalize(s)
+	}
 }

@@ -21,6 +21,7 @@
   import { authStore } from '../lib/stores/auth.svelte';
   import { relaysStore } from '../lib/stores/relays.svelte';
   import { router } from '../lib/stores/router.svelte';
+  import { statsStore } from '../lib/stores/stats.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
   import { toast } from '../lib/stores/toast.svelte';
   import { getRelayErrorClassBadge, type Relay, type Stream } from '../lib/types';
@@ -40,7 +41,7 @@
         otherLiveIds: number[];
       };
 
-  let nowMs = $state(Date.now());
+  let nowMs = $state(statsStore.serverNowMs);
   let previewStream = $state<Stream | null>(null);
   let kickTarget = $state<Stream | null>(null);
   let kicking = $state(false);
@@ -58,9 +59,13 @@
   onMount(() => {
     streamsStore.fetch();
     const timer = setInterval(() => {
-      nowMs = Date.now();
+      nowMs = statsStore.serverNowMs;
     }, 1000);
     return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    nowMs = statsStore.serverNowMs;
   });
 
   // Close the preview modal when the stream it shows leaves the active list

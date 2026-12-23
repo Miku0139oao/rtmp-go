@@ -98,16 +98,24 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 	if s == nil {
 		return
 	}
-	unlock := lc.locker.Lock(s.Info.StreamKeyID)
+	if lc.shuttingDown.Load() {
+		// A publish that raced shutdown must not start relay workers after
+		// relays.StopAll has run.
+		return
+	}
+	unlock := lc.locker.Lock(s.Info().StreamKeyID)
 	defer unlock()
 	lc.cleanupMu.Lock()
 	defer lc.cleanupMu.Unlock()
+	if lc.shuttingDown.Load() {
+		return
+	}
 	lc.relays.StartStream(s, func() []rtmp.RelayTargetConfig {
 		ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
 		defer cancel()
-		targets, err := lc.db.ListRelayTargetsByStreamKey(ctx, s.Info.StreamKeyID)
+		targets, err := lc.db.ListRelayTargetsByStreamKey(ctx, s.Info().StreamKeyID)
 		if err != nil {
-			lc.log("load relay targets for stream key %d: %v", s.Info.StreamKeyID, err)
+			lc.log("load relay targets for stream key %d: %v", s.Info().StreamKeyID, err)
 		}
 		cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
 		startSecrets := make(map[int64]string)
@@ -117,7 +125,7 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 			}
 			cfgs = append(cfgs, rtmp.RelayTargetConfig{
 				ID:           t.ID,
-				StreamKeyID:  s.Info.StreamKeyID,
+				StreamKeyID:  s.Info().StreamKeyID,
 				Platform:     t.Platform,
 				Name:         t.Name,
 				RTMPURL:      t.RTMPURL,
@@ -130,7 +138,7 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 		// parked by a replaced broadcast that never started so one-time secrets
 		// from the previous broadcast are still consumed when this one ends;
 		// fresh entries win because they reflect what this broadcast uses.
-		if prev, ok := lc.pendingSecrets.LoadAndDelete(s.Info.StreamKeyID); ok {
+		if prev, ok := lc.pendingSecrets.LoadAndDelete(s.Info().StreamKeyID); ok {
 			if old, ok := prev.(map[int64]string); ok {
 				for id, secret := range old {
 					if _, exists := startSecrets[id]; !exists {
@@ -156,9 +164,34 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	if s == nil {
 		return
 	}
-	keyID := s.Info.StreamKeyID
-	unlock := lc.locker.Lock(keyID)
+	unlock := lc.locker.Lock(s.Info().StreamKeyID)
 	defer unlock()
+	lc.finalizeStream(s)
+}
+
+// FinalizeKickedStream finalizes s when the caller already holds the stream
+// key lock (StreamKeyLocker) for s's key, for example an API handler that
+// kicked a stream in the grace state while holding that lock. Holding the lock
+// across the hub removal and this call prevents a reconnect from starting a
+// new broadcast with the kicked broadcast's one-time secrets.
+func (lc *relayLifecycle) FinalizeKickedStream(s *rtmp.Stream) {
+	if s == nil {
+		return
+	}
+	lc.finalizeStream(s)
+}
+
+// finalizeStream stops the relay session for s and clears the one-time stream
+// secrets used by this broadcast (see db.ClearOneTimeSecrets for the rotation
+// rules). The caller holds the stream key lock and relay cleanup is serialised
+// with cleanupMu. Cleanup is skipped when the server is shutting down or when
+// a newer stream has already replaced s in the hub and started its own
+// broadcast: that broadcast's snapshot takes over, with secrets only s knew
+// about merged into it so they are still consumed when the replacement ends.
+// Shared one-time secrets used by another still-live stream key are kept until
+// the last live broadcast using them ends.
+func (lc *relayLifecycle) finalizeStream(s *rtmp.Stream) {
+	keyID := s.Info().StreamKeyID
 	lc.cleanupMu.Lock()
 	defer lc.cleanupMu.Unlock()
 	lc.relays.StopStream(s)
@@ -209,8 +242,8 @@ func (lc *relayLifecycle) onPublishEnd(s *rtmp.Stream) {
 	// one-time targets and still relaying with this broadcast's secret.
 	liveKeyIDs := make([]int64, 0)
 	for _, st := range lc.hub.ActiveStreams() {
-		if st.Info.StreamKeyID != keyID {
-			liveKeyIDs = append(liveKeyIDs, st.Info.StreamKeyID)
+		if st.Info().StreamKeyID != keyID {
+			liveKeyIDs = append(liveKeyIDs, st.Info().StreamKeyID)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)

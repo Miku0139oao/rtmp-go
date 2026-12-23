@@ -88,7 +88,7 @@ func TestLifecycleSkipsAlertForIntentionalStopShutdownAndReplacement(t *testing.
 	lc.onPublishStart(first)
 	// Register a second stream under the same key: hub.Register returns first
 	// as replaced. The handler marks then kicks the old stream.
-	second, old := hub.Register(first.Info, func() {})
+	second, old := hub.Register(first.Info(), func() {})
 	if old != first {
 		t.Fatal("expected the first stream to be replaced")
 	}
@@ -116,7 +116,7 @@ func TestLifecycleAlertsUnexpectedDisconnectEvenWhenReplacementRaces(t *testing.
 	// registers before A's cleanup runs: A must still produce the alert.
 	first := registerTestStream(hub, keyID)
 	lc.onPublishStart(first)
-	second, old := hub.Register(first.Info, func() {})
+	second, old := hub.Register(first.Info(), func() {})
 	if old != first {
 		t.Fatal("expected the first stream to be replaced")
 	}

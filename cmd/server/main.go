@@ -337,6 +337,9 @@ func main() {
 	// are not consumed by a restart).
 	hub.KickAll()
 	ingest.Close()
+	// Finalize any publisher that registered while the shutdown kick was
+	// running (Close prevents new publishes from starting relay sessions).
+	hub.KickAll()
 	relays.StopAll()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

@@ -16,10 +16,10 @@ func streamDisplayName(s *rtmp.Stream) string {
 	if s == nil {
 		return "unknown stream"
 	}
-	if t := strings.TrimSpace(s.Info.Title); t != "" {
+	if t := strings.TrimSpace(s.Info().Title); t != "" {
 		return t
 	}
-	return fmt.Sprintf("stream key #%d", s.Info.StreamKeyID)
+	return fmt.Sprintf("stream key #%d", s.Info().StreamKeyID)
 }
 
 func formatDurationSeconds(d time.Duration) string {
@@ -45,16 +45,16 @@ func ingestDisconnectedEvent(s *rtmp.Stream, now time.Time) alert.Event {
 		Severity: alert.SeverityWarning,
 		Title:    "Publisher disconnected: " + name,
 		Message: fmt.Sprintf("Publisher for stream %q (app %q, user %q) disconnected unexpectedly after %s.",
-			name, s.Info.App, s.Info.Username, formatDurationSeconds(dur)),
+			name, s.Info().App, s.Info().Username, formatDurationSeconds(dur)),
 		Data: map[string]any{
-			"stream_key_id":    s.Info.StreamKeyID,
-			"stream_key_title": s.Info.Title,
-			"app":              s.Info.App,
-			"username":         s.Info.Username,
+			"stream_key_id":    s.Info().StreamKeyID,
+			"stream_key_title": s.Info().Title,
+			"app":              s.Info().App,
+			"username":         s.Info().Username,
 			"duration_seconds": int64(dur / time.Second),
-			"remote_addr":      s.Info.RemoteAddr,
+			"remote_addr":      s.Info().RemoteAddr,
 		},
-		DedupeKey:  fmt.Sprintf("%d", s.Info.StreamKeyID),
+		DedupeKey:  fmt.Sprintf("%d", s.Info().StreamKeyID),
 		OccurredAt: now.UTC(),
 	}
 }
@@ -69,16 +69,16 @@ func ingestStalledEvent(s *rtmp.Stream, idle time.Duration, now time.Time) alert
 		Severity: alert.SeverityWarning,
 		Title:    "Ingest stalled: " + name,
 		Message: fmt.Sprintf("Stream %q (app %q, user %q) is still connected but has not sent audio/video packets for %s.",
-			name, s.Info.App, s.Info.Username, formatDurationSeconds(idle)),
+			name, s.Info().App, s.Info().Username, formatDurationSeconds(idle)),
 		Data: map[string]any{
-			"stream_key_id":          s.Info.StreamKeyID,
-			"stream_key_title":       s.Info.Title,
-			"app":                    s.Info.App,
-			"username":               s.Info.Username,
+			"stream_key_id":          s.Info().StreamKeyID,
+			"stream_key_title":       s.Info().Title,
+			"app":                    s.Info().App,
+			"username":               s.Info().Username,
 			"stalled_seconds":        seconds,
 			"last_media_seconds_ago": seconds,
 		},
-		DedupeKey:  fmt.Sprintf("%d", s.Info.StreamKeyID),
+		DedupeKey:  fmt.Sprintf("%d", s.Info().StreamKeyID),
 		OccurredAt: now.UTC(),
 	}
 }

@@ -21,14 +21,18 @@
   import { streamsStore } from '../lib/stores/streams.svelte';
   import { getRelayErrorClassBadge, getRelayStateMeta } from '../lib/types';
 
-  let nowMs = $state(Date.now());
+  let nowMs = $state(statsStore.serverNowMs);
 
   onMount(() => {
     streamsStore.fetch();
     const timer = setInterval(() => {
-      nowMs = Date.now();
+      nowMs = statsStore.serverNowMs;
     }, 1000);
     return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    nowMs = statsStore.serverNowMs;
   });
 
   const activeStreams = $derived(streamsStore.items);

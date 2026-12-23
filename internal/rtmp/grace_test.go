@@ -3,7 +3,9 @@ package rtmp
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -401,5 +403,270 @@ func TestHubGraceResumeReplacesCloseFnAndKeepsSubscribers(t *testing.T) {
 	}
 	if hub.Get("live", "k") != s || s.State() != StreamStateLive {
 		t.Fatal("resumed stream was not kept alive past the old grace deadline")
+	}
+}
+
+func TestHubKickStreamAtomicWithResume(t *testing.T) {
+	hub := NewHub()
+	hub.SetGracePeriod(time.Minute)
+	hub.SetOnGraceExpired(func(*Stream) {})
+	info := PublishInfo{App: "live", StreamKey: "race", StreamKeyID: 5, UserID: 1, Username: "u"}
+
+	// Kicking a grace stream removes it and hands back the grace finalizer; a
+	// reconnect right after starts a fresh stream instead of resuming the
+	// kicked one.
+	var oldClosed, resumedClosed, freshClosed atomic.Bool
+	s1, _ := hub.Register(info, func() { oldClosed.Store(true) })
+	if !hub.BeginGrace(s1) {
+		t.Fatal("BeginGrace returned false")
+	}
+	wasGrace, fin := hub.KickStream(s1)
+	if !wasGrace || fin == nil {
+		t.Fatalf("KickStream on a grace stream = (wasGrace=%v, finalizer nil=%v), want true and a finalizer", wasGrace, fin == nil)
+	}
+	if !oldClosed.Load() {
+		t.Fatal("KickStream did not close the stored publisher connection")
+	}
+	if hub.Get("live", "race") != nil || s1.State() != StreamStateEnded || !s1.IntentionalStop() {
+		t.Fatalf("kicked grace stream: inHub=%v state=%s intentional=%v", hub.Get("live", "race") != nil, s1.State(), s1.IntentionalStop())
+	}
+	fresh, replaced := hub.Register(info, func() { resumedClosed.Store(true) })
+	if fresh == s1 || replaced != nil || hub.Get("live", "race") != fresh {
+		t.Fatalf("Register after kick resumed the removed stream (fresh==old=%v replaced=%v)", fresh == s1, replaced)
+	}
+
+	// Kicking a live stream closes the current connection and returns no grace
+	// finalizer: its handler reports the end through OnPublishEnd.
+	s2, _ := hub.Register(info, func() { freshClosed.Store(true) })
+	if replaced := hub.Get("live", "race"); replaced != s2 {
+		t.Fatalf("unexpected stream registered: %p want %p", replaced, s2)
+	}
+	if wasGrace, fin := hub.KickStream(s2); wasGrace || fin != nil {
+		t.Fatal("KickStream on a live stream reported a grace stream")
+	}
+	if !freshClosed.Load() || hub.Get("live", "race") != nil || s2.State() != StreamStateEnded {
+		t.Fatalf("live kick: closed=%v inHub=%v state=%s", freshClosed.Load(), hub.Get("live", "race") != nil, s2.State())
+	}
+	// The freshly registered stream never got kicked; clean it up.
+	hub.Unregister(fresh)
+}
+
+func TestHubKickAndReconnectRaceNeverLeavesZombie(t *testing.T) {
+	hub := NewHub()
+	hub.SetGracePeriod(time.Minute)
+	info := PublishInfo{App: "live", StreamKey: "fish", StreamKeyID: 9, UserID: 1}
+	for i := 0; i < 100; i++ {
+		var closedOld, closedNew atomic.Bool
+		s, _ := hub.Register(info, func() { closedOld.Store(true) })
+		if !hub.BeginGrace(s) {
+			t.Fatalf("iteration %d: BeginGrace returned false", i)
+		}
+		var got, replaced *Stream
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			// A grace finalizer is never needed here: whichever path wins is
+			// checked below.
+			hub.KickStream(s)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			got, replaced = hub.Register(info, func() { closedNew.Store(true) })
+		}()
+		close(start)
+		wg.Wait()
+		if got == s {
+			// The reconnect resumed the stream and the kick then closed the new
+			// connection: nothing may remain registered and the stream is ended.
+			if replaced != nil || !closedNew.Load() || hub.Get("live", "fish") != nil || s.State() != StreamStateEnded {
+				t.Fatalf("iteration %d: resumed-then-kicked left stream behind: closedNew=%v replaced=%v state=%s inHub=%v",
+					i, closedNew.Load(), replaced, s.State(), hub.Get("live", "fish") != nil)
+			}
+			continue
+		}
+		// The kick won: the old connection was closed and the new stream is
+		// registered and live (its handler is the only one that can end it).
+		if !closedOld.Load() || hub.Get("live", "fish") != got || got.State() != StreamStateLive {
+			t.Fatalf("iteration %d: kick-then-fresh wrong state: closedOld=%v inHub=%v state=%s",
+				i, closedOld.Load(), hub.Get("live", "fish") == got, got.State())
+		}
+		hub.Unregister(got)
+	}
+}
+
+func TestHubIntentionalGraceStreamIsNotResumed(t *testing.T) {
+	hub := NewHub()
+	hub.SetGracePeriod(time.Minute)
+	expired := make(chan *Stream, 1)
+	hub.SetOnGraceExpired(func(s *Stream) { expired <- s })
+	var oldClosed atomic.Bool
+	info := PublishInfo{App: "live", StreamKey: "ik", StreamKeyID: 3}
+	s, _ := hub.Register(info, func() { oldClosed.Store(true) })
+	if !hub.BeginGrace(s) {
+		t.Fatal("BeginGrace returned false")
+	}
+	// Simulate a stop marked just before the hub removes the stream.
+	s.MarkIntentionalStop()
+	fresh, replaced := hub.Register(info, func() {})
+	if fresh == s || replaced != nil {
+		t.Fatalf("intentional grace stream was resumed: fresh==old=%v replaced=%v", fresh == s, replaced)
+	}
+	if !oldClosed.Load() {
+		t.Fatal("the stale stream's connection was not closed")
+	}
+	if s.State() != StreamStateEnded || hub.Get("live", "ik") != fresh {
+		t.Fatalf("stale stream state=%s freshInHub=%v", s.State(), hub.Get("live", "ik") == fresh)
+	}
+	select {
+	case got := <-expired:
+		if got != s {
+			t.Fatalf("finalized stream = %d, want %d", got.ID, s.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale grace stream was not finalized")
+	}
+	hub.Unregister(fresh)
+}
+
+func TestHubResumeRefreshesPublisherInfo(t *testing.T) {
+	hub := NewHub()
+	hub.SetGracePeriod(time.Minute)
+	first := PublishInfo{App: "live", StreamKey: "ik", StreamKeyID: 3, UserID: 1, Username: "u", Title: "Old", RemoteAddr: "10.0.0.1:1111"}
+	s, _ := hub.Register(first, func() {})
+	if !hub.BeginGrace(s) {
+		t.Fatal("BeginGrace returned false")
+	}
+	second := first
+	second.Title = "New"
+	second.RemoteAddr = "10.0.0.2:2222"
+	resumed, replaced := hub.Register(second, func() {})
+	if resumed != s || replaced != nil {
+		t.Fatalf("Register during grace = (%p, %p), want the same stream resumed", resumed, replaced)
+	}
+	snap := s.Snapshot()
+	if snap.Title != "New" || snap.RemoteAddr != "10.0.0.2:2222" {
+		t.Fatalf("snapshot after resume = %+v, want refreshed title/remote_addr", snap)
+	}
+	if got := s.Info(); got.Title != "New" || got.RemoteAddr != "10.0.0.2:2222" {
+		t.Fatalf("Info after resume = %+v, want refreshed title/remote_addr", got)
+	}
+	hub.Unregister(s)
+}
+
+func TestHubUnregisterMarksStreamEnded(t *testing.T) {
+	hub := NewHub()
+	s, _ := hub.Register(PublishInfo{App: "live", StreamKey: "uk", StreamKeyID: 4}, func() {})
+	hub.Unregister(s)
+	if s.State() != StreamStateEnded {
+		t.Fatalf("state after Unregister = %q, want ended", s.State())
+	}
+	if snap := s.Snapshot(); snap.State != StreamStateEnded {
+		t.Fatalf("snapshot state after Unregister = %q, want ended", snap.State)
+	}
+}
+
+func TestHubSnapshotsNeverReportEndedState(t *testing.T) {
+	hub := NewHub()
+	hub.SetGracePeriod(time.Millisecond)
+	for round := 0; round < 20; round++ {
+		info := PublishInfo{App: "live", StreamKey: fmt.Sprintf("snap-%d", round), StreamKeyID: int64(round + 1)}
+		s, _ := hub.Register(info, func() {})
+		if !hub.BeginGrace(s) {
+			t.Fatalf("round %d: BeginGrace returned false", round)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				for _, snap := range hub.Snapshots() {
+					if snap.State == StreamStateEnded {
+						t.Errorf("round %d: Snapshots returned an ended stream %+v", round, snap)
+						return
+					}
+					if snap.ID == s.ID && snap.State != StreamStateReconnecting && snap.State != StreamStateLive {
+						t.Errorf("round %d: unexpected state %q for live stream", round, snap.State)
+						return
+					}
+				}
+				runtime.Gosched()
+			}
+		}()
+		for hub.Get("live", info.StreamKey) != nil {
+			if time.Now().After(deadline) {
+				close(done)
+				wg.Wait()
+				t.Fatalf("round %d: grace timer did not fire", round)
+			}
+			runtime.Gosched()
+		}
+		close(done)
+		wg.Wait()
+	}
+}
+
+func TestServerShutdownRejectsLatePublisherWithoutGrace(t *testing.T) {
+	hub := NewHub()
+	hub.SetGracePeriod(time.Minute)
+	var graceExpired atomic.Int32
+	hub.SetOnGraceExpired(func(*Stream) { graceExpired.Add(1) })
+	srv := NewServer(hub)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	srv.Authorize = func(ctx context.Context, app, key string) (*PublishCredentials, error) {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		return &PublishCredentials{StreamKeyID: 1, UserID: 1, Username: "u", Title: "Late", Allowed: true}, nil
+	}
+	var started atomic.Int32
+	srv.OnPublishStart = func(*Stream) { started.Add(1) }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	url := "rtmp://" + ln.Addr().String() + "/live/late-key"
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		c, err := PublishWithOptions(context.Background(), url, 3*time.Second, PublishOptions{AllowPrivateNetworks: true})
+		if err == nil {
+			c.Close()
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("publisher never reached Authorize")
+	}
+	srv.Close()
+	close(release)
+	select {
+	case <-clientDone:
+	case <-time.After(4 * time.Second):
+		t.Fatal("publisher client did not finish after server close")
+	}
+	// Give the handler goroutine time to run its post-authorize checks.
+	time.Sleep(150 * time.Millisecond)
+	if n := len(hub.ActiveStreams()); n != 0 {
+		t.Fatalf("active streams after shutdown-racing publish = %d, want 0", n)
+	}
+	if started.Load() != 0 {
+		t.Fatalf("OnPublishStart called %d time(s) during shutdown", started.Load())
+	}
+	if graceExpired.Load() != 0 {
+		t.Fatalf("grace finalized %d stream(s) after shutdown", graceExpired.Load())
 	}
 }

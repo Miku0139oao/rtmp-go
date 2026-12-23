@@ -231,8 +231,8 @@ func TestPublishRTMPS(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not start the RTMPS-published stream")
 	}
-	if stream.Info.StreamKey != "secure-key" {
-		t.Fatalf("published stream key = %q", stream.Info.StreamKey)
+	if stream.Info().StreamKey != "secure-key" {
+		t.Fatalf("published stream key = %q", stream.Info().StreamKey)
 	}
 
 	sub, err := hub.Subscribe(stream, "test", 32)

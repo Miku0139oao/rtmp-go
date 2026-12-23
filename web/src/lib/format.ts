@@ -76,7 +76,9 @@ export function computeGraceRemainingSeconds(
   if (!graceUntil) return null;
   const parsed = Date.parse(graceUntil);
   if (Number.isNaN(parsed)) return null;
-  return Math.max(0, Math.ceil((parsed - nowMs) / 1000));
+  const remainingMs = parsed - nowMs;
+  if (remainingMs <= 0) return null;
+  return Math.ceil(remainingMs / 1000);
 }
 
 export function formatDateTime(iso: string): string {

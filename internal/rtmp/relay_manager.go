@@ -162,7 +162,7 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 	if stream == nil {
 		return
 	}
-	keyID := stream.Info.StreamKeyID
+	keyID := stream.Info().StreamKeyID
 	sub, err := m.hub.Subscribe(stream, "relay", sessionSubBuffer)
 	if err != nil {
 		return
@@ -179,7 +179,7 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 	m.mu.Lock()
 	// Ignore a late call from a publisher that has already been replaced or
 	// unregistered; installing its session would evict the newer stream's.
-	if cur := m.hub.Get(stream.Info.App, stream.Info.StreamKey); cur != stream {
+	if cur := m.hub.Get(stream.Info().App, stream.Info().StreamKey); cur != stream {
 		m.mu.Unlock()
 		sub.Close()
 		return
@@ -263,7 +263,7 @@ func (m *RelayManager) StopStream(stream *Stream) {
 	if stream == nil {
 		return
 	}
-	keyID := stream.Info.StreamKeyID
+	keyID := stream.Info().StreamKeyID
 	m.mu.Lock()
 	sess := m.sessions[keyID]
 	if sess != nil && sess.stream == stream {
@@ -497,9 +497,14 @@ type relayWorker struct {
 	meta     *Packet
 	videoSeq *Packet
 	audioSeq *Packet
+	// epoch is the publisher epoch of the cached headers and queued packets.
+	// When a packet from a newer epoch arrives the cache and queue are reset.
+	epoch     uint64
+	haveEpoch bool
 
 	// awaitingKey is true until the worker has seen a video keyframe to start
-	// from. It is only touched by enqueue (the session's dispatch goroutine).
+	// from. It is only touched under mu by enqueue (the session's dispatch
+	// goroutine).
 	awaitingKey bool
 
 	stateMu        sync.RWMutex
@@ -601,15 +606,34 @@ func (w *relayWorker) cachePacket(pkt *Packet) {
 // sequence header, metadata) evicts the oldest non-critical packet instead.
 // Every dropped packet increments dropped_frames.
 func (w *relayWorker) enqueue(pkt Packet) {
+	w.mu.Lock()
+	if w.haveEpoch && pkt.Epoch != w.epoch {
+		// A reconnecting publisher resumed the stream during its grace period.
+		// Cached headers and queued frames from the previous epoch describe a
+		// publisher that is gone: drop them so a platform reconnect or an
+		// in-flight queue never mixes headers and frames from different
+		// publishers, and wait for the new epoch's first keyframe.
+		if n := len(w.queue); n > 0 {
+			clear(w.queue)
+			w.queue = w.queue[:0]
+			w.dropped.Add(uint64(n))
+		}
+		w.meta = nil
+		w.videoSeq = nil
+		w.audioSeq = nil
+		w.awaitingKey = true
+	}
+	w.epoch = pkt.Epoch
+	w.haveEpoch = true
 	// A worker that joined mid-GOP (no complete cached GOP) must not forward
 	// video delta frames the platform cannot decode; wait for a keyframe.
 	if w.awaitingKey && pkt.IsVideo() && !pkt.IsSeqHeader {
 		if !pkt.IsKeyFrame {
+			w.mu.Unlock()
 			return
 		}
 		w.awaitingKey = false
 	}
-	w.mu.Lock()
 	w.cachePacket(&pkt)
 	if len(w.queue) < w.opts.QueueSize {
 		w.queue = append(w.queue, pkt)
@@ -748,8 +772,8 @@ func (w *relayWorker) emit(kind, errMsg, class string, exhausted bool, consecuti
 		OccurredAt:          time.Now().UTC(),
 	}
 	if s := w.session.stream; s != nil {
-		ev.StreamKeyTitle = s.Info.Title
-		ev.Username = s.Info.Username
+		ev.StreamKeyTitle = s.Info().Title
+		ev.Username = s.Info().Username
 	}
 	mgr.opts.OnEvent(ev)
 }

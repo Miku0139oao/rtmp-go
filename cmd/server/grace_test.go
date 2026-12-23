@@ -94,7 +94,7 @@ func TestLifecycleGraceResumeKeepsSessionAndSecret(t *testing.T) {
 		t.Fatal("BeginGrace returned false")
 	}
 	// The publisher reconnects inside the grace window.
-	resumed, replaced := hub.Register(first.Info, func() {})
+	resumed, replaced := hub.Register(first.Info(), func() {})
 	if resumed != first || replaced != nil {
 		t.Fatalf("Register during grace = (%p, %p), want the same stream resumed", resumed, replaced)
 	}
@@ -199,7 +199,7 @@ func TestStallMonitorSkipsGraceStreamsAndResumesFresh(t *testing.T) {
 	// Resume: the media clock restarts at the reconnect time, so there is no
 	// immediate stall alert for the gap.
 	clock = time.Now().UTC()
-	resumed, _ := hub.Register(s.Info, func() {})
+	resumed, _ := hub.Register(s.Info(), func() {})
 	if resumed != s || s.State() != rtmp.StreamStateLive {
 		t.Fatal("stream did not resume")
 	}

@@ -63,6 +63,14 @@ type LiveOneTimeTracker interface {
 	TrackLiveOneTimeSecret(streamKeyID, relayID int64, secret string)
 }
 
+// GraceFinalizer is optionally implemented by LiveOneTimeTracker. It finalizes
+// a stream that was intentionally removed from the hub (kicked) while in the
+// ingest grace state. The caller must hold the stream key lock
+// (StreamKeyLocker) for the stream's key.
+type GraceFinalizer interface {
+	FinalizeKickedStream(s *rtmp.Stream)
+}
+
 const streamKeyLockStripes = 64
 
 // StreamKeyLocker serialises relay target mutations and stream lifecycle
@@ -132,6 +140,7 @@ type Router struct {
 	bcryptSem     chan struct{}
 	keyLocks      *StreamKeyLocker
 	oneTimeTrack  LiveOneTimeTracker
+	graceFinalize GraceFinalizer
 	alerts        *alert.Manager
 	// webhookMu serialises alert webhook mutations (read-modify-write updates,
 	// the webhook count limit and deletes).
@@ -171,6 +180,9 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		keyLocks:     keyLocker,
 		oneTimeTrack: opts.LiveOneTimeTracker,
 		alerts:       opts.Alerts,
+	}
+	if gf, ok := opts.LiveOneTimeTracker.(GraceFinalizer); ok {
+		rt.graceFinalize = gf
 	}
 	rt.routes()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -335,11 +347,13 @@ func (rt *Router) runStats(ctx context.Context) {
 
 // buildStreamViews returns live streams visible to caller (nil caller = admin/all).
 func (rt *Router) buildStreamViews(ctx context.Context, caller *db.User, withMetrics bool) []StreamView {
-	streams := rt.hub.ActiveStreams()
+	// Snapshots are taken atomically under the hub lock so a stream finalized
+	// concurrently (grace expiry, kick, unregister) is omitted instead of
+	// leaking the internal "ended" state into API/WebSocket views.
+	snaps := rt.hub.Snapshots()
 	runtimeByKey := rt.relays.AllSnapshots()
-	out := make([]StreamView, 0, len(streams))
-	for _, s := range streams {
-		snap := s.Snapshot()
+	out := make([]StreamView, 0, len(snaps))
+	for _, snap := range snaps {
 		if caller != nil && !auth.IsAdmin(caller) && snap.UserID != caller.ID {
 			continue
 		}

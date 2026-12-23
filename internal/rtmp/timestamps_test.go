@@ -86,4 +86,35 @@ func TestTimestampRebaserDiscontinuity(t *testing.T) {
 	if got := r.Map(9050); got != 1130 {
 		t.Fatalf("timestamp after second discontinuity = %d, want 1130", got)
 	}
+	// A later packet whose raw timestamp is smaller than the anchor of the new
+	// epoch (for example audio starting at 0 after a video keyframe at 40ms)
+	// must not move the output below the last emitted timestamp.
+	r.Discontinuity()
+	if got := r.Map(40); got != 1130 {
+		t.Fatalf("first timestamp after third discontinuity = %d, want 1130", got)
+	}
+	if got := r.Map(0); got != 1130 {
+		t.Fatalf("regressed timestamp after discontinuity = %d, want 1130 (clamped)", got)
+	}
+	if got := r.Map(40); got != 1130 {
+		t.Fatalf("timestamp at anchor = %d, want 1130", got)
+	}
+	if got := r.Map(80); got != 1170 {
+		t.Fatalf("timestamp after anchor = %d, want 1170", got)
+	}
+	// A large anchor offset followed by a zero-based packet is clamped the same
+	// way until the new epoch catches up with the previous output timeline.
+	r.Discontinuity()
+	if got := r.Map(500); got != 1170 {
+		t.Fatalf("first timestamp after fourth discontinuity = %d, want 1170", got)
+	}
+	if got := r.Map(0); got != 1170 {
+		t.Fatalf("zero-based packet after large anchor = %d, want 1170", got)
+	}
+	if got := r.Map(100); got != 1170 {
+		t.Fatalf("packet still behind the floor = %d, want 1170", got)
+	}
+	if got := r.Map(600); got != 1270 {
+		t.Fatalf("packet past the floor = %d, want 1270", got)
+	}
 }

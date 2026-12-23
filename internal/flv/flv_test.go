@@ -188,13 +188,15 @@ func TestServeStreamsCachedThenLive(t *testing.T) {
 	}
 
 	// The publisher reconnects through the ingest grace period and restarts
-	// its clock at 0. The viewer stays connected and FLV timestamps continue
-	// from the last written timestamp instead of jumping backwards.
+	// its clock at 0, now with video only. The FLV header flags were fixed when
+	// the response started, so the response ends cleanly at the epoch change
+	// instead of mixing old flags with the new publisher; the viewer reconnects
+	// and receives a fresh header for the new track layout.
 	hub.SetGracePeriod(time.Second)
 	if !hub.BeginGrace(s) {
 		t.Fatal("BeginGrace returned false")
 	}
-	resumed, replaced := hub.Register(s.Info, nil)
+	resumed, replaced := hub.Register(s.Info(), nil)
 	if resumed != s || replaced != nil {
 		t.Fatalf("Register during grace = (%p, %p), want the same stream resumed", resumed, replaced)
 	}
@@ -202,23 +204,48 @@ func TestServeStreamsCachedThenLive(t *testing.T) {
 	inter2 := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB}
 	hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 0, Payload: key2, IsKeyFrame: true})
 	hub.Publish(s, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 40, Payload: inter2})
-	tag, err = readFLVTag(resp.Body)
-	if err != nil {
-		t.Fatalf("read resumed key tag: %v", err)
-	}
-	if tag.Type != TagVideo || tag.TS != 80 || !bytes.Equal(tag.Data, key2) {
-		t.Fatalf("resumed key tag = type %d ts %d data % x, want video ts 80", tag.Type, tag.TS, tag.Data)
-	}
-	tag, err = readFLVTag(resp.Body)
-	if err != nil {
-		t.Fatalf("read resumed inter tag: %v", err)
-	}
-	if tag.Type != TagVideo || tag.TS != 120 || !bytes.Equal(tag.Data, inter2) {
-		t.Fatalf("resumed inter tag = type %d ts %d data % x, want video ts 120", tag.Type, tag.TS, tag.Data)
+	if tag, err := readFLVTag(resp.Body); err == nil {
+		t.Fatalf("FLV response continued across a publisher epoch change with tag type %d ts %d", tag.Type, tag.TS)
 	}
 
-	// Disconnecting the client must release the subscriber and decrement viewers.
+	// A new viewer reconnects and gets a fresh header reflecting the resumed
+	// publisher's tracks (video only) and a timeline starting at 0.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, srv.URL, nil)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET flv after resume: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("status after resume = %d, want 200", resp2.StatusCode)
+	}
+	var hdr2 [13]byte
+	if _, err := io.ReadFull(resp2.Body, hdr2[:]); err != nil {
+		t.Fatalf("read FLV header after resume: %v", err)
+	}
+	if string(hdr2[:3]) != "FLV" || hdr2[4] != 0x01 {
+		t.Fatalf("FLV header after resume = % x, want video-only flags 0x01", hdr2)
+	}
+	firstTag, err := readFLVTag(resp2.Body)
+	if err != nil {
+		t.Fatalf("read first tag after resume: %v", err)
+	}
+	if firstTag.Type != TagVideo || firstTag.TS != 0 || !bytes.Equal(firstTag.Data, key2) {
+		t.Fatalf("first tag after resume = type %d ts %d data % x, want keyframe at ts 0", firstTag.Type, firstTag.TS, firstTag.Data)
+	}
+	secondTag, err := readFLVTag(resp2.Body)
+	if err != nil {
+		t.Fatalf("read second tag after resume: %v", err)
+	}
+	if secondTag.Type != TagVideo || secondTag.TS != 40 || !bytes.Equal(secondTag.Data, inter2) {
+		t.Fatalf("second tag after resume = type %d ts %d data % x, want video at ts 40", secondTag.Type, secondTag.TS, secondTag.Data)
+	}
+
+	// Disconnecting the clients must release the subscribers and decrement viewers.
 	cancel()
+	cancel2()
 	deadline = time.Now().Add(2 * time.Second)
 	for s.Snapshot().Viewers != 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)

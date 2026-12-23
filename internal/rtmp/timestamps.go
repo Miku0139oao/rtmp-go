@@ -12,13 +12,19 @@ type TimestampRebaser struct {
 	ext      int64
 	lastOut  uint32
 	reset    bool
+	// floor is the minimum output after a discontinuity. It is raised as the
+	// new epoch advances so the output timeline stays non-decreasing across
+	// (and after) a publisher that restarted its clock.
+	haveFloor bool
+	floor     uint32
 }
 
 // Discontinuity marks a publisher clock discontinuity (for example a publisher
 // that reconnected during the ingest grace period and restarted its
 // timestamps at 0). The next Map call continues the output timeline from the
 // last mapped timestamp instead of jumping backwards; later timestamps are
-// offset from the new raw value. Calling it before the first Map is a no-op.
+// offset from the new raw value and clamped so they never fall below the last
+// timestamp already emitted. Calling it before the first Map is a no-op.
 func (r *TimestampRebaser) Discontinuity() {
 	if !r.haveBase {
 		return
@@ -36,6 +42,11 @@ func (r *TimestampRebaser) Map(raw uint32) uint32 {
 		r.lastRaw = raw
 		r.haveLast = true
 		r.haveBase = true
+		// A later packet whose raw timestamp is smaller than this anchor (for
+		// example interleaved audio that started at 0 after a video keyframe at
+		// 40ms) must not move the downstream timeline backwards.
+		r.haveFloor = true
+		r.floor = r.lastOut
 		return r.lastOut
 	}
 	if r.haveLast && raw < r.lastRaw && r.lastRaw-raw > 1<<31 {
@@ -57,6 +68,12 @@ func (r *TimestampRebaser) Map(raw uint32) uint32 {
 	if d > 0xFFFFFFFF {
 		d = 0xFFFFFFFF
 	}
+	if r.haveFloor && d < int64(r.floor) {
+		d = int64(r.floor)
+	}
 	r.lastOut = uint32(d)
+	if r.haveFloor {
+		r.floor = r.lastOut
+	}
 	return r.lastOut
 }
