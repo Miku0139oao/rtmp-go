@@ -352,13 +352,18 @@ func TestWebhookTestEndpoint(t *testing.T) {
 func TestRelayViewIncludesErrorClassificationFields(t *testing.T) {
 	rt := &Router{}
 	target := db.RelayTarget{ID: 4, IsEnabled: true}
-	v := rt.makeRelayView(target, []int64{1}, &rtmp.RelayRuntime{
-		State:          rtmp.RelayStateError,
-		LastError:      "rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
-		ErrorClass:     rtmp.RelayErrorClassPermanent,
-		RetryExhausted: true,
-		ReconnectCount: 3,
-	}, true, 0)
+	v := rt.makeRelayView(target, relayViewOpts{
+		keyID:    1,
+		bindings: []db.RelayBinding{{StreamKeyID: 1, RelayTargetID: 4, IsEnabled: true}},
+		runtime: &rtmp.RelayRuntime{
+			State:          rtmp.RelayStateError,
+			LastError:      "rtmp: publish rejected: NetStream.Publish.BadName (Invalid stream key)",
+			ErrorClass:     rtmp.RelayErrorClassPermanent,
+			RetryExhausted: true,
+			ReconnectCount: 3,
+		},
+		live: true,
+	})
 	if v.State != rtmp.RelayStateError || v.LastErrorClass != rtmp.RelayErrorClassPermanent || !v.RetryExhausted || v.ReconnectCount != 3 {
 		t.Fatalf("relay view = %+v", v)
 	}

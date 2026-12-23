@@ -72,7 +72,21 @@ type backupRelayRef struct {
 type backupBinding struct {
 	StreamKey backupStreamKeyRef `json:"stream_key"`
 	Relay     backupRelayRef     `json:"relay"`
+	// IsEnabled is the persistent per-key relay switch
+	// (stream_key_relays.is_enabled). Nil (omitted in older exports) carries no
+	// switch intent: a newly created binding defaults to enabled, while an
+	// existing binding keeps its stored switch.
+	IsEnabled *bool `json:"is_enabled"`
 }
+
+// backupBindingEnabled resolves a backup binding's persistent switch for a
+// newly created binding, defaulting to true when a legacy export omits it.
+// Existing bindings ignore a nil value and keep their stored switch instead.
+func backupBindingEnabled(b backupBinding) bool {
+	return b.IsEnabled == nil || *b.IsEnabled
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 type backupWebhook struct {
 	Name      string   `json:"name"`
@@ -181,7 +195,7 @@ func (rt *Router) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to export webhooks")
 		return
 	}
-	bindings, err := rt.db.ListRelayBindings(ctx)
+	bindings, err := rt.db.ListRelayBindingStates(ctx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to export bindings")
 		return
@@ -241,14 +255,14 @@ func (rt *Router) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
-		keyIDs := append([]int64(nil), bindings[relayID]...)
-		sort.Slice(keyIDs, func(i, j int) bool { return keyIDs[i] < keyIDs[j] })
-		for _, keyID := range keyIDs {
-			keyRef, ok := keyRefs[keyID]
+		for _, b := range bindings[relayID] {
+			keyRef, ok := keyRefs[b.StreamKeyID]
 			if !ok {
 				continue
 			}
-			export.Bindings = append(export.Bindings, backupBinding{StreamKey: keyRef, Relay: relayRef})
+			export.Bindings = append(export.Bindings, backupBinding{
+				StreamKey: keyRef, Relay: relayRef, IsEnabled: boolPtr(b.IsEnabled),
+			})
 		}
 	}
 	for _, wh := range webhooks {
@@ -497,7 +511,7 @@ func (rt *Router) loadImportSnapshot(ctx context.Context) (*importSnapshot, erro
 	if err != nil {
 		return nil, err
 	}
-	links, err := rt.db.ListRelayBindings(ctx)
+	links, err := rt.db.ListRelayBindingStates(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -530,10 +544,12 @@ func (rt *Router) loadImportSnapshot(ctx context.Context) (*importSnapshot, erro
 		id := backupRelayIdentity(owner, t.Platform, t.Name)
 		snap.relaysByIdentity[id] = append(snap.relaysByIdentity[id], &t)
 	}
-	for relayID, keyIDs := range links {
-		set := make(map[int64]bool, len(keyIDs))
-		for _, keyID := range keyIDs {
-			set[keyID] = true
+	// snap.bindings maps relay target id -> stream key id -> persistent per-key
+	// switch state for every existing binding.
+	for relayID, list := range links {
+		set := make(map[int64]bool, len(list))
+		for _, b := range list {
+			set[b.StreamKeyID] = b.IsEnabled
 		}
 		snap.bindings[relayID] = set
 	}
@@ -740,9 +756,21 @@ func (rt *Router) planConfigImport(ctx context.Context, cfg *configExport, dryRu
 			p.warn("binding %q -> %q skipped: ambiguous existing match", b.StreamKey.Title, b.Relay.Name)
 			continue
 		}
-		if p.keyExisting[ki] != nil && p.relayExisting[ri] != nil &&
-			snap.bindings[p.relayExisting[ri].ID][p.keyExisting[ki].ID] {
-			p.bindingStatus = append(p.bindingStatus, importStatusSkip)
+		if p.keyExisting[ki] != nil && p.relayExisting[ri] != nil {
+			existingEnabled, exists := snap.bindings[p.relayExisting[ri].ID][p.keyExisting[ki].ID]
+			switch {
+			case !exists:
+				p.bindingStatus = append(p.bindingStatus, importStatusAdd)
+			case b.IsEnabled == nil:
+				// Legacy export predating per-key switches carries no intent for
+				// this binding: keep the stored switch instead of re-enabling a
+				// binding the operator deliberately turned off.
+				p.bindingStatus = append(p.bindingStatus, importStatusSkip)
+			case existingEnabled != *b.IsEnabled:
+				p.bindingStatus = append(p.bindingStatus, importStatusUpdate)
+			default:
+				p.bindingStatus = append(p.bindingStatus, importStatusSkip)
+			}
 		} else {
 			p.bindingStatus = append(p.bindingStatus, importStatusAdd)
 		}
@@ -776,8 +804,10 @@ func (rt *Router) planConfigImport(ctx context.Context, cfg *configExport, dryRu
 			continue
 		}
 		rid := backupRelayIdentity(t.Owner, t.Platform, t.Name)
-		existingBinding := p.relayExisting[i] != nil && p.keyExisting[ki] != nil &&
-			snap.bindings[p.relayExisting[i].ID][p.keyExisting[ki].ID]
+		existingBinding := false
+		if p.relayExisting[i] != nil && p.keyExisting[ki] != nil {
+			_, existingBinding = snap.bindings[p.relayExisting[i].ID][p.keyExisting[ki].ID]
+		}
 		if !existingBinding && !bindingAdded[kid+"\x01"+rid] {
 			p.warn("relay %q: candidate stream key is not bound to this relay, skipped", t.Name)
 			continue
@@ -1061,7 +1091,8 @@ func (rt *Router) applyConfigImport(ctx context.Context, p *configImportPlan) er
 
 	boundKeys := make(map[int64]bool)
 	for i, b := range cfg.Bindings {
-		if p.bindingStatus[i] != importStatusAdd {
+		status := p.bindingStatus[i]
+		if status != importStatusAdd && status != importStatusUpdate {
 			continue
 		}
 		keyRef := backupKeyRefIdentity(b.StreamKey)
@@ -1070,12 +1101,27 @@ func (rt *Router) applyConfigImport(ctx context.Context, p *configImportPlan) er
 		if kid == 0 || rid == 0 {
 			return fail(fmt.Errorf("binding references could not be resolved"))
 		}
-		if err := rt.db.BindRelayToStreamKey(ctx, kid, rid); err != nil {
-			return fail(fmt.Errorf("bind relay: %w", err))
+		desired := backupBindingEnabled(b)
+		if status == importStatusAdd {
+			if err := rt.db.BindRelayToStreamKeyEnabled(ctx, kid, rid, desired); err != nil {
+				return fail(fmt.Errorf("bind relay: %w", err))
+			}
+			boundKeyID, boundRelayID := kid, rid
+			undo = append(undo, func(rb context.Context) error {
+				return rt.db.UnbindRelayFromStreamKey(rb, boundKeyID, boundRelayID)
+			})
+			boundKeys[kid] = true
+			continue
 		}
-		boundKeyID, boundRelayID := kid, rid
+		// Existing binding whose persistent per-key switch differs: update it
+		// and restore the previous value on rollback.
+		oldEnabled := p.snap.bindings[rid][kid]
+		if err := rt.db.SetRelayBindingEnabled(ctx, rid, kid, desired); err != nil {
+			return fail(fmt.Errorf("update relay binding: %w", err))
+		}
+		updateRelayID, updateKeyID, restoreEnabled := rid, kid, oldEnabled
 		undo = append(undo, func(rb context.Context) error {
-			return rt.db.UnbindRelayFromStreamKey(rb, boundKeyID, boundRelayID)
+			return rt.db.SetRelayBindingEnabled(rb, updateRelayID, updateKeyID, restoreEnabled)
 		})
 		boundKeys[kid] = true
 	}

@@ -47,6 +47,15 @@ class StreamsStore {
     this.lastUpdatedAt = Date.now();
   }
 
+  updateStreamRelay(streamKeyId: number, updated: Relay): void {
+    this.items = this.items.map((stream) => {
+      if (stream.stream_key_id !== streamKeyId) return stream;
+      if (!stream.relays.some((r) => r.id === updated.id)) return stream;
+      const relays = stream.relays.map((r) => (r.id === updated.id ? { ...updated } : r));
+      return { ...stream, relays };
+    });
+  }
+
   updateRelay(updated: Relay): void {
     const hasActiveOwner =
       typeof updated.active_stream_key_id === 'number' &&
@@ -54,27 +63,80 @@ class StreamsStore {
       updated.state !== 'disabled' &&
       updated.state !== 'awaiting_secret' &&
       updated.state !== 'offline';
+    const zeroRuntime = {
+      dropped_frames: 0,
+      reconnect_count: 0,
+      last_error: '',
+      last_error_class: '' as const,
+      retry_exhausted: false,
+      bytes_sent: 0,
+      bitrate_kbps: 0,
+      queue_len: 0
+    };
     this.items = this.items.map((stream) => {
       if (!stream.relays.some((r) => r.id === updated.id)) return stream;
-      const isStandbyForStream = hasActiveOwner && stream.stream_key_id !== updated.active_stream_key_id;
+      const binding = Array.isArray(updated.bindings)
+        ? updated.bindings.find((b) => b.stream_key_id === stream.stream_key_id)
+        : undefined;
       const relays = stream.relays.map((r) => {
         if (r.id !== updated.id) return r;
-        if (isStandbyForStream) {
+        const bindingEnabled = binding
+          ? binding.is_enabled
+          : typeof r.binding_enabled === 'boolean'
+            ? r.binding_enabled
+            : true;
+        const liveOverride = typeof r.live_override === 'boolean' ? r.live_override : undefined;
+        const effectiveOn = liveOverride !== undefined ? liveOverride : bindingEnabled;
+
+        const base: Relay = {
+          ...r,
+          ...updated,
+          binding_enabled: bindingEnabled
+        };
+        if (liveOverride !== undefined) {
+          base.live_override = liveOverride;
+        } else {
+          delete base.live_override;
+        }
+
+        if (!updated.is_enabled || !effectiveOn) {
           return {
-            ...r,
-            ...updated,
-            state: 'standby' as const,
-            dropped_frames: 0,
-            reconnect_count: 0,
-            last_error: '',
-            last_error_class: '' as const,
-            retry_exhausted: false,
-            bytes_sent: 0,
-            bitrate_kbps: 0,
-            queue_len: 0
+            ...base,
+            state: 'disabled' as const,
+            ...zeroRuntime
           };
         }
-        return { ...r, ...updated };
+        if (
+          updated.state === 'awaiting_secret' ||
+          (updated.is_one_time && updated.stream_secret === '')
+        ) {
+          return {
+            ...base,
+            state: 'awaiting_secret' as const,
+            ...zeroRuntime
+          };
+        }
+        if (hasActiveOwner && stream.stream_key_id !== updated.active_stream_key_id) {
+          return {
+            ...base,
+            state: 'standby' as const,
+            ...zeroRuntime
+          };
+        }
+        if (updated.state === 'disabled') {
+          // Target-level state is authoritative: if it reports disabled while
+          // this row's local switch state still looks enabled, the override
+          // changed elsewhere and the next WS snapshot will carry the exact
+          // per-key state. Never invent a 'connecting' state from stale local
+          // switch data.
+          return {
+            ...base,
+            state: 'disabled' as const,
+            active_stream_key_id: null,
+            ...zeroRuntime
+          };
+        }
+        return base;
       });
       return { ...stream, relays };
     });

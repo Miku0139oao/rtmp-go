@@ -137,10 +137,18 @@ export type RelayState =
 
 export type RelayErrorClass = '' | 'retryable' | 'permanent';
 
+export interface RelayBinding {
+  stream_key_id: number;
+  is_enabled: boolean;
+}
+
 export interface Relay {
   id: number;
   user_id: number;
   bound_stream_key_ids: number[];
+  bindings?: RelayBinding[];
+  binding_enabled?: boolean;
+  live_override?: boolean;
   active_stream_key_id?: number | null;
   preferred_stream_key_id?: number | null;
   platform: Platform;
@@ -338,6 +346,8 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'relay.bind',
   'relay.unbind',
   'relay.toggle',
+  'relay.binding_toggle',
+  'relay.live_toggle',
   'relay.restart',
   'relay.select_key',
   'relay.bindings_update',

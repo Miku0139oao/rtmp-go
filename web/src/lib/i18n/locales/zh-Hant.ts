@@ -283,7 +283,7 @@ export const zhHant = {
 
   // Active Streams
   'streams.title': '活躍串流',
-  'streams.subtitle': '即時預覽畫面、監控轉推健康度，並支援直播中熱切換開關與強制重連。',
+  'streams.subtitle': '即時預覽畫面、監控轉推健康度；此處開關僅暫時覆寫本次直播，不會變更預設設定。',
   'streams.emptyTitle': '目前沒有進行中的串流',
   'streams.emptyDesc':
     '當推流端（如 OBS）開始推流至此伺服器時，畫面與各平台轉推控制器會自動出現在這裡。',
@@ -331,8 +331,18 @@ export const zhHant = {
   'streams.switchCandidateSuccess': '已切換：由「{key}」推送共用目標',
   'streams.switchCandidateFailed': '切換候選金鑰失敗',
   'streams.standbyRestartTooltip': '候補待命中的金鑰沒有推送連線可重連',
-  'streams.toggleAria': '即時切換「{name}」轉推',
+  'streams.liveOverrideAria': '本次直播「{key}」的「{name}」臨時轉推開關（{state}）',
+  'streams.liveOverrideOnBadge': '本次直播臨時開啟',
+  'streams.liveOverrideOffBadge': '本次直播臨時關閉',
+  'streams.liveOverrideOnLabel': '本次直播：開啟（臨時）',
+  'streams.liveOverrideOffLabel': '本次直播：關閉（臨時）',
   'streams.relayOn': '轉推開啟',
+  'streams.defaultOffLabel': '預設關閉',
+  'streams.globallyDisabledLabel': '已全域停用',
+  'streams.globallyDisabledTooltip': '目標已全域停用，請到「轉推目標」頁開啟總開關',
+  'streams.disabledRestartTooltip': '此金鑰的轉推已關閉，沒有推送連線可重連',
+  'streams.resetToDefault': '恢復預設',
+  'streams.resetToDefaultAria': '清除「{key}」本次直播對「{name}」的臨時覆寫，恢復預設設定',
   'streams.forceReconnect': '強制重連',
   'streams.secretNotSetTooltip': '尚未設定本次串流碼',
   'streams.ownedByOther': '由其他使用者擁有',
@@ -344,14 +354,10 @@ export const zhHant = {
   'streams.kickConfirm': '踢出推流',
   'streams.toastKicked': '已踢出推流「{name}」',
   'streams.toastKickFailed': '踢出推流失敗',
-  'streams.toastRelayEnabledShared_one': '已啟用轉推「{name}」（套用至 {count} 把直播中的金鑰）',
-  'streams.toastRelayEnabledShared_other': '已啟用轉推「{name}」（套用至 {count} 把直播中的金鑰）',
-  'streams.toastRelayDisabledShared_one': '已停用轉推「{name}」（套用至 {count} 把直播中的金鑰）',
-  'streams.toastRelayDisabledShared_other':
-    '已停用轉推「{name}」（套用至 {count} 把直播中的金鑰）',
-  'streams.toastRelayEnabled': '已啟用轉推「{name}」',
-  'streams.toastRelayDisabled': '已停用轉推「{name}」',
-  'streams.toastToggleFailed': '切換轉推狀態失敗',
+  'streams.toastLiveOverrideOn': '已為本次直播暫時開啟「{name}」',
+  'streams.toastLiveOverrideOff': '已為本次直播暫時關閉「{name}」',
+  'streams.toastLiveOverrideReset': '已恢復「{name}」的預設設定',
+  'streams.toastLiveOverrideFailed': '切換本次直播轉推設定失敗',
   'streams.toastRestartedShared_one':
     '已觸發「{name}」強制重連（套用至 {count} 把直播中的金鑰）',
   'streams.toastRestartedShared_other':
@@ -360,17 +366,9 @@ export const zhHant = {
   'streams.toastRestartSkipped': '「{name}」目前未在線或已停用，未執行重連',
   'streams.toastRestartFailed': '強制重連失敗',
   'streams.sharedConfirmRestartTitle': '確認強制重連此轉推目標',
-  'streams.sharedConfirmEnableTitle': '確認啟用此轉推目標',
-  'streams.sharedConfirmDisableTitle': '確認停用此轉推目標',
   'streams.sharedConfirmRestartMsg':
     '「{name}」套用至多把推流金鑰，強制重連會套用到全部正在直播的套用金鑰（同時影響：{keys}），讓這些串流的該平台輸出一起重新連線，確定要繼續嗎？',
-  'streams.sharedConfirmEnableMsg':
-    '「{name}」套用至多把推流金鑰，此操作會套用到全部正在直播的套用金鑰（同時影響：{keys}）。啟用後將同時啟動這些串流的該平台轉推輸出，確定要繼續嗎？',
-  'streams.sharedConfirmDisableMsg':
-    '「{name}」套用至多把推流金鑰，此操作會套用到全部正在直播的套用金鑰（同時影響：{keys}）。停用後將立即停止這些串流的該平台轉推輸出，確定要繼續嗎？',
   'streams.sharedConfirmRestartBtn': '確認重連',
-  'streams.sharedConfirmEnableBtn': '啟用轉推',
-  'streams.sharedConfirmDisableBtn': '停用轉推',
 
   // Relay Targets & Stream Keys page
   'targets.title': '轉推目標',
@@ -388,7 +386,12 @@ export const zhHant = {
   'targets.oneTimeBadge': '一次性',
   'targets.readOnlyByUser': '由 {username} 建立 · 只能查看',
   'targets.readOnlyByOther': '由其他使用者建立 · 只能查看',
-  'targets.toggleRelayAria': '啟用或停用轉推「{name}」',
+  'targets.globalSwitchLabel': '全域',
+  'targets.globalToggleTooltip': '全域總開關：停用後所有綁定金鑰都不推流',
+  'targets.toggleRelayAria': '全域總開關：啟用或停用「{name}」（停用後所有綁定金鑰都不推流）',
+  'targets.bindingToggleAria': '「{key}」對「{relay}」的預設轉推（{state}）',
+  'targets.bindingOffBadge': '已關閉',
+  'targets.resetLiveOverrideAria': '清除「{key}」對「{relay}」本次直播的臨時覆寫，恢復預設設定',
   'targets.awaitingOwnerDesc':
     '一次性串流：請設定本次串流碼，開播後才會轉推。所有套用的金鑰結束直播後會自動清除。',
   'targets.awaitingOtherDesc': '需由目標擁有者設定',
@@ -467,6 +470,9 @@ export const zhHant = {
   'targets.toastRelayEnabled': '已啟用轉推「{name}」',
   'targets.toastRelayDisabled': '已停用轉推「{name}」',
   'targets.toastToggleRelayFailed': '切換轉推開關失敗',
+  'targets.toastBindingEnabled': '已開啟「{key}」對「{relay}」的預設轉推',
+  'targets.toastBindingDisabled': '已關閉「{key}」對「{relay}」的預設轉推',
+  'targets.toastBindingToggleFailed': '切換此金鑰的預設轉推失敗',
   'targets.toastRestarted': '已觸發「{name}」強制重連',
   'targets.toastRestartSkipped': '「{name}」目前未在線或已停用，未執行重連',
   'targets.toastRestartFailed': '強制重連失敗',

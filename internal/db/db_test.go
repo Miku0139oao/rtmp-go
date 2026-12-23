@@ -1258,3 +1258,164 @@ INSERT INTO stream_key_relays (stream_key_id, relay_target_id) VALUES (1, 10), (
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+func TestRelayBindingEnabledLifecycle(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k1, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-binding-1", "One", true, false)
+	k2, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-binding-2", "Two", true, false)
+	k3, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-binding-3", "Three", true, false)
+	relay, err := d.CreateRelayTarget(ctx, &RelayTarget{
+		UserID: u.ID, Platform: "youtube", Name: "Shared", RTMPURL: "rtmp://a.rtmp.youtube.com/live2",
+		StreamSecret: "secret", IsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget: %v", err)
+	}
+	for _, k := range []*StreamKey{k1, k2} {
+		if err := d.BindRelayToStreamKey(ctx, k.ID, relay.ID); err != nil {
+			t.Fatalf("bind %d: %v", k.ID, err)
+		}
+	}
+
+	// New bindings default to the per-key switch enabled, both in the detailed
+	// binding list and on ListRelayTargetsByStreamKey.
+	states, err := d.ListRelayBindingStates(ctx)
+	if err != nil {
+		t.Fatalf("ListRelayBindingStates: %v", err)
+	}
+	list := states[relay.ID]
+	if len(list) != 2 || list[0].StreamKeyID != k1.ID || !list[0].IsEnabled || list[1].StreamKeyID != k2.ID || !list[1].IsEnabled {
+		t.Fatalf("initial binding states = %+v", list)
+	}
+	if err := d.SetRelayBindingEnabled(ctx, relay.ID, k1.ID, false); err != nil {
+		t.Fatalf("SetRelayBindingEnabled off: %v", err)
+	}
+	targets, err := d.ListRelayTargetsByStreamKey(ctx, k1.ID)
+	if err != nil || len(targets) != 1 || !targets[0].BindingDisabled {
+		t.Fatalf("k1 targets after switching off = %+v err=%v", targets, err)
+	}
+	targets, err = d.ListRelayTargetsByStreamKey(ctx, k2.ID)
+	if err != nil || len(targets) != 1 || targets[0].BindingDisabled {
+		t.Fatalf("k2 targets after k1 switch-off = %+v err=%v", targets, err)
+	}
+	// enabled_relay_count reflects the per-key binding switch, not only the
+	// target's global switch.
+	gotK1, _ := d.GetStreamKey(ctx, k1.ID)
+	gotK2, _ := d.GetStreamKey(ctx, k2.ID)
+	if gotK1.RelayCount != 1 || gotK1.EnabledRelayCount != 0 {
+		t.Fatalf("k1 relay counts after switch-off = %d/%d, want 1/0", gotK1.RelayCount, gotK1.EnabledRelayCount)
+	}
+	if gotK2.RelayCount != 1 || gotK2.EnabledRelayCount != 1 {
+		t.Fatalf("k2 relay counts = %d/%d, want 1/1", gotK2.RelayCount, gotK2.EnabledRelayCount)
+	}
+	byRelay, err := d.ListRelayBindingsByRelay(ctx, relay.ID)
+	if err != nil || len(byRelay) != 2 || byRelay[0].IsEnabled || !byRelay[1].IsEnabled {
+		t.Fatalf("ListRelayBindingsByRelay = %+v err=%v", byRelay, err)
+	}
+
+	// Setting the same value again is a no-op success; re-binding an existing
+	// pair keeps the stored switch state; unbound pairs return ErrNotFound.
+	if err := d.SetRelayBindingEnabled(ctx, relay.ID, k1.ID, false); err != nil {
+		t.Fatalf("idempotent SetRelayBindingEnabled: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("re-bind k1: %v", err)
+	}
+	byRelay, _ = d.ListRelayBindingsByRelay(ctx, relay.ID)
+	if byRelay[0].IsEnabled {
+		t.Fatalf("re-binding reset the stored per-key switch: %+v", byRelay)
+	}
+	if err := d.SetRelayBindingEnabled(ctx, relay.ID, k3.ID, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetRelayBindingEnabled unbound err = %v, want ErrNotFound", err)
+	}
+
+	// Binding with an explicit disabled state keeps it; ReplaceRelayBindings
+	// additions always start enabled.
+	if err := d.BindRelayToStreamKeyEnabled(ctx, k3.ID, relay.ID, false); err != nil {
+		t.Fatalf("BindRelayToStreamKeyEnabled: %v", err)
+	}
+	targets, _ = d.ListRelayTargetsByStreamKey(ctx, k3.ID)
+	if len(targets) != 1 || !targets[0].BindingDisabled {
+		t.Fatalf("k3 bound disabled = %+v", targets)
+	}
+	k4, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-binding-4", "Four", true, false)
+	if err := d.ReplaceRelayBindings(ctx, relay.ID, []int64{k4.ID}, []int64{k3.ID}); err != nil {
+		t.Fatalf("ReplaceRelayBindings: %v", err)
+	}
+	targets, _ = d.ListRelayTargetsByStreamKey(ctx, k4.ID)
+	if len(targets) != 1 || targets[0].BindingDisabled {
+		t.Fatalf("ReplaceRelayBindings addition = %+v, want enabled", targets)
+	}
+	// Unbinding and re-binding resets to the default enabled state.
+	if err := d.UnbindRelayFromStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("unbind k1: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("rebind k1: %v", err)
+	}
+	targets, _ = d.ListRelayTargetsByStreamKey(ctx, k1.ID)
+	if len(targets) != 1 || targets[0].BindingDisabled {
+		t.Fatalf("rebound k1 = %+v, want enabled default", targets)
+	}
+}
+
+func TestMigrationV9ToV10BindingEnabled(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v9.db")
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 9; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 9`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'admin', 'h', 'admin', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled, record_enabled) VALUES
+  (1, 1, 'live', 'sk_one', 'One', 1, 1),
+  (2, 1, 'live', 'sk_two', 'Two', 1, 1);
+INSERT INTO relay_targets (id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time) VALUES
+  (10, 1, 'youtube', 'Shared', 'rtmp://a.rtmp.youtube.com/live2', 'sec', 1, 0);
+INSERT INTO stream_key_relays (stream_key_id, relay_target_id) VALUES (1, 10), (2, 10);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v9 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, len(migrations))
+	}
+	states, err := d.ListRelayBindingStates(ctx)
+	if err != nil {
+		t.Fatalf("ListRelayBindingStates: %v", err)
+	}
+	list := states[10]
+	if len(list) != 2 || !list[0].IsEnabled || !list[1].IsEnabled {
+		t.Fatalf("existing bindings after v10 migration = %+v, want both enabled", list)
+	}
+	if err := d.SetRelayBindingEnabled(ctx, 10, 1, false); err != nil {
+		t.Fatalf("SetRelayBindingEnabled after migration: %v", err)
+	}
+	targets, err := d.ListRelayTargetsByStreamKey(ctx, 1)
+	if err != nil || len(targets) != 1 || !targets[0].BindingDisabled {
+		t.Fatalf("targets after migration switch-off = %+v err=%v", targets, err)
+	}
+}

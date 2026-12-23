@@ -26,6 +26,19 @@ type RelayTarget struct {
 	// owns the target).
 	PreferredStreamKeyID *int64    `json:"preferred_stream_key_id"`
 	CreatedAt            time.Time `json:"created_at"`
+	// BindingDisabled is true when a row loaded by ListRelayTargetsByStreamKey
+	// comes from a binding whose per-key switch (stream_key_relays.is_enabled)
+	// is off. Its zero value means the binding is enabled, so rows loaded by
+	// other queries are safe defaults.
+	BindingDisabled bool `json:"-"`
+}
+
+// RelayBinding is one stream key <-> relay target binding together with its
+// persistent per-key switch state (stream_key_relays.is_enabled).
+type RelayBinding struct {
+	StreamKeyID   int64
+	RelayTargetID int64
+	IsEnabled     bool
 }
 
 const relayCols = `id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, preferred_stream_key_id, created_at`
@@ -159,7 +172,7 @@ func (d *DB) ReplaceRelayBindings(ctx context.Context, relayID int64, addIDs, re
 	created := now()
 	for _, keyID := range addIDs {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT OR IGNORE INTO stream_key_relays (stream_key_id, relay_target_id, created_at) VALUES (?, ?, ?)`,
+			`INSERT OR IGNORE INTO stream_key_relays (stream_key_id, relay_target_id, is_enabled, created_at) VALUES (?, ?, 1, ?)`,
 			keyID, relayID, created); err != nil {
 			return err
 		}
@@ -227,7 +240,7 @@ func (d *DB) ListRelayTargetsVisibleToUser(ctx context.Context, userID int64) ([
 // in target-id order.
 func (d *DB) ListRelayTargetsByStreamKey(ctx context.Context, streamKeyID int64) ([]RelayTarget, error) {
 	rows, err := d.sql.QueryContext(ctx,
-		`SELECT `+relayColsRT+` FROM relay_targets rt
+		`SELECT `+relayColsRT+`, skr.is_enabled FROM relay_targets rt
 		 JOIN stream_key_relays skr ON skr.relay_target_id = rt.id
 		 WHERE skr.stream_key_id = ?
 		 ORDER BY rt.id`, streamKeyID)
@@ -237,13 +250,34 @@ func (d *DB) ListRelayTargetsByStreamKey(ctx context.Context, streamKeyID int64)
 	defer rows.Close()
 	out := make([]RelayTarget, 0)
 	for rows.Next() {
-		r, err := scanRelay(rows)
+		r, err := scanRelayBindingTarget(rows)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, *r)
 	}
 	return out, rows.Err()
+}
+
+// scanRelayBindingTarget scans a relay row followed by its binding's
+// is_enabled flag (see ListRelayTargetsByStreamKey).
+func scanRelayBindingTarget(s interface{ Scan(...any) error }) (*RelayTarget, error) {
+	var r RelayTarget
+	var preferred sql.NullInt64
+	var bindingEnabled bool
+	if err := s.Scan(&r.ID, &r.UserID, &r.Platform, &r.Name, &r.RTMPURL, &r.StreamSecret, &r.IsEnabled, &r.IsOneTime, &preferred, &r.CreatedAt, &bindingEnabled); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if preferred.Valid {
+		v := preferred.Int64
+		r.PreferredStreamKeyID = &v
+	}
+	r.CreatedAt = r.CreatedAt.UTC()
+	r.BindingDisabled = !bindingEnabled
+	return &r, nil
 }
 
 // UpdateRelayTarget writes all mutable fields of an existing relay target,
@@ -397,13 +431,84 @@ func (d *DB) DeleteRelayTarget(ctx context.Context, id int64) error {
 	return nil
 }
 
-// BindRelayToStreamKey binds relayID to streamKeyID. Re-binding an existing
-// pair is a no-op (not an error).
+// BindRelayToStreamKey binds relayID to streamKeyID with the per-key switch
+// enabled. Re-binding an existing pair is a no-op (not an error) and keeps the
+// existing switch state.
 func (d *DB) BindRelayToStreamKey(ctx context.Context, streamKeyID, relayID int64) error {
+	return d.BindRelayToStreamKeyEnabled(ctx, streamKeyID, relayID, true)
+}
+
+// BindRelayToStreamKeyEnabled binds relayID to streamKeyID with an explicit
+// per-key switch state. Re-binding an existing pair is a no-op.
+func (d *DB) BindRelayToStreamKeyEnabled(ctx context.Context, streamKeyID, relayID int64, enabled bool) error {
 	_, err := d.sql.ExecContext(ctx,
-		`INSERT OR IGNORE INTO stream_key_relays (stream_key_id, relay_target_id, created_at) VALUES (?, ?, ?)`,
-		streamKeyID, relayID, now())
+		`INSERT OR IGNORE INTO stream_key_relays (stream_key_id, relay_target_id, is_enabled, created_at) VALUES (?, ?, ?, ?)`,
+		streamKeyID, relayID, enabled, now())
 	return err
+}
+
+// SetRelayBindingEnabled flips the persistent per-key switch of an existing
+// binding. It returns ErrNotFound when the pair is not bound.
+func (d *DB) SetRelayBindingEnabled(ctx context.Context, relayID, streamKeyID int64, enabled bool) error {
+	res, err := d.sql.ExecContext(ctx,
+		`UPDATE stream_key_relays SET is_enabled = ? WHERE relay_target_id = ? AND stream_key_id = ?`,
+		enabled, relayID, streamKeyID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	// SQLite may report zero changed rows when the stored value already equals
+	// enabled; distinguish that from a missing binding.
+	var exists int
+	err = d.sql.QueryRowContext(ctx,
+		`SELECT 1 FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`, relayID, streamKeyID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ListRelayBindingStates returns every binding grouped by relay target id
+// (each list sorted by stream key id), including each binding's persistent
+// per-key switch state. Targets without bindings are absent.
+func (d *DB) ListRelayBindingStates(ctx context.Context) (map[int64][]RelayBinding, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT relay_target_id, stream_key_id, is_enabled FROM stream_key_relays ORDER BY relay_target_id, stream_key_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64][]RelayBinding)
+	for rows.Next() {
+		var b RelayBinding
+		if err := rows.Scan(&b.RelayTargetID, &b.StreamKeyID, &b.IsEnabled); err != nil {
+			return nil, err
+		}
+		out[b.RelayTargetID] = append(out[b.RelayTargetID], b)
+	}
+	return out, rows.Err()
+}
+
+// ListRelayBindingsByRelay returns every binding of relayID sorted by stream
+// key id, including its persistent per-key switch state.
+func (d *DB) ListRelayBindingsByRelay(ctx context.Context, relayID int64) ([]RelayBinding, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT relay_target_id, stream_key_id, is_enabled FROM stream_key_relays WHERE relay_target_id = ? ORDER BY stream_key_id`, relayID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]RelayBinding, 0)
+	for rows.Next() {
+		var b RelayBinding
+		if err := rows.Scan(&b.RelayTargetID, &b.StreamKeyID, &b.IsEnabled); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // UnbindRelayFromStreamKey removes the binding between streamKeyID and

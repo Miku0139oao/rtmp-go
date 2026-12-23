@@ -1,0 +1,312 @@
+package rtmp
+
+import (
+	"testing"
+	"time"
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestSharedTargetBindingSwitchAndLiveOverride(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const targetID, k1, k2 int64 = 61, 201, 202
+
+	s1, _ := hub.Register(PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-one", Title: "One"}, func() {})
+	s2, _ := hub.Register(PublishInfo{StreamKeyID: k2, UserID: 1, Username: "u", App: "live", StreamKey: "key-two", Title: "Two"}, func() {})
+	mgr.StartStream(s1, func() []RelayTargetConfig { return []RelayTargetConfig{sharedTargetCfg(targetID, k1, plat, 0)} })
+	waitFor(t, 3*time.Second, "k1 connected", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "initial platform publish")
+	mgr.StartStream(s2, func() []RelayTargetConfig { return []RelayTargetConfig{sharedTargetCfg(targetID, k2, plat, 0)} })
+	waitFor(t, 2*time.Second, "k2 standby", func() bool {
+		return snapshotState(mgr, k2, targetID) == RelayStateStandby
+	})
+
+	// Persistent per-key switch off for the owner: the standby key is promoted.
+	off1 := sharedTargetCfg(targetID, k1, plat, 0)
+	off1.BindingDisabled = true
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{
+		k1: {off1},
+		k2: {sharedTargetCfg(targetID, k2, plat, 0)},
+	})
+	waitFor(t, 3*time.Second, "k2 promoted when k1 binding switches off", func() bool {
+		return snapshotState(mgr, k2, targetID) == RelayStateConnected && len(mgr.Snapshot(k1)) == 0
+	})
+	if got := mgr.ActiveStreamKey(targetID); got != k2 {
+		t.Fatalf("ActiveStreamKey = %d, want %d", got, k2)
+	}
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from promoted k2")
+	expectNoPublish(t, plat, 200*time.Millisecond)
+
+	// Switching the other key off and the first back on elects k1 again.
+	off2 := sharedTargetCfg(targetID, k2, plat, 0)
+	off2.BindingDisabled = true
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{
+		k1: {sharedTargetCfg(targetID, k1, plat, 0)},
+		k2: {off2},
+	})
+	waitFor(t, 3*time.Second, "k1 elected after switching k2 off", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected && len(mgr.Snapshot(k2)) == 0
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from k1 after switches")
+
+	// Live override off on the owner makes it ineligible; when the other key is
+	// also persistently off nothing publishes at all.
+	if !mgr.SetLiveOverride(k1, targetID, boolPtr(false)) {
+		t.Fatal("SetLiveOverride(k1, false) returned false for a live bound session")
+	}
+	waitFor(t, 2*time.Second, "no owner with k1 override off and k2 binding off", func() bool {
+		return len(mgr.Snapshot(k1)) == 0 && len(mgr.Snapshot(k2)) == 0 && mgr.ActiveStreamKey(targetID) == 0
+	})
+	expectNoPublish(t, plat, 300*time.Millisecond)
+	if v, ok := mgr.LiveOverride(k1, targetID); !ok || v {
+		t.Fatalf("LiveOverride(k1) = (%v, %v), want (false, true)", v, ok)
+	}
+	if ov := mgr.LiveOverrides(k1); len(ov) != 1 || ov[targetID] {
+		t.Fatalf("LiveOverrides(k1) = %v, want {%d:false}", ov, targetID)
+	}
+
+	// Temporary override on for a persistently-off standby key lets it push
+	// for this broadcast without touching the binding.
+	if !mgr.SetLiveOverride(k2, targetID, boolPtr(true)) {
+		t.Fatal("SetLiveOverride(k2, true) returned false for a live bound session")
+	}
+	waitFor(t, 3*time.Second, "k2 connected through live override on", func() bool {
+		return snapshotState(mgr, k2, targetID) == RelayStateConnected && len(mgr.Snapshot(k1)) == 0
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from k2 override on")
+	if got := mgr.ActiveStreamKey(targetID); got != k2 {
+		t.Fatalf("ActiveStreamKey with override on = %d, want %d", got, k2)
+	}
+
+	// Clearing the override returns k2 to its persistent (off) binding state.
+	if !mgr.SetLiveOverride(k2, targetID, nil) {
+		t.Fatal("SetLiveOverride(k2, nil) returned false")
+	}
+	waitFor(t, 2*time.Second, "no owner after clearing k2 override", func() bool {
+		return len(mgr.Snapshot(k1)) == 0 && len(mgr.Snapshot(k2)) == 0 && mgr.ActiveStreamKey(targetID) == 0
+	})
+	if _, ok := mgr.LiveOverride(k2, targetID); ok {
+		t.Fatal("LiveOverride(k2) still set after clearing")
+	}
+	expectNoPublish(t, plat, 250*time.Millisecond)
+
+	// Clear k1's override, switch k2's persistent binding back on, then turn
+	// the owner k1 off just for this broadcast: k2 is promoted (hot failover
+	// through a temporary switch) and k1 has no worker or standby entry.
+	mgr.SetLiveOverride(k1, targetID, nil)
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{
+		k1: {sharedTargetCfg(targetID, k1, plat, 0)},
+		k2: {sharedTargetCfg(targetID, k2, plat, 0)},
+	})
+	waitFor(t, 3*time.Second, "k1 owner again, k2 standby", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected &&
+			snapshotState(mgr, k2, targetID) == RelayStateStandby
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from k1")
+	mgr.SetLiveOverride(k1, targetID, boolPtr(false))
+	waitFor(t, 3*time.Second, "k2 promoted when k1 temporarily switched off", func() bool {
+		return snapshotState(mgr, k2, targetID) == RelayStateConnected && len(mgr.Snapshot(k1)) == 0
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from k2 after temporary failover")
+
+	// Clearing k1's override makes it eligible again, but the current owner k2
+	// stays sticky; k1 returns to standby.
+	mgr.SetLiveOverride(k1, targetID, nil)
+	waitFor(t, 2*time.Second, "k1 standby under sticky owner k2", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateStandby &&
+			snapshotState(mgr, k2, targetID) == RelayStateConnected
+	})
+	if got := mgr.ActiveStreamKey(targetID); got != k2 {
+		t.Fatalf("ActiveStreamKey after clearing k1 override = %d, want %d", got, k2)
+	}
+
+	// The target's global master switch still wins over temporary overrides.
+	disabled := sharedTargetCfg(targetID, k1, plat, 0)
+	disabled.Enabled = false
+	disabled2 := sharedTargetCfg(targetID, k2, plat, 0)
+	disabled2.Enabled = false
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: {disabled}, k2: {disabled2}})
+	waitFor(t, 2*time.Second, "no owner while globally disabled", func() bool {
+		return len(mgr.Snapshot(k1)) == 0 && len(mgr.Snapshot(k2)) == 0 && mgr.ActiveStreamKey(targetID) == 0
+	})
+	expectNoPublish(t, plat, 200*time.Millisecond)
+	mgr.SetLiveOverride(k2, targetID, boolPtr(true))
+	time.Sleep(150 * time.Millisecond)
+	if got := mgr.ActiveStreamKey(targetID); got != 0 {
+		t.Fatalf("ActiveStreamKey with override on but target globally disabled = %d, want 0", got)
+	}
+	expectNoPublish(t, plat, 250*time.Millisecond)
+
+	// Re-enabling globally elects the earliest-started eligible key (k1); an
+	// override only replaces the persistent binding switch, it is not a
+	// candidate preference.
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{
+		k1: {sharedTargetCfg(targetID, k1, plat, 0)},
+		k2: {sharedTargetCfg(targetID, k2, plat, 0)},
+	})
+	waitFor(t, 3*time.Second, "k1 elected after global re-enable", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected &&
+			snapshotState(mgr, k2, targetID) == RelayStateStandby
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish after global re-enable")
+	mgr.SetLiveOverride(k2, targetID, nil)
+
+	// A replacement publish of the same key carries its temporary switch over
+	// (like ownership), while ending the broadcast clears it.
+	mgr.SetLiveOverride(k2, targetID, boolPtr(false))
+	if got := snapshotState(mgr, k2, targetID); got != "" {
+		t.Fatalf("k2 snapshot with override off = %q, want none", got)
+	}
+	replacement, replaced := hub.Register(PublishInfo{StreamKeyID: k2, UserID: 1, Username: "u", App: "live", StreamKey: "key-two", Title: "Two"}, func() {})
+	if replaced != s2 {
+		t.Fatalf("Register replacement replaced %p, want %p", replaced, s2)
+	}
+	mgr.StartStream(replacement, func() []RelayTargetConfig { return []RelayTargetConfig{sharedTargetCfg(targetID, k2, plat, 0)} })
+	if v, ok := mgr.LiveOverride(k2, targetID); !ok || v {
+		t.Fatalf("override after replacement = (%v, %v), want (false, true)", v, ok)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := snapshotState(mgr, k2, targetID); got != "" {
+		t.Fatalf("k2 snapshot after replacement with override off = %q, want none", got)
+	}
+	if got := snapshotState(mgr, k1, targetID); got != RelayStateConnected {
+		t.Fatalf("k1 state after k2 replacement = %q, want connected", got)
+	}
+	mgr.StopStream(replacement)
+	if _, ok := mgr.LiveOverride(k2, targetID); ok {
+		t.Fatal("override survived the end of the broadcast")
+	}
+	// Unknown target and offline key are rejected.
+	if mgr.SetLiveOverride(k2, targetID, boolPtr(true)) {
+		t.Fatal("SetLiveOverride succeeded for an offline key")
+	}
+	if mgr.SetLiveOverride(k1, targetID+999, boolPtr(true)) {
+		t.Fatal("SetLiveOverride succeeded for an unbound target")
+	}
+}
+
+func TestSharedTargetTeardownFirstReplacementKeepsOverride(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const targetID, k1 int64 = 64, 221
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-one", Title: "One"}
+
+	// Persistent switch off; the broadcast relays only through a temporary
+	// override on.
+	offCfg := sharedTargetCfg(targetID, k1, plat, 0)
+	offCfg.BindingDisabled = true
+	s1, _ := hub.Register(pub, func() {})
+	mgr.StartStream(s1, func() []RelayTargetConfig { return []RelayTargetConfig{offCfg} })
+	waitFor(t, 2*time.Second, "k1 ineligible with binding off", func() bool {
+		return len(mgr.Snapshot(k1)) == 0 && mgr.ActiveStreamKey(targetID) == 0
+	})
+	if !mgr.SetLiveOverride(k1, targetID, boolPtr(true)) {
+		t.Fatal("SetLiveOverride(k1, true) returned false")
+	}
+	waitFor(t, 3*time.Second, "k1 connected through override", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish through override")
+
+	// Production replacement ordering: the hub already holds the replacement
+	// stream, the old publisher's onPublishEnd tears its session down first and
+	// only then does the replacement's StartStream run. The override must be
+	// carried over so the replacement keeps relaying.
+	replacement, replaced := hub.Register(pub, func() {})
+	if replaced != s1 || replacement == s1 {
+		t.Fatalf("Register replacement = (%p, %p), want a new stream replacing %p", replacement, replaced, s1)
+	}
+	mgr.StopStream(s1)
+	waitFor(t, 2*time.Second, "no owner in teardown gap", func() bool {
+		return len(mgr.Snapshot(k1)) == 0 && mgr.ActiveStreamKey(targetID) == 0
+	})
+	expectNoPublish(t, plat, 150*time.Millisecond)
+	mgr.StartStream(replacement, func() []RelayTargetConfig { return []RelayTargetConfig{offCfg} })
+	if v, ok := mgr.LiveOverride(k1, targetID); !ok || !v {
+		t.Fatalf("override after teardown-first replacement = (%v, %v), want (true, true)", v, ok)
+	}
+	waitFor(t, 3*time.Second, "replacement connected via carried override", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected && mgr.ActiveStreamKey(targetID) == k1
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from replacement override")
+
+	// A real end of the broadcast clears the override.
+	mgr.StopStream(replacement)
+	if _, ok := mgr.LiveOverride(k1, targetID); ok {
+		t.Fatal("override survived the end of the broadcast")
+	}
+
+	// Inverse: a temporary mute on a persistently enabled key also survives a
+	// teardown-first replacement, keeping the target unrouted.
+	onCfg := sharedTargetCfg(targetID, k1, plat, 0)
+	r2, _ := hub.Register(pub, func() {})
+	mgr.StartStream(r2, func() []RelayTargetConfig { return []RelayTargetConfig{onCfg} })
+	waitFor(t, 3*time.Second, "fresh broadcast connected", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from fresh broadcast")
+	mgr.SetLiveOverride(k1, targetID, boolPtr(false))
+	waitFor(t, 2*time.Second, "temporary mute stops the worker", func() bool {
+		return len(mgr.Snapshot(k1)) == 0
+	})
+	r3, replaced2 := hub.Register(pub, func() {})
+	if replaced2 != r2 {
+		t.Fatalf("Register second replacement replaced %p, want %p", replaced2, r2)
+	}
+	mgr.StopStream(r2)
+	mgr.StartStream(r3, func() []RelayTargetConfig { return []RelayTargetConfig{onCfg} })
+	if v, ok := mgr.LiveOverride(k1, targetID); !ok || v {
+		t.Fatalf("mute after teardown-first replacement = (%v, %v), want (false, true)", v, ok)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if len(mgr.Snapshot(k1)) != 0 || mgr.ActiveStreamKey(targetID) != 0 {
+		t.Fatalf("temporarily muted replacement started a worker: snap=%v active=%d", mgr.Snapshot(k1), mgr.ActiveStreamKey(targetID))
+	}
+	expectNoPublish(t, plat, 200*time.Millisecond)
+	mgr.StopStream(r3)
+	if _, ok := mgr.LiveOverride(k1, targetID); ok {
+		t.Fatal("override survived the end of the second broadcast")
+	}
+	hub.KickAll()
+}
+
+func TestSharedTargetCandidateRespectsBindingAndOverride(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const targetID, k1, k2 int64 = 63, 211, 212
+
+	s1, _ := hub.Register(PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-one", Title: "One"}, func() {})
+	s2, _ := hub.Register(PublishInfo{StreamKeyID: k2, UserID: 1, Username: "u", App: "live", StreamKey: "key-two", Title: "Two"}, func() {})
+	off1 := sharedTargetCfg(targetID, k1, plat, k1) // k1 is the candidate but bound off
+	off1.BindingDisabled = true
+	mgr.StartStream(s1, func() []RelayTargetConfig { return []RelayTargetConfig{off1} })
+	waitFor(t, 2*time.Second, "k1 live but ineligible", func() bool {
+		return len(mgr.Snapshot(k1)) == 0 && mgr.ActiveStreamKey(targetID) == 0
+	})
+	mgr.StartStream(s2, func() []RelayTargetConfig { return []RelayTargetConfig{sharedTargetCfg(targetID, k2, plat, k1)} })
+	waitFor(t, 3*time.Second, "candidate k1 ineligible so k2 owns", func() bool {
+		return snapshotState(mgr, k2, targetID) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from k2")
+
+	// A temporary override on makes the candidate eligible and it preempts the
+	// owner immediately; switching the override off hands the target back.
+	mgr.SetLiveOverride(k1, targetID, boolPtr(true))
+	waitFor(t, 3*time.Second, "candidate k1 preempts through override", func() bool {
+		return snapshotState(mgr, k1, targetID) == RelayStateConnected &&
+			snapshotState(mgr, k2, targetID) == RelayStateStandby
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from candidate override")
+	if got := mgr.ActiveStreamKey(targetID); got != k1 {
+		t.Fatalf("ActiveStreamKey = %d, want candidate %d", got, k1)
+	}
+	mgr.SetLiveOverride(k1, targetID, boolPtr(false))
+	waitFor(t, 3*time.Second, "k2 takes over after candidate override off", func() bool {
+		return snapshotState(mgr, k2, targetID) == RelayStateConnected &&
+			len(mgr.Snapshot(k1)) == 0
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from k2 after candidate override off")
+	if got := mgr.ActiveStreamKey(targetID); got != k2 {
+		t.Fatalf("ActiveStreamKey after override off = %d, want %d", got, k2)
+	}
+}
