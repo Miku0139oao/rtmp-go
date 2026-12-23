@@ -57,8 +57,18 @@ func (c *serverConn) serve() {
 			}
 		case msgVideo:
 			if c.publishing && c.stream != nil {
-				isSeq, isKey, _ := videoPacketInfo(msg.Payload)
-				c.srv.Hub.Publish(c.stream, Packet{TypeID: msgVideo, Timestamp: msg.Timestamp, Payload: msg.Payload, IsSeqHeader: isSeq, IsKeyFrame: isKey})
+				info, verr := parseVideoPacket(msg.Payload)
+				if verr != nil {
+					// Unsupported or malformed video: close the publisher with a
+					// clear log line instead of forwarding undecodable packets to
+					// relays, HTTP-FLV viewers or recordings. Never log the
+					// stream key.
+					si := c.stream.Info()
+					log.Printf("rtmp: rejecting publisher for stream key #%d (app %q): %v", si.StreamKeyID, si.App, verr)
+					c.sendOnStatus("error", "NetStream.Publish.BadMedia", verr.Error())
+					return
+				}
+				c.srv.Hub.Publish(c.stream, Packet{TypeID: msgVideo, Timestamp: msg.Timestamp, Payload: msg.Payload, IsSeqHeader: info.IsSeqHeader, IsKeyFrame: info.IsKeyFrame})
 			}
 		}
 	}
@@ -301,7 +311,8 @@ func (c *serverConn) handlePublish(rawName string) bool {
 	creds, err := c.srv.Authorize(ctx, app, streamName)
 	cancel()
 	if err != nil {
-		log.Printf("rtmp: authorize error for %s/%s: %v", app, streamName, err)
+		// streamName is the stream key here, so only the app is logged.
+		log.Printf("rtmp: authorize error for app %q: %v", app, err)
 		return c.rejectPublish("Authorization failed")
 	}
 	if creds == nil || !creds.Allowed {
