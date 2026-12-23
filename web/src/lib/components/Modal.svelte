@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, type Snippet } from 'svelte';
+  import { t } from '../i18n/index.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -121,7 +122,7 @@
             type="button"
             data-modal-close
             onclick={onclose}
-            aria-label="關閉視窗"
+            aria-label={t('common.closeWindow')}
             class="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-zinc-400 transition-colors hover:border-white/10 hover:bg-white/6 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:h-10 max-sm:w-10"
           >
             <Icon name="close" size={18} />

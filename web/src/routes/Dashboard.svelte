@@ -13,11 +13,12 @@
     formatUptimeClock,
     maskSecret
   } from '../lib/format';
+  import { t, tPlural } from '../lib/i18n/index.svelte';
   import { authStore } from '../lib/stores/auth.svelte';
   import { router } from '../lib/stores/router.svelte';
   import { statsStore } from '../lib/stores/stats.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
-  import { RELAY_STATE_META } from '../lib/types';
+  import { getRelayStateMeta } from '../lib/types';
 
   let nowMs = $state(Date.now());
 
@@ -38,8 +39,11 @@
   const httpHasSamples = $derived(httpSummary !== null && httpSummary.requests > 0);
   const httpWindowLabel = $derived.by(() => {
     const secs = httpSummary?.window_seconds ?? 300;
-    if (secs >= 60 && secs % 60 === 0) return `${secs / 60} 分鐘`;
-    return `${secs} 秒`;
+    if (secs >= 60 && secs % 60 === 0) {
+      const mins = secs / 60;
+      return tPlural(mins, 'common.minuteUnit_one', 'common.minuteUnit_other');
+    }
+    return tPlural(secs, 'common.secondUnit_one', 'common.secondUnit_other');
   });
 </script>
 
@@ -47,14 +51,14 @@
   <!-- Header -->
   <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
-      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">總覽</h1>
-      <p class="mt-1 text-sm text-zinc-400">即時監控 RTMP 推流狀態、頻寬與多平台轉推健康度。</p>
+      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">{t('dashboard.title')}</h1>
+      <p class="mt-1 text-sm text-zinc-400">{t('dashboard.subtitle')}</p>
     </div>
 
     <div class="flex items-center justify-between gap-2.5 text-xs text-zinc-400 sm:justify-end">
       {#if statsStore.lastMessageAt}
         <span class="font-mono-num">
-          最後更新 {formatShortTime(statsStore.lastMessageAt)}
+          {t('dashboard.lastUpdated', { time: formatShortTime(statsStore.lastMessageAt) })}
         </span>
       {/if}
       <button
@@ -64,7 +68,7 @@
         class="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[40px]"
       >
         <Icon name={streamsStore.loading ? 'spinner' : 'refresh'} size={14} />
-        <span>重新整理</span>
+        <span>{t('common.refresh')}</span>
       </button>
     </div>
   </div>
@@ -85,17 +89,17 @@
         class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
       >
         <Icon name="refresh" size={14} />
-        <span>重試</span>
+        <span>{t('common.retry')}</span>
       </button>
     </div>
   {/if}
 
   <!-- KPI Grid -->
-  <section aria-label="關鍵指標" class="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+  <section aria-label={t('dashboard.kpiAria')} class="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
     <!-- Active Streams -->
     <Card padding="p-3.5 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="truncate text-xs font-medium text-zinc-300 sm:text-sm">活躍推流數</span>
+        <span class="truncate text-xs font-medium text-zinc-300 sm:text-sm">{t('dashboard.kpiActiveStreams')}</span>
         <div
           class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-emerald-500/25 bg-emerald-500/10 text-emerald-400 sm:h-8 sm:w-8"
         >
@@ -110,14 +114,14 @@
         </div>
       {/if}
       <div class="mt-1.5 flex items-center gap-2 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
-        <span class="font-mono-num truncate">觀看人數 {statsStore.totalViewers}</span>
+        <span class="font-mono-num truncate">{t('dashboard.kpiViewers', { count: statsStore.totalViewers })}</span>
       </div>
     </Card>
 
     <!-- Active Relays -->
     <Card padding="p-3.5 sm:p-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="truncate text-xs font-medium text-zinc-300 sm:text-sm">運行中轉推</span>
+        <span class="truncate text-xs font-medium text-zinc-300 sm:text-sm">{t('dashboard.kpiActiveRelays')}</span>
         <div
           class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-zinc-800/80 text-zinc-200 sm:h-8 sm:w-8"
         >
@@ -133,9 +137,9 @@
         </div>
       {/if}
       <div class="mt-1.5 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
-        <span class="font-mono-num">已設 {statsStore.configuredRelayCount}</span>
+        <span class="font-mono-num">{t('dashboard.kpiConfigured', { count: statsStore.configuredRelayCount })}</span>
         {#if statsStore.errorRelayCount > 0}
-          <span class="font-mono-num text-rose-300">異常 {statsStore.errorRelayCount}</span>
+          <span class="font-mono-num text-rose-300">{t('dashboard.kpiAbnormal', { count: statsStore.errorRelayCount })}</span>
         {/if}
       </div>
     </Card>
@@ -145,7 +149,7 @@
       <div class="flex items-center justify-between gap-2">
         <span class="flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-300 sm:gap-2 sm:text-sm">
           <span class="h-2 w-2 shrink-0 rounded-full bg-sky-400" aria-hidden="true"></span>
-          <span class="truncate">入站頻寬</span>
+          <span class="truncate">{t('dashboard.kpiInbound')}</span>
         </span>
         <div
           class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-500/20 bg-sky-500/10 text-sky-400 sm:h-8 sm:w-8"
@@ -159,7 +163,7 @@
       </div>
       <div class="mt-1.5 truncate text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
         <span class="font-mono-num">{inboundKbps.toLocaleString('en-US')} kbps</span>
-        <span class="max-sm:hidden"> 來源合計</span>
+        <span class="max-sm:hidden"> {t('dashboard.kpiSourceTotal')}</span>
       </div>
     </Card>
 
@@ -168,7 +172,7 @@
       <div class="flex items-center justify-between gap-2">
         <span class="flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-300 sm:gap-2 sm:text-sm">
           <span class="h-2 w-2 shrink-0 rounded-full bg-purple-400" aria-hidden="true"></span>
-          <span class="truncate">出站頻寬</span>
+          <span class="truncate">{t('dashboard.kpiOutbound')}</span>
         </span>
         <div
           class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-purple-500/20 bg-purple-500/10 text-purple-400 sm:h-8 sm:w-8"
@@ -182,7 +186,7 @@
       </div>
       <div class="mt-1.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-zinc-400 sm:mt-2 sm:text-xs">
         <span class="font-mono-num">
-          丟包
+          {t('dashboard.kpiDropped')}
           <span class={statsStore.totalDroppedFrames > 0 ? 'text-amber-300' : 'text-zinc-300'}>
             {statsStore.totalDroppedFrames.toLocaleString('en-US')}
           </span>
@@ -197,8 +201,8 @@
   <Card padding="p-5 sm:p-6">
     <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-base font-semibold tracking-tight text-zinc-50">即時頻寬監控</h2>
-        <p class="mt-0.5 text-xs text-zinc-400">每秒更新，保留最近 60 至 90 秒滾動紀錄</p>
+        <h2 class="text-base font-semibold tracking-tight text-zinc-50">{t('dashboard.chartTitle')}</h2>
+        <p class="mt-0.5 text-xs text-zinc-400">{t('dashboard.chartSubtitle')}</p>
       </div>
     </div>
     <BandwidthChart
@@ -212,8 +216,8 @@
   <Card padding="p-5 sm:p-6">
     <div class="mb-4 flex flex-wrap items-center justify-between gap-2.5">
       <div>
-        <h2 class="text-base font-semibold tracking-tight text-zinc-50">HTTP API 延遲</h2>
-        <p class="mt-0.5 text-xs text-zinc-400">近 {httpWindowLabel} · 僅計 API 請求</p>
+        <h2 class="text-base font-semibold tracking-tight text-zinc-50">{t('dashboard.httpTitle')}</h2>
+        <p class="mt-0.5 text-xs text-zinc-400">{t('dashboard.httpSubtitle', { window: httpWindowLabel })}</p>
       </div>
       {#if authStore.isAdmin}
         <button
@@ -221,7 +225,7 @@
           onclick={() => router.navigate('/access-log')}
           class="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/35 hover:bg-emerald-500/10 hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
         >
-          <span>查看存取日誌</span>
+          <span>{t('dashboard.viewAccessLog')}</span>
           <Icon name="chevron-right" size={14} />
         </button>
       {/if}
@@ -250,14 +254,14 @@
       </div>
 
       <div class="min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3">
-        <div class="text-xs text-zinc-400">API 請求數</div>
+        <div class="text-xs text-zinc-400">{t('dashboard.httpRequests')}</div>
         <div class="font-mono-num mt-1 truncate text-lg font-semibold text-zinc-50 sm:text-xl">
           {httpSummary ? httpSummary.requests.toLocaleString('en-US') : '—'}
         </div>
       </div>
 
       <div class="col-span-2 min-w-0 rounded-xl border border-white/6 bg-zinc-950/55 px-3.5 py-3 sm:col-span-2 lg:col-span-1">
-        <div class="text-xs text-zinc-400">錯誤（4xx / 5xx）</div>
+        <div class="text-xs text-zinc-400">{t('dashboard.httpErrors')}</div>
         {#if httpSummary}
           <div class="font-mono-num mt-1 flex items-baseline gap-1.5 text-lg font-semibold sm:text-xl">
             <span class={httpSummary.errors_4xx > 0 ? 'text-amber-300' : 'text-zinc-300'}>
@@ -276,11 +280,11 @@
 
     <div class="font-mono-num mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-400">
       <span>
-        平均 <span class="text-zinc-200">{httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.avg_ms) : '—'}</span>
+        {t('dashboard.httpAvg')} <span class="text-zinc-200">{httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.avg_ms) : '—'}</span>
       </span>
       <span class="text-zinc-600">·</span>
       <span>
-        最大 <span class="text-zinc-200">{httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.max_ms) : '—'}</span>
+        {t('dashboard.httpMax')} <span class="text-zinc-200">{httpHasSamples && httpSummary ? formatLatencyMs(httpSummary.max_ms) : '—'}</span>
       </span>
     </div>
   </Card>
@@ -290,29 +294,29 @@
   <Card padding="p-0" class="overflow-hidden">
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 px-5 py-4 sm:px-6">
       <div>
-        <h2 class="text-base font-semibold tracking-tight text-zinc-50">活躍串流與轉推矩陣</h2>
-        <p class="mt-0.5 text-xs text-zinc-400">點擊任一串流列可進入詳細控制與即時預覽</p>
+        <h2 class="text-base font-semibold tracking-tight text-zinc-50">{t('dashboard.matrixTitle')}</h2>
+        <p class="mt-0.5 text-xs text-zinc-400">{t('dashboard.matrixSubtitle')}</p>
       </div>
       <div class="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
         <span class="flex items-center gap-1.5">
           <span class="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true"></span>
-          已連線
+          {t('dashboard.legendConnected')}
         </span>
         <span class="flex items-center gap-1.5">
           <span class="h-2 w-2 rounded-full bg-amber-400" aria-hidden="true"></span>
-          連線/重連中
+          {t('dashboard.legendConnecting')}
         </span>
         <span class="flex items-center gap-1.5">
           <span class="h-2 w-2 rounded-full bg-rose-400" aria-hidden="true"></span>
-          錯誤
+          {t('dashboard.legendError')}
         </span>
         <span class="flex items-center gap-1.5">
           <span class="h-2 w-2 rounded-full bg-sky-400" aria-hidden="true"></span>
-          等待串流碼
+          {t('dashboard.legendAwaiting')}
         </span>
         <span class="flex items-center gap-1.5">
           <span class="h-2 w-2 rounded-full bg-zinc-500" aria-hidden="true"></span>
-          停用/待機
+          {t('dashboard.legendInactive')}
         </span>
       </div>
     </div>
@@ -330,9 +334,9 @@
         >
           <Icon name="streams" size={22} />
         </div>
-        <h3 class="text-sm font-semibold text-zinc-100">目前沒有直播中的串流</h3>
+        <h3 class="text-sm font-semibold text-zinc-100">{t('dashboard.emptyTitle')}</h3>
         <p class="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-400">
-          請前往「轉推目標」頁面設定推流金鑰與 OBS 伺服器位址，開始推流後此處將即時顯示串流與轉推平台狀態。
+          {t('dashboard.emptyDesc')}
         </p>
         <button
           type="button"
@@ -340,7 +344,7 @@
           class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-4 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
         >
           <Icon name="keys" size={15} />
-          <span>前往轉推目標</span>
+          <span>{t('dashboard.goToTargets')}</span>
         </button>
       </div>
     {:else}
@@ -349,13 +353,13 @@
         <table class="w-full min-w-[780px] text-left text-sm">
           <thead>
             <tr class="border-b border-white/8 bg-zinc-950/40 text-xs font-medium text-zinc-400">
-              <th class="px-5 py-3 sm:px-6">串流</th>
-              <th class="px-4 py-3">編碼與規格</th>
-              <th class="px-4 py-3 text-right">碼率</th>
-              <th class="px-4 py-3 text-right">FPS</th>
-              <th class="px-4 py-3 text-right">觀看</th>
-              <th class="px-4 py-3 text-right">持續時間</th>
-              <th class="px-5 py-3 sm:px-6">轉推目標狀態</th>
+              <th class="px-5 py-3 sm:px-6">{t('dashboard.colStream')}</th>
+              <th class="px-4 py-3">{t('dashboard.colCodec')}</th>
+              <th class="px-4 py-3 text-right">{t('dashboard.colBitrate')}</th>
+              <th class="px-4 py-3 text-right">{t('dashboard.colFps')}</th>
+              <th class="px-4 py-3 text-right">{t('dashboard.colViewers')}</th>
+              <th class="px-4 py-3 text-right">{t('dashboard.colDuration')}</th>
+              <th class="px-5 py-3 sm:px-6">{t('dashboard.colRelays')}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/6">
@@ -414,7 +418,7 @@
                         {stream.width}×{stream.height}
                       </span>
                     {:else if !stream.video_codec && !stream.audio_codec}
-                      <span class="text-xs text-zinc-400">偵測中</span>
+                      <span class="text-xs text-zinc-400">{t('dashboard.detecting')}</span>
                     {/if}
                   </div>
                 </td>
@@ -437,13 +441,17 @@
 
                 <td class="px-5 py-4 sm:px-6">
                   {#if stream.relays.length === 0}
-                    <span class="text-xs text-zinc-400">未設定轉推</span>
+                    <span class="text-xs text-zinc-400">{t('dashboard.noRelays')}</span>
                   {:else}
                     <div class="flex flex-wrap items-center gap-1.5">
                       {#each stream.relays as relay (relay.id)}
-                        {const rmeta = $derived(RELAY_STATE_META[relay.state] ?? RELAY_STATE_META.offline)}
+                        {const rmeta = $derived(getRelayStateMeta(relay.state))}
                         <span
-                          title={`${relay.name}（${rmeta.label}）${relay.last_error ? ` — ${relay.last_error}` : ''}`}
+                          title={t('dashboard.relayTooltip', {
+                            name: relay.name,
+                            state: rmeta.label,
+                            error: relay.last_error ? ` — ${relay.last_error}` : ''
+                          })}
                           class={`inline-flex items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
                             relay.state === 'awaiting_secret'
                               ? 'border-sky-500/30 bg-sky-500/10'
@@ -501,25 +509,25 @@
 
             <div class="grid grid-cols-4 gap-1.5 rounded-xl border border-white/6 bg-zinc-950/55 px-2.5 py-2 text-[11px]">
               <div class="min-w-0">
-                <div class="text-zinc-400">碼率</div>
+                <div class="text-zinc-400">{t('dashboard.colBitrate')}</div>
                 <div class="font-mono-num mt-0.5 truncate font-medium text-sky-300">
                   {formatBitrate(stream.bitrate_kbps)}
                 </div>
               </div>
               <div class="min-w-0">
-                <div class="text-zinc-400">FPS</div>
+                <div class="text-zinc-400">{t('dashboard.colFps')}</div>
                 <div class="font-mono-num mt-0.5 font-medium text-zinc-200">
                   {stream.fps > 0 ? stream.fps.toFixed(1) : '—'}
                 </div>
               </div>
               <div class="min-w-0">
-                <div class="text-zinc-400">觀看</div>
+                <div class="text-zinc-400">{t('dashboard.colViewers')}</div>
                 <div class="font-mono-num mt-0.5 font-medium text-zinc-200">
                   {stream.viewers}
                 </div>
               </div>
               <div class="min-w-0">
-                <div class="text-zinc-400">時長</div>
+                <div class="text-zinc-400">{t('dashboard.colDurationShort')}</div>
                 <div class="font-mono-num mt-0.5 truncate font-medium text-zinc-300">
                   {formatUptimeClock(uptime)}
                 </div>
@@ -545,11 +553,11 @@
             </div>
 
             {#if stream.relays.length === 0}
-              <div class="text-xs text-zinc-400">未設定轉推目標</div>
+              <div class="text-xs text-zinc-400">{t('dashboard.noRelaysTarget')}</div>
             {:else}
               <div class="flex flex-wrap items-center gap-1.5">
                 {#each stream.relays as relay (relay.id)}
-                  {const rmeta = $derived(RELAY_STATE_META[relay.state] ?? RELAY_STATE_META.offline)}
+                  {const rmeta = $derived(getRelayStateMeta(relay.state))}
                   <span
                     class={`inline-flex items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
                       relay.state === 'awaiting_secret'

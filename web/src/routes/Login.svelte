@@ -2,7 +2,9 @@
   import { onMount } from 'svelte';
   import { api, ApiError } from '../lib/api';
   import Icon from '../lib/components/Icon.svelte';
+  import LanguageSwitcher from '../lib/components/LanguageSwitcher.svelte';
   import Logo from '../lib/components/Logo.svelte';
+  import { t } from '../lib/i18n/index.svelte';
   import { authStore } from '../lib/stores/auth.svelte';
   import { router } from '../lib/stores/router.svelte';
   import {
@@ -48,11 +50,11 @@
 
     const trimmedUser = username.trim();
     if (!trimmedUser) {
-      errorMessage = '請輸入帳號';
+      errorMessage = t('login.usernameRequired');
       return;
     }
     if (!password) {
-      errorMessage = '請輸入密碼';
+      errorMessage = t('login.passwordRequired');
       return;
     }
 
@@ -63,14 +65,14 @@
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
-          errorMessage = '帳號或密碼錯誤，請重新確認。';
+          errorMessage = t('login.invalidCredentials');
         } else if (err.status === 403) {
-          errorMessage = '此帳號已被停用，請聯絡系統管理員。';
+          errorMessage = t('login.accountDisabled');
         } else {
           errorMessage = err.message;
         }
       } else {
-        errorMessage = '登入失敗，請稍後再試。';
+        errorMessage = t('login.failed');
       }
     } finally {
       submitting = false;
@@ -83,7 +85,7 @@
     errorDetail = null;
 
     if (!isPasskeySupported()) {
-      errorMessage = '此瀏覽器不支援 Passkey 登入。';
+      errorMessage = t('login.passkeyUnsupported');
       return;
     }
 
@@ -104,7 +106,11 @@
   }
 </script>
 
-<main class="bg-console-grid flex min-h-screen w-full items-center justify-center px-4 py-8 sm:py-10">
+<main class="bg-console-grid relative flex min-h-screen w-full items-center justify-center px-4 pt-18 pb-8 sm:py-10">
+  <div class="absolute top-4 right-4 z-10 sm:top-6 sm:right-6">
+    <LanguageSwitcher />
+  </div>
+
   <div class="w-full max-w-[410px]">
     <!-- Brand Header -->
     <div class="mb-7 flex flex-col items-center text-center">
@@ -112,7 +118,7 @@
         <Logo size={42} />
       </div>
       <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">RTMP Relay Console</h1>
-      <p class="mt-1.5 text-sm text-zinc-400">多平台 RTMP / RTMPS 即時轉推控制台</p>
+      <p class="mt-1.5 text-sm text-zinc-400">{t('login.subtitle')}</p>
     </div>
 
     <!-- Login Card -->
@@ -137,7 +143,7 @@
 
         <div class="space-y-1.5">
           <label for="login-username" class="block text-sm font-medium text-zinc-200">
-            帳號
+            {t('login.usernameLabel')}
           </label>
           <input
             id="login-username"
@@ -148,14 +154,14 @@
             spellcheck="false"
             disabled={busy}
             bind:value={username}
-            placeholder="輸入管理員或使用者帳號"
+            placeholder={t('login.usernamePlaceholder')}
             class="block min-h-[44px] w-full rounded-xl border border-white/12 bg-zinc-950/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25 disabled:opacity-60"
           />
         </div>
 
         <div class="space-y-1.5">
           <label for="login-password" class="block text-sm font-medium text-zinc-200">
-            密碼
+            {t('login.passwordLabel')}
           </label>
           <div class="relative">
             <input
@@ -165,13 +171,13 @@
               autocomplete="current-password"
               disabled={busy}
               bind:value={password}
-              placeholder="輸入密碼"
+              placeholder={t('login.passwordPlaceholder')}
               class="block min-h-[44px] w-full rounded-xl border border-white/12 bg-zinc-950/80 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25 disabled:opacity-60"
             />
             <button
               type="button"
               onclick={() => (showPassword = !showPassword)}
-              aria-label={showPassword ? '隱藏密碼' : '顯示密碼'}
+              aria-label={showPassword ? t('common.hidePassword') : t('common.showPassword')}
               aria-pressed={showPassword}
               disabled={busy}
               class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60 disabled:opacity-50"
@@ -188,16 +194,16 @@
         >
           {#if submitting}
             <Icon name="spinner" size={17} />
-            <span>驗證登入中…</span>
+            <span>{t('login.submitting')}</span>
           {:else}
-            <span>登入控制台</span>
+            <span>{t('login.submit')}</span>
           {/if}
         </button>
       </form>
 
       <div class="my-5 flex items-center gap-3">
         <div class="h-px flex-1 bg-white/10" aria-hidden="true"></div>
-        <span class="text-xs font-medium text-zinc-400">或</span>
+        <span class="text-xs font-medium text-zinc-400">{t('login.or')}</span>
         <div class="h-px flex-1 bg-white/10" aria-hidden="true"></div>
       </div>
 
@@ -209,10 +215,10 @@
       >
         {#if passkeySubmitting}
           <Icon name="spinner" size={17} class="text-emerald-400" />
-          <span>驗證 Passkey 中…</span>
+          <span>{t('login.passkeySubmitting')}</span>
         {:else}
           <Icon name="fingerprint" size={18} class="text-emerald-400" />
-          <span>使用 Passkey 登入</span>
+          <span>{t('login.passkeyButton')}</span>
         {/if}
       </button>
     </div>

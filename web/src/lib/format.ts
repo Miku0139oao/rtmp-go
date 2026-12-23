@@ -1,3 +1,4 @@
+import { getIntlLocale, t } from './i18n/index.svelte';
 import type { ServerInfo } from './types';
 
 export function formatMbps(bps: number): string {
@@ -71,29 +72,29 @@ export function computeUptimeSeconds(startedAt: string, nowMs: number, fallback 
 export function formatDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '—';
-  return new Intl.DateTimeFormat('zh-TW', {
+  return new Intl.DateTimeFormat(getIntlLocale(), {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    hour12: false
+    hourCycle: 'h23'
   }).format(date);
 }
 
 export function formatShortTime(ts: number): string {
   const date = new Date(ts);
-  return new Intl.DateTimeFormat('zh-TW', {
+  return new Intl.DateTimeFormat(getIntlLocale(), {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
-    hour12: false
+    hourCycle: 'h23'
   }).format(date);
 }
 
 export function maskSecret(value: string): string {
-  if (!value) return '未設定';
+  if (!value) return t('common.notSet');
   if (value.includes('•')) return value;
   const tail = value.slice(-4);
   return `${'•'.repeat(Math.min(8, Math.max(4, value.length - 4)))}${tail}`;
@@ -134,15 +135,15 @@ export function buildFlvPreviewUrl(app: string, streamKey: string): string {
 
 export function validateRtmpUrl(url: string): string | null {
   const trimmed = url.trim();
-  if (!trimmed) return '請輸入 RTMP(S) 伺服器位址';
+  if (!trimmed) return t('validation.rtmpUrlRequired');
   if (!/^rtmps?:\/\//i.test(trimmed)) {
-    return '位址必須以 rtmp:// 或 rtmps:// 開頭';
+    return t('validation.rtmpUrlProtocol');
   }
   const rest = trimmed.replace(/^rtmps?:\/\//i, '');
   const hostPart = rest.split('/')[0] ?? '';
   const host = hostPart.replace(/:\d+$/, '').trim();
   if (!host || /\s/.test(trimmed)) {
-    return '請輸入有效的伺服器主機名稱（不可包含空白）';
+    return t('validation.rtmpUrlHost');
   }
   return null;
 }
@@ -150,26 +151,26 @@ export function validateRtmpUrl(url: string): string | null {
 export function validateUsername(username: string): string | null {
   const trimmed = username.trim();
   if (trimmed.length < 3 || trimmed.length > 32) {
-    return '帳號長度需介於 3 到 32 個字元';
+    return t('validation.usernameLength');
   }
   if (!/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
-    return '僅允許英數字及 _ . - 字元';
+    return t('validation.usernameChars');
   }
   return null;
 }
 
 export function validatePassword(password: string): string | null {
   if (password.length < 8) {
-    return '密碼長度至少需 8 個字元';
+    return t('validation.passwordLength');
   }
   return null;
 }
 
 export function validateAppName(appName: string): string | null {
   const trimmed = appName.trim();
-  if (!trimmed) return '請輸入 App 名稱（例如 live）';
+  if (!trimmed) return t('validation.appNameRequired');
   if (!/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
-    return 'App 名稱僅允許英數字及 _ . -';
+    return t('validation.appNameChars');
   }
   return null;
 }
@@ -177,7 +178,7 @@ export function validateAppName(appName: string): string | null {
 export function relayErrorHint(lastError: string | null | undefined): string | null {
   if (typeof lastError !== 'string' || !lastError.trim()) return null;
   if (/publish start|publish rejected|publish error|stream key may be/i.test(lastError)) {
-    return '平台拒絕了這次推流連線：串流碼可能已失效、過期，或正被其他程式使用。Facebook 等平台每次開播可能換發新串流碼，請更新串流碼（可開啟「一次性串流」讓它在每次串流結束後自動清空）。';
+    return t('relay.errorHint.publishRejected');
   }
   return null;
 }

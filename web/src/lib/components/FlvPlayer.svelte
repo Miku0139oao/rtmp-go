@@ -1,7 +1,18 @@
 <script lang="ts">
   import mpegts from 'mpegts.js';
   import { buildFlvPreviewUrl, maskSecret } from '../format';
+  import { t } from '../i18n/index.svelte';
   import Icon from './Icon.svelte';
+
+  type PlayerErrorState =
+    | { kind: 'mseUnsupported' }
+    | { kind: 'streamEnded' }
+    | { kind: 'h265Unsupported' }
+    | { kind: 'httpInvalid' }
+    | { kind: 'networkError' }
+    | { kind: 'mediaError' }
+    | { kind: 'playbackFailed'; detail: string }
+    | { kind: 'initFailed'; raw?: string };
 
   let {
     app,
@@ -15,8 +26,30 @@
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let status = $state<'loading' | 'playing' | 'error'>('loading');
-  let errorMessage = $state<string | null>(null);
+  let errorState = $state<PlayerErrorState | null>(null);
   let retryCount = $state(0);
+
+  const errorMessage = $derived.by(() => {
+    if (!errorState) return null;
+    switch (errorState.kind) {
+      case 'mseUnsupported':
+        return t('player.mseUnsupported');
+      case 'streamEnded':
+        return t('player.streamEnded');
+      case 'h265Unsupported':
+        return t('player.h265Unsupported');
+      case 'httpInvalid':
+        return t('player.httpInvalid');
+      case 'networkError':
+        return t('player.networkError');
+      case 'mediaError':
+        return t('player.mediaError');
+      case 'playbackFailed':
+        return t('player.playbackFailed', { detail: errorState.detail });
+      case 'initFailed':
+        return errorState.raw || t('player.initFailed');
+    }
+  });
 
   const previewUrl = $derived(buildFlvPreviewUrl(app, streamKey));
   const displayPreviewUrl = $derived(
@@ -53,11 +86,11 @@
     if (!el) return;
 
     status = 'loading';
-    errorMessage = null;
+    errorState = null;
 
     if (!mpegts.isSupported()) {
       status = 'error';
-      errorMessage = '目前瀏覽器不支援 MSE / HTTP-FLV 即時播放，請改用新版 Chrome、Edge 或 Firefox。';
+      errorState = { kind: 'mseUnsupported' };
       return;
     }
 
@@ -67,7 +100,7 @@
     const handlePlaying = () => {
       if (!disposed) {
         status = 'playing';
-        errorMessage = null;
+        errorState = null;
       }
     };
 
@@ -82,7 +115,7 @@
     const handleEnded = () => {
       if (disposed || status === 'error') return;
       status = 'error';
-      errorMessage = '直播已結束或串流已中斷，請稍後重新連線。';
+      errorState = { kind: 'streamEnded' };
     };
 
     el.addEventListener('playing', handlePlaying);
@@ -107,15 +140,15 @@
         if (disposed) return;
         status = 'error';
         if (videoCodec === 'H.265') {
-          errorMessage = '此串流為 H.265，部分瀏覽器不支援直接預覽。';
+          errorState = { kind: 'h265Unsupported' };
         } else if (errorDetail === 'HttpStatusCodeInvalid') {
-          errorMessage = '無法讀取串流（可能已下播或登入憑證已失效）。';
+          errorState = { kind: 'httpInvalid' };
         } else if (errorType === 'NetworkError') {
-          errorMessage = 'HTTP-FLV 連線中斷或無法連線至串流來源。';
+          errorState = { kind: 'networkError' };
         } else if (errorType === 'MediaError') {
-          errorMessage = '影片解碼失敗，請確認推流編碼是否為 H.264 / AAC。';
+          errorState = { kind: 'mediaError' };
         } else {
-          errorMessage = `預覽播放失敗（${errorDetail || errorType}）。`;
+          errorState = { kind: 'playbackFailed', detail: errorDetail || errorType };
         }
       });
 
@@ -131,7 +164,10 @@
       }
     } catch (err) {
       status = 'error';
-      errorMessage = err instanceof Error ? err.message : '播放器初始化失敗';
+      errorState = {
+        kind: 'initFailed',
+        raw: err instanceof Error && err.message ? err.message : undefined
+      };
     }
 
     return () => {
@@ -167,7 +203,7 @@
         class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-zinc-950/65 backdrop-blur-[2px]"
       >
         <Icon name="spinner" size={26} class="text-emerald-400" />
-        <p class="text-sm font-medium text-zinc-200">正在載入 HTTP-FLV 預覽串流…</p>
+        <p class="text-sm font-medium text-zinc-200">{t('player.loading')}</p>
         <p class="font-mono-num text-xs text-zinc-400">{app}/{maskSecret(streamKey)}.flv</p>
       </div>
     {/if}
@@ -182,7 +218,7 @@
           <Icon name="alert" size={22} />
         </div>
         <div class="max-w-md">
-          <p class="text-sm font-medium text-zinc-100">無法播放即時預覽</p>
+          <p class="text-sm font-medium text-zinc-100">{t('player.errorTitle')}</p>
           <p class="mt-1 text-xs leading-relaxed text-zinc-400">{errorMessage}</p>
         </div>
         <button
@@ -191,7 +227,7 @@
           class="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-xl border border-white/12 bg-zinc-800 px-4 text-xs font-medium text-zinc-100 transition-colors hover:border-white/25 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
         >
           <Icon name="refresh" size={14} />
-          <span>重新連線</span>
+          <span>{t('player.reconnect')}</span>
         </button>
       </div>
     {/if}
@@ -204,6 +240,6 @@
       </span>
       <span class="font-mono-num min-w-0 break-all text-zinc-300">{displayPreviewUrl}</span>
     </div>
-    <span class="shrink-0 text-zinc-400">預設靜音自動播放，關閉視窗即自動釋放連線</span>
+    <span class="shrink-0 text-zinc-400">{t('player.mutedNote')}</span>
   </div>
 </div>

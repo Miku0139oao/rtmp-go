@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n/index.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
 
@@ -6,8 +7,8 @@
     open,
     title,
     message,
-    confirmLabel = '確認',
-    cancelLabel = '取消',
+    confirmLabel,
+    cancelLabel,
     tone = 'danger',
     busy = false,
     onconfirm,
@@ -23,6 +24,9 @@
     onconfirm: () => void;
     oncancel: () => void;
   } = $props();
+
+  const resolvedConfirmLabel = $derived(confirmLabel ?? t('common.confirm'));
+  const resolvedCancelLabel = $derived(cancelLabel ?? t('common.cancel'));
 </script>
 
 <Modal
@@ -52,7 +56,7 @@
       onclick={oncancel}
       class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-50"
     >
-      {cancelLabel}
+      {resolvedCancelLabel}
     </button>
     <button
       type="button"
@@ -68,7 +72,7 @@
       {#if busy}
         <Icon name="spinner" size={16} />
       {/if}
-      <span>{confirmLabel}</span>
+      <span>{resolvedConfirmLabel}</span>
     </button>
   {/snippet}
 </Modal>

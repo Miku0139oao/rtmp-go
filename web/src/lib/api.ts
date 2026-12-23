@@ -1,3 +1,4 @@
+import { t } from './i18n/index.svelte';
 import type {
   AccessLogResponse,
   CreateRelayInput,
@@ -64,7 +65,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       credentials: 'include'
     });
   } catch {
-    throw new ApiError(0, '無法連線到伺服器，請確認網路與後端服務狀態');
+    throw new ApiError(0, t('errors.network'));
   }
 
   const contentType = response.headers.get('content-type') ?? '';
@@ -84,7 +85,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     const message =
       data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
         ? data.error
-        : `請求失敗 (${response.status})`;
+        : t('errors.requestFailed', { status: response.status });
 
     if (response.status === 401 && !skipAuthRedirect && unauthorizedHandler) {
       unauthorizedHandler();

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatShortTime } from '../format';
+  import { t } from '../i18n/index.svelte';
   import type { BandwidthSample } from '../types';
   import Icon from './Icon.svelte';
 
@@ -166,14 +167,14 @@
     <div class="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
       <div class="flex items-center gap-2">
         <span class="inline-block h-0.5 w-4 rounded-full bg-sky-400" aria-hidden="true"></span>
-        <span>入站 Inbound (Mbps)</span>
+        <span>{t('chart.inboundLabel')}</span>
       </div>
       <div class="flex items-center gap-2">
         <span
           class="inline-block h-0 w-4 border-t-2 border-dashed border-purple-400"
           aria-hidden="true"
         ></span>
-        <span>出站 Outbound (Mbps)</span>
+        <span>{t('chart.outboundLabel')}</span>
       </div>
     </div>
 
@@ -183,7 +184,11 @@
         aria-hidden="true"
       ></span>
       <span class="font-mono-num">
-        {samples.length > 0 ? `最近 ${Math.max(1, Math.round((timeRange.end - timeRange.start) / 1000))}s 採樣` : '等待採樣'}
+        {samples.length > 0
+          ? t('chart.recentSamples', {
+              seconds: Math.max(1, Math.round((timeRange.end - timeRange.start) / 1000))
+            })
+          : t('chart.waitingSamples')}
       </span>
     </div>
   </div>
@@ -195,7 +200,7 @@
     onpointerdown={handlePointerMove}
     onpointerleave={handlePointerLeave}
     role="img"
-    aria-label="即時入站與出站頻寬趨勢圖（單位 Mbps）"
+    aria-label={t('chart.ariaLabel')}
   >
     {#if samples.length === 0}
       <div
@@ -206,11 +211,9 @@
         >
           <Icon name="activity" size={20} />
         </div>
-        <p class="text-sm font-medium text-zinc-200">尚無頻寬採樣資料</p>
+        <p class="text-sm font-medium text-zinc-200">{t('chart.emptyTitle')}</p>
         <p class="mt-1 max-w-sm text-xs leading-relaxed text-zinc-400">
-          {connected
-            ? 'WebSocket 已連線，開始接收後端每秒推送的頻寬資訊。'
-            : '正在等待即時連線建立，連線後將自動繪製入站與出站頻寬曲線。'}
+          {connected ? t('chart.emptyConnected') : t('chart.emptyConnecting')}
         </p>
       </div>
     {:else}
@@ -352,7 +355,7 @@
           <div class="flex items-center justify-between gap-3 py-0.5">
             <span class="flex items-center gap-1.5 text-zinc-300">
               <span class="h-2 w-2 rounded-full bg-sky-400" aria-hidden="true"></span>
-              入站
+              {t('chart.inboundShort')}
             </span>
             <span class="font-mono-num font-medium text-sky-300">
               {activePoint.sample.inboundMbps.toFixed(2)} Mbps
@@ -361,7 +364,7 @@
           <div class="flex items-center justify-between gap-3 py-0.5">
             <span class="flex items-center gap-1.5 text-zinc-300">
               <span class="h-2 w-2 rounded-full bg-purple-400" aria-hidden="true"></span>
-              出站
+              {t('chart.outboundShort')}
             </span>
             <span class="font-mono-num font-medium text-purple-300">
               {activePoint.sample.outboundMbps.toFixed(2)} Mbps

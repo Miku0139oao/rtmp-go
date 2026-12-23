@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { PLATFORM_LABEL_MAP, type Platform } from '../types';
+  import { getPlatformLabel, type Platform } from '../types';
   import PlatformIcon from './PlatformIcon.svelte';
 
   let {
@@ -12,7 +12,7 @@
     class?: string;
   } = $props();
 
-  const label = $derived(PLATFORM_LABEL_MAP[platform] ?? platform);
+  const label = $derived(getPlatformLabel(platform));
 
   const badgeTone = $derived.by(() => {
     switch (platform) {
