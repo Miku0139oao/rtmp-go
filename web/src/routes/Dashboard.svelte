@@ -539,11 +539,13 @@
                           class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
                             relay.state === 'awaiting_secret'
                               ? 'border-sky-500/30 bg-sky-500/10'
-                              : relay.state === 'error'
-                                ? 'border-rose-500/35 bg-rose-500/10'
-                                : relay.state === 'reconnecting'
-                                  ? 'border-amber-500/30 bg-amber-500/10'
-                                  : 'border-white/8 bg-zinc-900/90'
+                              : relay.state === 'standby'
+                                ? 'border-violet-500/30 bg-violet-500/10'
+                                : relay.state === 'error'
+                                  ? 'border-rose-500/35 bg-rose-500/10'
+                                  : relay.state === 'reconnecting'
+                                    ? 'border-amber-500/30 bg-amber-500/10'
+                                    : 'border-white/8 bg-zinc-900/90'
                           }`}
                         >
                           <PlatformBadge platform={relay.platform} compact />
@@ -552,11 +554,13 @@
                             class={`max-w-[90px] truncate ${
                               relay.state === 'awaiting_secret'
                                 ? 'text-sky-200'
-                                : relay.state === 'error'
-                                  ? 'text-rose-200'
-                                  : relay.state === 'reconnecting'
-                                    ? 'text-amber-200'
-                                    : 'text-zinc-300'
+                                : relay.state === 'standby'
+                                  ? 'text-violet-200'
+                                  : relay.state === 'error'
+                                    ? 'text-rose-200'
+                                    : relay.state === 'reconnecting'
+                                      ? 'text-amber-200'
+                                      : 'text-zinc-300'
                             }`}
                           >
                             {rmeta.label}
@@ -695,11 +699,13 @@
                     class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border py-1 pr-2 pl-1 text-[11px] ${
                       relay.state === 'awaiting_secret'
                         ? 'border-sky-500/30 bg-sky-500/10'
-                        : relay.state === 'error'
-                          ? 'border-rose-500/35 bg-rose-500/10'
-                          : relay.state === 'reconnecting'
-                            ? 'border-amber-500/30 bg-amber-500/10'
-                            : 'border-white/8 bg-zinc-900/90'
+                        : relay.state === 'standby'
+                          ? 'border-violet-500/30 bg-violet-500/10'
+                          : relay.state === 'error'
+                            ? 'border-rose-500/35 bg-rose-500/10'
+                            : relay.state === 'reconnecting'
+                              ? 'border-amber-500/30 bg-amber-500/10'
+                              : 'border-white/8 bg-zinc-900/90'
                     }`}
                   >
                     <PlatformBadge platform={relay.platform} compact />
@@ -708,11 +714,13 @@
                       class={
                         relay.state === 'awaiting_secret'
                           ? 'text-sky-200'
-                          : relay.state === 'error'
-                            ? 'text-rose-200'
-                            : relay.state === 'reconnecting'
-                              ? 'text-amber-200'
-                              : 'text-zinc-300'
+                          : relay.state === 'standby'
+                            ? 'text-violet-200'
+                            : relay.state === 'error'
+                              ? 'text-rose-200'
+                              : relay.state === 'reconnecting'
+                                ? 'text-amber-200'
+                                : 'text-zinc-300'
                       }
                     >
                       {rmeta.label}

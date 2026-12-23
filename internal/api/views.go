@@ -35,27 +35,33 @@ type RecordingView struct {
 
 // RelayView is the API representation of a shared relay target merged with
 // live runtime state. BoundStreamKeyIDs lists every stream key the target is
-// bound to (ascending), so clients can show sharing information.
+// bound to (ascending), so clients can show sharing information. A shared
+// target publishes from at most one live bound key at a time: the candidate
+// key (PreferredStreamKeyID) when set and live, otherwise the first live bound
+// key. The other live bound keys report state "standby". ActiveStreamKeyID is
+// the key currently elected to publish (null when no bound key is live).
 type RelayView struct {
-	ID                int64     `json:"id"`
-	UserID            int64     `json:"user_id"`
-	BoundStreamKeyIDs []int64   `json:"bound_stream_key_ids"`
-	Platform          string    `json:"platform"`
-	Name              string    `json:"name"`
-	RTMPURL           string    `json:"rtmp_url"`
-	StreamSecret      string    `json:"stream_secret"`
-	IsEnabled         bool      `json:"is_enabled"`
-	IsOneTime         bool      `json:"is_one_time"`
-	CreatedAt         time.Time `json:"created_at"`
-	State             string    `json:"state"`
-	DroppedFrames     uint64    `json:"dropped_frames"`
-	ReconnectCount    uint64    `json:"reconnect_count"`
-	LastError         string    `json:"last_error"`
-	LastErrorClass    string    `json:"last_error_class"`
-	RetryExhausted    bool      `json:"retry_exhausted"`
-	BytesSent         uint64    `json:"bytes_sent"`
-	BitrateKbps       float64   `json:"bitrate_kbps"`
-	QueueLen          int       `json:"queue_len"`
+	ID                   int64     `json:"id"`
+	UserID               int64     `json:"user_id"`
+	BoundStreamKeyIDs    []int64   `json:"bound_stream_key_ids"`
+	ActiveStreamKeyID    *int64    `json:"active_stream_key_id"`
+	PreferredStreamKeyID *int64    `json:"preferred_stream_key_id"`
+	Platform             string    `json:"platform"`
+	Name                 string    `json:"name"`
+	RTMPURL              string    `json:"rtmp_url"`
+	StreamSecret         string    `json:"stream_secret"`
+	IsEnabled            bool      `json:"is_enabled"`
+	IsOneTime            bool      `json:"is_one_time"`
+	CreatedAt            time.Time `json:"created_at"`
+	State                string    `json:"state"`
+	DroppedFrames        uint64    `json:"dropped_frames"`
+	ReconnectCount       uint64    `json:"reconnect_count"`
+	LastError            string    `json:"last_error"`
+	LastErrorClass       string    `json:"last_error_class"`
+	RetryExhausted       bool      `json:"retry_exhausted"`
+	BytesSent            uint64    `json:"bytes_sent"`
+	BitrateKbps          float64   `json:"bitrate_kbps"`
+	QueueLen             int       `json:"queue_len"`
 }
 
 // StreamView is the API representation of one active stream.
@@ -139,6 +145,15 @@ func (rt *Router) makeRelayView(t db.RelayTarget, boundKeyIDs []int64, runtime *
 		IsEnabled:         t.IsEnabled,
 		IsOneTime:         t.IsOneTime,
 		CreatedAt:         t.CreatedAt,
+	}
+	if t.PreferredStreamKeyID != nil {
+		cp := *t.PreferredStreamKeyID
+		v.PreferredStreamKeyID = &cp
+	}
+	if rt.relays != nil {
+		if activeKey := rt.relays.ActiveStreamKey(t.ID); activeKey > 0 {
+			v.ActiveStreamKeyID = &activeKey
+		}
 	}
 	switch {
 	case !t.IsEnabled:
@@ -227,8 +242,9 @@ func (rt *Router) relayViewForKey(ctx context.Context, keyID int64, t *db.RelayT
 
 // relayViewForTarget builds the merged relay view for a target without a
 // specific key context (library list, target-level update/toggle). The state
-// is merged from the first live bound stream (in ascending key-id order),
-// falling back to offline/disabled/awaiting_secret when no bound key is live.
+// is merged from the target's active owner key when one is live, falling back
+// to the first live bound key's non-standby runtime, and then to
+// offline/disabled/awaiting_secret when no bound key is live.
 func (rt *Router) relayViewForTarget(ctx context.Context, t *db.RelayTarget) RelayView {
 	bound, err := rt.db.ListStreamKeyIDsByRelayTarget(ctx, t.ID)
 	if err != nil {
@@ -236,24 +252,40 @@ func (rt *Router) relayViewForTarget(ctx context.Context, t *db.RelayTarget) Rel
 		bound = []int64{}
 	}
 	live := false
+	for _, keyID := range bound {
+		if rt.hub.FindByStreamKeyID(keyID) != nil {
+			live = true
+			break
+		}
+	}
 	var ptr *rtmp.RelayRuntime
 	kbps := 0.0
-	for _, keyID := range bound {
-		if rt.hub.FindByStreamKeyID(keyID) == nil {
-			continue
-		}
-		live = true
+	findRuntime := func(keyID int64) *rtmp.RelayRuntime {
 		for _, rr := range rt.relays.Snapshot(keyID) {
-			if rr.TargetID == t.ID {
+			if rr.TargetID == t.ID && rr.State != rtmp.RelayStateStandby {
 				cp := rr
-				ptr = &cp
+				return &cp
+			}
+		}
+		return nil
+	}
+	if activeKey := rt.relays.ActiveStreamKey(t.ID); activeKey > 0 {
+		if p := findRuntime(activeKey); p != nil {
+			ptr = p
+			kbps, _ = rt.stats.Relay(activeKey, t.ID)
+		}
+	}
+	if ptr == nil {
+		for _, keyID := range bound {
+			if rt.hub.FindByStreamKeyID(keyID) == nil {
+				continue
+			}
+			if p := findRuntime(keyID); p != nil {
+				ptr = p
 				kbps, _ = rt.stats.Relay(keyID, t.ID)
 				break
 			}
 		}
-		// The first live bound key determines the target-level state, even when
-		// it has no worker for this target (disabled / awaiting secret).
-		break
 	}
 	return rt.makeRelayView(*t, bound, ptr, live, kbps)
 }

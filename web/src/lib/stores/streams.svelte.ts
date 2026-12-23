@@ -48,9 +48,34 @@ class StreamsStore {
   }
 
   updateRelay(updated: Relay): void {
+    const hasActiveOwner =
+      typeof updated.active_stream_key_id === 'number' &&
+      updated.is_enabled &&
+      updated.state !== 'disabled' &&
+      updated.state !== 'awaiting_secret' &&
+      updated.state !== 'offline';
     this.items = this.items.map((stream) => {
       if (!stream.relays.some((r) => r.id === updated.id)) return stream;
-      const relays = stream.relays.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
+      const isStandbyForStream = hasActiveOwner && stream.stream_key_id !== updated.active_stream_key_id;
+      const relays = stream.relays.map((r) => {
+        if (r.id !== updated.id) return r;
+        if (isStandbyForStream) {
+          return {
+            ...r,
+            ...updated,
+            state: 'standby' as const,
+            dropped_frames: 0,
+            reconnect_count: 0,
+            last_error: '',
+            last_error_class: '' as const,
+            retry_exhausted: false,
+            bytes_sent: 0,
+            bitrate_kbps: 0,
+            queue_len: 0
+          };
+        }
+        return { ...r, ...updated };
+      });
       return { ...stream, relays };
     });
   }

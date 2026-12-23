@@ -12,29 +12,39 @@ import (
 // RelayTarget is a shared outbound relay destination owned by a user. It can be
 // bound to any number of stream keys through stream_key_relays.
 type RelayTarget struct {
-	ID           int64     `json:"id"`
-	UserID       int64     `json:"user_id"`
-	Platform     string    `json:"platform"`
-	Name         string    `json:"name"`
-	RTMPURL      string    `json:"rtmp_url"`
-	StreamSecret string    `json:"stream_secret"`
-	IsEnabled    bool      `json:"is_enabled"`
-	IsOneTime    bool      `json:"is_one_time"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           int64  `json:"id"`
+	UserID       int64  `json:"user_id"`
+	Platform     string `json:"platform"`
+	Name         string `json:"name"`
+	RTMPURL      string `json:"rtmp_url"`
+	StreamSecret string `json:"stream_secret"`
+	IsEnabled    bool   `json:"is_enabled"`
+	IsOneTime    bool   `json:"is_one_time"`
+	// PreferredStreamKeyID is the shared target's candidate stream key: it
+	// publishes to the target whenever it is live, even when other bound keys
+	// are live too. Nil means automatic (the earliest-started live bound key
+	// owns the target).
+	PreferredStreamKeyID *int64    `json:"preferred_stream_key_id"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
-const relayCols = `id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, created_at`
+const relayCols = `id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time, preferred_stream_key_id, created_at`
 
 // relayColsRT is relayCols qualified with the "rt" alias for joined queries.
-const relayColsRT = `rt.id, rt.user_id, rt.platform, rt.name, rt.rtmp_url, rt.stream_secret, rt.is_enabled, rt.is_one_time, rt.created_at`
+const relayColsRT = `rt.id, rt.user_id, rt.platform, rt.name, rt.rtmp_url, rt.stream_secret, rt.is_enabled, rt.is_one_time, rt.preferred_stream_key_id, rt.created_at`
 
 func scanRelay(s interface{ Scan(...any) error }) (*RelayTarget, error) {
 	var r RelayTarget
-	if err := s.Scan(&r.ID, &r.UserID, &r.Platform, &r.Name, &r.RTMPURL, &r.StreamSecret, &r.IsEnabled, &r.IsOneTime, &r.CreatedAt); err != nil {
+	var preferred sql.NullInt64
+	if err := s.Scan(&r.ID, &r.UserID, &r.Platform, &r.Name, &r.RTMPURL, &r.StreamSecret, &r.IsEnabled, &r.IsOneTime, &preferred, &r.CreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
+	}
+	if preferred.Valid {
+		v := preferred.Int64
+		r.PreferredStreamKeyID = &v
 	}
 	r.CreatedAt = r.CreatedAt.UTC()
 	return &r, nil
@@ -138,6 +148,11 @@ func (d *DB) ReplaceRelayBindings(ctx context.Context, relayID int64, addIDs, re
 	for _, keyID := range removeIDs {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`, relayID, keyID); err != nil {
+			return err
+		}
+		// A target's candidate key must stay bound to it.
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE relay_targets SET preferred_stream_key_id = NULL WHERE id = ? AND preferred_stream_key_id = ?`, relayID, keyID); err != nil {
 			return err
 		}
 	}
@@ -393,9 +408,15 @@ func (d *DB) BindRelayToStreamKey(ctx context.Context, streamKeyID, relayID int6
 
 // UnbindRelayFromStreamKey removes the binding between streamKeyID and
 // relayID. The relay target itself is kept. Returns ErrNotFound when the pair
-// was not bound.
+// was not bound. When the unbound key was the target's candidate key the
+// candidate is cleared in the same transaction.
 func (d *DB) UnbindRelayFromStreamKey(ctx context.Context, streamKeyID, relayID int64) error {
-	res, err := d.sql.ExecContext(ctx,
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
 		`DELETE FROM stream_key_relays WHERE stream_key_id = ? AND relay_target_id = ?`, streamKeyID, relayID)
 	if err != nil {
 		return err
@@ -403,7 +424,43 @@ func (d *DB) UnbindRelayFromStreamKey(ctx context.Context, streamKeyID, relayID 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE relay_targets SET preferred_stream_key_id = NULL WHERE id = ? AND preferred_stream_key_id = ?`, relayID, streamKeyID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetRelayPreferredStreamKey sets the shared target's candidate stream key, or
+// clears it when keyID is nil (automatic election). The caller must verify
+// that keyID is bound to the relay; the foreign key rejects unknown keys. The
+// UPDATE and read-back share one transaction so a cancelled read cannot report
+// failure after the write and skip hot-sync.
+func (d *DB) SetRelayPreferredStreamKey(ctx context.Context, relayID int64, keyID *int64) (*RelayTarget, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var arg any
+	if keyID != nil {
+		arg = *keyID
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE relay_targets SET preferred_stream_key_id = ? WHERE id = ?`, arg, relayID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	updated, err := scanRelay(tx.QueryRowContext(ctx, `SELECT `+relayCols+` FROM relay_targets WHERE id = ?`, relayID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // ListStreamKeyIDsByRelayTarget returns the ids of all stream keys bound to a

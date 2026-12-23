@@ -291,6 +291,7 @@ func (rt *Router) routes() {
 	m.Handle("DELETE /api/v1/relays/{id}", rt.protect(rt.audited("relay.delete", rt.handleDeleteRelay)))
 	m.Handle("POST /api/v1/relays/{id}/toggle", rt.protect(rt.audited("relay.toggle", rt.handleToggleRelay)))
 	m.Handle("POST /api/v1/relays/{id}/restart", rt.protect(rt.audited("relay.restart", rt.handleRestartRelay)))
+	m.Handle("PUT /api/v1/relays/{id}/candidate", rt.protect(rt.audited("relay.select_key", rt.handleSetRelayCandidate)))
 
 	m.Handle("GET /api/v1/users", rt.admin(rt.handleListUsers))
 	m.Handle("POST /api/v1/users", rt.admin(rt.audited("user.create", rt.handleCreateUser)))
@@ -520,34 +521,57 @@ func parseIDParam(r *http.Request) (int64, bool) {
 	return id, true
 }
 
-// syncRelays pushes the current DB relay list of a stream key to the relay
-// manager (hot add/remove/toggle/edit). It is a no-op when the key is offline.
-func (rt *Router) syncRelays(streamKeyID int64) {
+// relayTargetsFor loads the current DB relay configs of a stream key.
+func (rt *Router) relayTargetsFor(streamKeyID int64) ([]rtmp.RelayTargetConfig, bool) {
 	targets, err := rt.db.ListRelayTargetsByStreamKey(rt.ctx(), streamKeyID)
 	if err != nil {
 		log.Printf("api: sync relays: load targets for key %d: %v", streamKeyID, err)
-		return
+		return nil, false
 	}
 	cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
 	for _, t := range targets {
+		var candidateKey int64
+		if t.PreferredStreamKeyID != nil {
+			candidateKey = *t.PreferredStreamKeyID
+		}
 		cfgs = append(cfgs, rtmp.RelayTargetConfig{
-			ID:           t.ID,
-			StreamKeyID:  streamKeyID,
-			Platform:     t.Platform,
-			Name:         t.Name,
-			RTMPURL:      t.RTMPURL,
-			StreamSecret: t.StreamSecret,
-			Enabled:      t.IsEnabled,
-			IsOneTime:    t.IsOneTime,
+			ID:                   t.ID,
+			StreamKeyID:          streamKeyID,
+			Platform:             t.Platform,
+			Name:                 t.Name,
+			RTMPURL:              t.RTMPURL,
+			StreamSecret:         t.StreamSecret,
+			Enabled:              t.IsEnabled,
+			IsOneTime:            t.IsOneTime,
+			CandidateStreamKeyID: candidateKey,
 		})
 	}
-	rt.relays.SyncTargets(streamKeyID, cfgs)
+	return cfgs, true
 }
 
-// syncRelaysForKeys pushes fresh relay lists to every listed stream key.
+// syncRelays pushes the current DB relay list of a stream key to the relay
+// manager (hot add/remove/toggle/edit). It is a no-op when the key is offline.
+// When the change can affect other keys bound to a shared target, use
+// syncRelaysForKeys / syncRelaysForTarget instead so every affected live key is
+// updated in one election pass.
+func (rt *Router) syncRelays(streamKeyID int64) {
+	if cfgs, ok := rt.relayTargetsFor(streamKeyID); ok {
+		rt.relays.SyncTargets(streamKeyID, cfgs)
+	}
+}
+
+// syncRelaysForKeys pushes fresh relay lists to every listed stream key in a
+// single atomic election pass, so shared-target changes never let a key be
+// elected against another live key's stale list.
 func (rt *Router) syncRelaysForKeys(keyIDs []int64) {
+	lists := make(map[int64][]rtmp.RelayTargetConfig, len(keyIDs))
 	for _, id := range keyIDs {
-		rt.syncRelays(id)
+		if cfgs, ok := rt.relayTargetsFor(id); ok {
+			lists[id] = cfgs
+		}
+	}
+	if len(lists) > 0 {
+		rt.relays.SyncTargetsBatch(lists)
 	}
 }
 

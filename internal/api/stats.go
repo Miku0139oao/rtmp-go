@@ -95,6 +95,11 @@ func (e *StatsEngine) Tick(now time.Time) {
 	prevRelay := make(map[relaySampleKey]uint64)
 	for streamKeyID, list := range e.relays.AllSnapshots() {
 		for _, r := range list {
+			if r.State == rtmp.RelayStateStandby {
+				// Standby keys have no worker yet; skipping them keeps the first
+				// active tick from reporting the worker's initial burst as bitrate.
+				continue
+			}
 			k := relaySampleKey{streamKeyID: streamKeyID, targetID: r.TargetID}
 			prevRelay[k] = r.BytesSent
 			if prev, ok := e.prevRelayBytes[k]; ok {

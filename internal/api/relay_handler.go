@@ -436,7 +436,26 @@ func (rt *Router) handleSetRelayStreamKeys(w http.ResponseWriter, r *http.Reques
 	changed = append(changed, additions...)
 	changed = append(changed, removals...)
 	sort.Slice(changed, func(i, j int) bool { return changed[i] < changed[j] })
-	rt.syncRelaysForKeys(changed)
+	// Resync the changed keys and every key still bound to the target in one
+	// election pass: removals drop the target from their session, additions and
+	// remaining keys receive it, and removing a key may have cleared it as the
+	// target's candidate preference.
+	syncIDs := append([]int64(nil), changed...)
+	seenSync := make(map[int64]struct{}, len(changed))
+	for _, keyID := range changed {
+		seenSync[keyID] = struct{}{}
+	}
+	if boundIDs, berr := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id); berr != nil {
+		log.Printf("api: relay %d reload bindings after update: %v", id, berr)
+	} else {
+		for _, keyID := range boundIDs {
+			if _, ok := seenSync[keyID]; !ok {
+				seenSync[keyID] = struct{}{}
+				syncIDs = append(syncIDs, keyID)
+			}
+		}
+	}
+	rt.syncRelaysForKeys(syncIDs)
 	// Re-read the row after syncing: another live key's end-of-broadcast
 	// cleanup can clear a shared one-time secret without taking relayMu, so
 	// the snapshot read under the stripes may already be stale.
@@ -644,8 +663,38 @@ func (rt *Router) handleUnbindRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	rt.relayMu.Lock()
 	defer rt.relayMu.Unlock()
-	unlock := rt.lockStreamKey(keyID)
+	// Reject callers who do not own the key (or a pair that is not bound) before
+	// taking any stream-key stripe, so an unrelated relay id cannot make the
+	// caller wait on every key bound to it.
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	boundIDs, err := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), relayID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	bound := false
+	for _, id := range boundIDs {
+		if id == keyID {
+			bound = true
+			break
+		}
+	}
+	if !bound {
+		writeErr(w, http.StatusNotFound, "relay is not bound to this stream key")
+		return
+	}
+	// Lock the removed key and every other bound key: unbinding the candidate
+	// key clears the target's candidate preference, and all bound sessions are
+	// resynced below. Holding their stripes serialises that sync with the
+	// ingest lifecycle for every affected key. New bindings cannot appear while
+	// relayMu is held.
+	unlock := rt.lockStreamKeys(append(boundIDs, keyID))
 	defer unlock()
+	// Re-validate under the stripes: the key may have been deleted or changed
+	// owner while we waited.
 	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
 		writeErr(w, status, msg)
 		return
@@ -658,7 +707,10 @@ func (rt *Router) handleUnbindRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "failed to unbind relay")
 		return
 	}
-	rt.syncRelays(keyID)
+	// One election pass over the removed key and every remaining bound key:
+	// unbinding may have cleared this key as the target's candidate and the
+	// removed session must drop the target before the others are re-elected.
+	rt.syncRelaysForKeys(append(boundIDs, keyID))
 	auditSetDetail(r, map[string]any{"bound_key_id": keyID})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -891,6 +943,94 @@ func (rt *Router) handleToggleRelay(w http.ResponseWriter, r *http.Request) {
 	// Hot switch: starts or stops the worker immediately on every live bound key.
 	rt.syncRelaysForKeys(boundIDs)
 	auditSetDetail(r, map[string]any{"enabled": updated.IsEnabled})
+	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), updated)
+	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
+}
+
+// handleSetRelayCandidate serves PUT /api/v1/relays/{id}/candidate. It sets
+// the shared target's candidate (preferred) stream key: while that key is live
+// it owns the target even when other bound keys are live too. Sending
+// {"stream_key_id": null} clears the candidate and restores automatic election
+// (the earliest-started live bound key owns the target). The change applies
+// immediately to live streams, hot-switching the publish worker without
+// interrupting ingest.
+func (rt *Router) handleSetRelayCandidate(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid relay id")
+		return
+	}
+	var req struct {
+		StreamKeyID *int64 `json:"stream_key_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.StreamKeyID != nil && *req.StreamKeyID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	if _, status, msg := rt.loadRelayOwned(r.Context(), caller, id); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	boundIDs, err := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	unlock := rt.lockStreamKeys(boundIDs)
+	defer unlock()
+	// Re-read under the key stripes: a binding change or stream key deletion
+	// may have completed while we waited for the stripes.
+	if _, status, msg := rt.loadRelayOwned(r.Context(), caller, id); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	boundIDs, err = rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if req.StreamKeyID != nil {
+		bound := false
+		for _, keyID := range boundIDs {
+			if keyID == *req.StreamKeyID {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			writeErr(w, http.StatusBadRequest, "stream key is not bound to this relay")
+			return
+		}
+	}
+	updated, err := rt.db.SetRelayPreferredStreamKey(r.Context(), id, req.StreamKeyID)
+	if err != nil {
+		if isFKConstraintError(err) {
+			writeErr(w, http.StatusBadRequest, "stream key not found")
+			return
+		}
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay not found")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to update candidate key")
+		return
+	}
+	// Hot-apply to every bound live key: the candidate takes ownership at once
+	// and the previous owner's worker stops (becoming standby).
+	rt.syncRelaysForTarget(id)
+	auditSetTarget(r, updated.ID, updated.Name)
+	candidateKeyID := int64(0)
+	if updated.PreferredStreamKeyID != nil {
+		candidateKeyID = *updated.PreferredStreamKeyID
+	}
+	auditSetDetail(r, map[string]any{"candidate_key_id": candidateKeyID})
 	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), updated)
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }

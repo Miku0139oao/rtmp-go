@@ -238,31 +238,82 @@
       .join(t('common.listSeparator'));
   }
 
-  // Merge live WS relay runtime stats from the lowest live bound stream key id
-  // (matching backend target-level state semantics). Config fields always come
-  // from the REST row so a slightly older WS tick never reverts edits.
+  function mergeRelayRuntime(r: Relay, runtime: Relay): Relay {
+    return {
+      ...r,
+      state: runtime.state,
+      active_stream_key_id:
+        runtime.active_stream_key_id !== undefined
+          ? runtime.active_stream_key_id
+          : r.active_stream_key_id,
+      preferred_stream_key_id:
+        runtime.preferred_stream_key_id !== undefined
+          ? runtime.preferred_stream_key_id
+          : r.preferred_stream_key_id,
+      dropped_frames: runtime.dropped_frames,
+      reconnect_count: runtime.reconnect_count,
+      last_error: runtime.last_error,
+      last_error_class: runtime.last_error_class ?? '',
+      retry_exhausted: runtime.retry_exhausted ?? false,
+      bytes_sent: runtime.bytes_sent,
+      bitrate_kbps: runtime.bitrate_kbps,
+      queue_len: runtime.queue_len
+    };
+  }
+
+  function standbyTooltipForRelay(relay: Relay): string {
+    const ownerId = relay.active_stream_key_id;
+    if (typeof ownerId === 'number') {
+      const k = keyById.get(ownerId);
+      if (k) return t('streams.standbyHint', { key: formatKeyLabel(k) });
+      const live = liveStreamByKeyId.get(ownerId);
+      if (live) return t('streams.standbyHint', { key: live.title || maskSecret(live.stream_key) });
+    }
+    return t('streams.standbyHintUnknownKey');
+  }
+
+  // Merge live WS relay runtime stats from the current owner stream key
+  // (preferring active_stream_key_id, otherwise the first live bound key whose
+  // runtime is not standby). Config fields always come from the REST row so a
+  // slightly older WS tick never reverts edits, while active/preferred key ids
+  // stay fresh from WS updates.
   const displayRelays = $derived.by(() => {
     if (liveStreamByKeyId.size === 0) return relays;
     return relays.map((r) => {
+      const activeId = r.active_stream_key_id;
+      if (typeof activeId === 'number') {
+        const activeLive = liveStreamByKeyId.get(activeId);
+        const activeRuntime = activeLive?.relays.find((lr) => lr.id === r.id);
+        if (activeRuntime && activeRuntime.state !== 'standby') {
+          return mergeRelayRuntime(r, activeRuntime);
+        }
+      }
       const sortedIds = [...boundKeyIds(r)].sort((a, b) => a - b);
+      let fallbackStandby: Relay | null = null;
       for (const keyId of sortedIds) {
         const live = liveStreamByKeyId.get(keyId);
         if (!live) continue;
         const runtime = live.relays.find((lr) => lr.id === r.id);
-        if (runtime) {
-          return {
-            ...r,
-            state: runtime.state,
-            dropped_frames: runtime.dropped_frames,
-            reconnect_count: runtime.reconnect_count,
-            last_error: runtime.last_error,
-            last_error_class: runtime.last_error_class ?? '',
-            retry_exhausted: runtime.retry_exhausted ?? false,
-            bytes_sent: runtime.bytes_sent,
-            bitrate_kbps: runtime.bitrate_kbps,
-            queue_len: runtime.queue_len
-          };
+        if (!runtime) continue;
+        if (runtime.state !== 'standby') {
+          return mergeRelayRuntime(r, runtime);
         }
+        if (!fallbackStandby) {
+          fallbackStandby = runtime;
+        }
+      }
+      if (fallbackStandby) {
+        return {
+          ...r,
+          active_stream_key_id:
+            fallbackStandby.active_stream_key_id !== undefined
+              ? fallbackStandby.active_stream_key_id
+              : r.active_stream_key_id,
+          preferred_stream_key_id:
+            fallbackStandby.preferred_stream_key_id !== undefined
+              ? fallbackStandby.preferred_stream_key_id
+              : r.preferred_stream_key_id
+        };
       }
       return r;
     });
@@ -840,6 +891,29 @@
     }
   }
 
+  async function handleSelectCandidate(relay: Relay, keyId: number | null) {
+    if (!canManageRelay(relay) || relaysStore.isSettingCandidate(relay.id)) return;
+    const current = relay.preferred_stream_key_id ?? null;
+    if (current === keyId) return;
+    try {
+      const updated = await relaysStore.setCandidate(relay.id, keyId);
+      relaysRequestSeq += 1;
+      relays = relays.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
+      if (keyId === null) {
+        toast.success(t('targets.toastCandidateCleared'));
+      } else {
+        const k = keyById.get(keyId);
+        const keyLabel = k ? formatKeyLabel(k) : t('targets.candidateUnknownKey', { id: keyId });
+        toast.success(t('targets.toastCandidateSet', { key: keyLabel }));
+      }
+      await loadRelays();
+    } catch (err) {
+      toast.error(
+        err instanceof Error && err.message ? err.message : t('targets.toastCandidateFailed')
+      );
+    }
+  }
+
   async function confirmDeleteRelay() {
     if (!deleteRelayTarget) return;
     const target = deleteRelayTarget;
@@ -1184,7 +1258,11 @@
       keys = keys.filter((k) => k.id !== target.id);
       relays = relays.map((r) => ({
         ...r,
-        bound_stream_key_ids: boundKeyIds(r).filter((id) => id !== target.id)
+        bound_stream_key_ids: boundKeyIds(r).filter((id) => id !== target.id),
+        preferred_stream_key_id:
+          r.preferred_stream_key_id === target.id ? null : r.preferred_stream_key_id,
+        active_stream_key_id:
+          r.active_stream_key_id === target.id ? null : r.active_stream_key_id
       }));
       toast.success(t('targets.toastKeyDeleted', { name: formatKeyLabel(target) }));
       deleteKeyTarget = null;
@@ -1306,10 +1384,24 @@
           {const secretLoading = $derived(Boolean(secretLoadingIds[relay.id]))}
           {const toggling = $derived(relaysStore.isToggling(relay.id))}
           {const restarting = $derived(relaysStore.isRestarting(relay.id))}
+          {const settingCandidate = $derived(relaysStore.isSettingCandidate(relay.id))}
           {const relayOwnerName = $derived(userById.get(relay.user_id)?.username)}
           {const boundIds = $derived(boundKeyIds(relay))}
           {const visibleKeys = $derived(visibleBoundKeys(relay))}
           {const hiddenCount = $derived(hiddenBoundKeyCount(relay))}
+          {const preferredId = $derived(relay.preferred_stream_key_id ?? null)}
+          {const unknownPreferredId = $derived(
+            preferredId !== null && !visibleKeys.some((k) => k.id === preferredId)
+              ? preferredId
+              : null
+          )}
+          {const preferredLabel = $derived.by(() => {
+            if (preferredId === null) return t('targets.candidateAuto');
+            const k =
+              visibleKeys.find((item) => item.id === preferredId) ?? keyById.get(preferredId);
+            if (k) return formatKeyLabel(k);
+            return t('targets.candidateUnknownKey', { id: preferredId });
+          })}
           {const hasVisibleLive = $derived(visibleKeys.some((k) => isKeyLive(k)))}
           {const showTelemetry = $derived(
             hasVisibleLive ||
@@ -1517,17 +1609,34 @@
                   {#each visibleKeys as k (k.id)}
                     {const kLive = $derived(isKeyLive(k))}
                     {const kReconnecting = $derived(kLive ? reconnectingStreamForKey(k.id) : null)}
+                    {const kRuntime = $derived(liveStreamByKeyId.get(k.id)?.relays.find((lr) => lr.id === relay.id))}
+                    {const kIsStandby = $derived(
+                      kLive &&
+                        relay.is_enabled &&
+                        relay.state !== 'awaiting_secret' &&
+                        (kRuntime?.state === 'standby' ||
+                          (typeof relay.active_stream_key_id === 'number' &&
+                            relay.active_stream_key_id !== k.id))
+                    )}
                     <span
+                      title={kIsStandby ? standbyTooltipForRelay(relay) : undefined}
                       class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-                        kReconnecting
-                          ? 'border-amber-500/35 bg-amber-500/12 text-amber-100'
-                          : kLive
-                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
-                            : 'border-white/10 bg-zinc-900/90 text-zinc-200'
+                        kIsStandby
+                          ? 'border-violet-500/30 bg-violet-500/10 text-violet-100'
+                          : kReconnecting
+                            ? 'border-amber-500/35 bg-amber-500/12 text-amber-100'
+                            : kLive
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                              : 'border-white/10 bg-zinc-900/90 text-zinc-200'
                       }`}
                     >
                       {#if kLive}
-                        {#if kReconnecting}
+                        {#if kIsStandby}
+                          <span class="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-violet-300">
+                            <span class="h-1.5 w-1.5 rounded-full bg-violet-400" aria-hidden="true"></span>
+                            <span>{t('targets.standbyBadge')}</span>
+                          </span>
+                        {:else if kReconnecting}
                           <span class="tabular-nums inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-amber-300">
                             <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
                             <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
@@ -1556,6 +1665,87 @@
                     </span>
                   {/if}
                 </div>
+
+                {#if boundIds.length > 1}
+                  <div class="space-y-2 border-t border-white/6 pt-2.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                        <span>{t('targets.candidateLabel')}</span>
+                        {#if settingCandidate}
+                          <Icon name="spinner" size={12} class="text-emerald-400" />
+                        {/if}
+                      </span>
+                      {#if !canManage}
+                        <span class="inline-flex max-w-full items-center gap-1.5 rounded-md border border-white/10 bg-zinc-900/80 px-2 py-0.5 text-[11px] font-medium text-zinc-200">
+                          <span class="truncate">{preferredLabel}</span>
+                        </span>
+                      {/if}
+                    </div>
+
+                    {#if canManage}
+                      <div
+                        role="group"
+                        aria-label={t('targets.candidateAria')}
+                        aria-busy={settingCandidate}
+                        class={`flex flex-wrap gap-1.5 transition-opacity ${settingCandidate ? 'opacity-70' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          disabled={settingCandidate}
+                          aria-pressed={preferredId === null}
+                          onclick={() => handleSelectCandidate(relay, null)}
+                          class={`inline-flex min-h-[34px] max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed max-sm:min-h-[38px] ${
+                            preferredId === null
+                              ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-100'
+                              : 'border-white/10 bg-zinc-900/80 text-zinc-300 hover:border-white/22 hover:bg-zinc-800 hover:text-zinc-100'
+                          }`}
+                        >
+                          <span class="truncate">{t('targets.candidateAuto')}</span>
+                        </button>
+
+                        {#each visibleKeys as k (k.id)}
+                          {const selected = $derived(preferredId === k.id)}
+                          {const kLive = $derived(isKeyLive(k))}
+                          <button
+                            type="button"
+                            disabled={settingCandidate}
+                            aria-pressed={selected}
+                            onclick={() => handleSelectCandidate(relay, k.id)}
+                            class={`inline-flex min-h-[34px] max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed max-sm:min-h-[38px] ${
+                              selected
+                                ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-100'
+                                : 'border-white/10 bg-zinc-900/80 text-zinc-300 hover:border-white/22 hover:bg-zinc-800 hover:text-zinc-100'
+                            }`}
+                          >
+                            <span
+                              class={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                kLive ? 'bg-emerald-400' : 'bg-zinc-500'
+                              }`}
+                              aria-hidden="true"
+                            ></span>
+                            <span class="truncate">{formatKeyLabel(k)}</span>
+                          </button>
+                        {/each}
+
+                        {#if unknownPreferredId !== null}
+                          <span
+                            title={t('targets.hiddenKeysTooltip')}
+                            class="inline-flex min-h-[34px] max-w-full items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-2.5 text-xs font-medium text-emerald-100 max-sm:min-h-[38px]"
+                          >
+                            <Icon name="lock" size={11} class="shrink-0 text-emerald-300" />
+                            <span class="truncate">
+                              {t('targets.candidateUnknownKey', { id: unknownPreferredId })}
+                            </span>
+                          </span>
+                        {/if}
+                      </div>
+                    {/if}
+
+                    <p class="text-[11px] leading-relaxed text-zinc-400">
+                      {t('targets.candidateHint')}
+                    </p>
+                  </div>
+                {/if}
               {/if}
             </div>
 
@@ -1596,7 +1786,8 @@
                 {#if canManage && (hasVisibleLive || relay.state === 'error') && relay.stream_secret !== '' && relay.state !== 'awaiting_secret'}
                   <button
                     type="button"
-                    disabled={restarting || !relay.is_enabled}
+                    disabled={restarting || !relay.is_enabled || relay.state === 'standby'}
+                    title={relay.state === 'standby' ? t('streams.standbyRestartTooltip') : undefined}
                     onclick={() => handleRestartRelay(relay)}
                     class="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800 px-3 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px] max-sm:w-full"
                   >

@@ -29,7 +29,7 @@
 **WebUI 與管理**
 
 - **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）、稽核紀錄（管理員）、告警通知（管理員）與帳號管理（管理員）。
-- **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。
+- **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；多把套用的金鑰同時開播時，同一個目標一次只會由一把金鑰推送（其餘顯示「候補待命」），可在 WebUI 指定「候選金鑰」並隨時熱切換；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。
 - **HTTP-FLV 即時預覽與即時統計**：透過 `mpegts.js` 直接在瀏覽器看直播畫面，並以 WebSocket 每秒更新頻寬、推流與各轉推目標狀態。
 - **Passkey 登入與權限區隔**：內建 JWT + HttpOnly Cookie、bcrypt 雜湊、Admin／User 角色管理，以及 Passkey（WebAuthn，用指紋、Face ID 或硬體金鑰免密碼登入）。推流金鑰可隨時重新生成（格式為 `sk_` 加 24 位小寫十六進位字元）。
 - **存取日誌與延遲統計（管理員）**：記錄最近的 API、靜態資源、HTTP-FLV 與 WebSocket 請求（記憶體保留最近 500 筆，重啟清空），並計算近 5 分鐘 API 延遲的 p50／p95／p99；推流金鑰與 `?token=` 會自動遮罩。
@@ -94,7 +94,7 @@
 
 - **推流金鑰（Stream Key）**：填進 OBS「串流金鑰」的那串密碼，決定誰能推流進這台伺服器。
 - **轉推目標（Relay Target）**：要轉發出去的目的地，包含平台、伺服器網址與串流碼。
-- **套用**：一個轉推目標可以同時套用到多把推流金鑰，共用同一份設定與串流碼（例如主用與備用 OBS 金鑰推到同一個頻道）。從某把金鑰移除時，只會取消這把金鑰的套用，目標本身會保留下來，其他金鑰也不受影響。
+- **套用**：一個轉推目標可以同時套用到多把推流金鑰，共用同一份設定與串流碼（例如主用與備用 OBS 金鑰推到同一個頻道）。多把套用的金鑰同時開播時，同一個目標同一時間只會由一把金鑰推送，避免兩條連線搶同一個平台串流；可在「轉推目標」頁設定候選金鑰（或於「活躍串流」頁即時切換），細節見下方「共享轉推目標與候選金鑰」。從某把金鑰移除時，只會取消這把金鑰的套用，目標本身會保留下來，其他金鑰也不受影響。
 - **一次性串流**：適合 Facebook 這類每次開播都會發新串流碼的平台。勾選後建立目標時可以先留空串流碼，等開播前或直播中再填入，直播結束後伺服器會自動清除這次用過的串流碼，避免下次誤推到舊場次。
 
 ## 支援的編碼（Codec）與 Enhanced RTMP
@@ -285,6 +285,19 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 </details>
 
 <details>
+<summary>共享轉推目標與候選金鑰（多把金鑰同時開播）</summary>
+
+- 同一個轉推目標可以套用到多把推流金鑰；**同一個目標同一時間只會建立一條轉推連線**，不會因為兩把金鑰一起開播而同時推兩份到同一個平台串流。
+- 候選順序：① 若目標設定了「候選金鑰」且該金鑰正在直播（目標已啟用且已有串流碼）→ 由候選金鑰推送；② 否則剛結束推送的原金鑰若在 15 秒內重新開播（例如同把金鑰重新推流、舊連線先收尾）→ 由它取回；③ 否則目前正在推送的金鑰若仍符合條件就維持不變；④ 否則由**最早開播**的那把金鑰推送。
+- 其他同樣在直播、也套用此目標的金鑰會顯示狀態 `standby`（候補待命），不建立對外連線、不計流量，也不影響它們推往其他未被佔用的目標。
+- 正在推送的金鑰結束（或目標被停用、串流碼被清除、金鑰取消套用）時，會自動改由下一把符合條件的直播金鑰接手；接手的新連線一定等舊推送連線關閉後才建立。會影響多把直播金鑰的目標變更（停用／編輯／刪除／改綁定／換候選／匯入設定）會一次套用到所有相關金鑰後才重新選出推手，不會拿舊設定誤推。
+- 在「轉推目標」頁的目標卡片（或「活躍串流」頁的待命卡片）可選取候選金鑰，**直播中切換會立即熱切換**：舊的推送連線關閉、新的連線建立，不會中斷 OBS 推流。選取「自動」則清除候選設定，目前推送中的金鑰會維持到結束，之後再由最早開播者接手。
+- 候選金鑰被取消套用或刪除時，候選設定會自動清除；設定變更會記錄為 `relay.select_key` 稽核事件，設定匯出／匯入也會包含 `candidate_stream_key`。
+- 等待一次性串流碼（`awaiting_secret`）的目標不會啟動任何推送，也不會進入候補狀態。
+
+</details>
+
+<details>
 <summary>一次性串流細節</summary>
 
 - 勾選一次性串流的目標，建立時可以不填串流碼，此時狀態為 `awaiting_secret`，不會啟動轉推 worker。
@@ -320,10 +333,10 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 <details>
 <summary>稽核紀錄與設定匯出／匯入</summary>
 
-- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.toggle`／`relay.restart`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
+- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.toggle`／`relay.restart`／`relay.select_key`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
 - 只有管理員可查詢 `GET /api/v1/audit-logs`；篩選條件（`q`、`actor`、`action`、`target_type`、`result`）與 `limit`（1–200）／`offset` 分頁見 [`docs/API.md`](docs/API.md)。留存量由 `AUDIT_LOG_RETENTION_DAYS` 與 `AUDIT_LOG_MAX_ENTRIES` 控制，兩者皆為 `0` 時不自動清理。
 - Detail 只記錄白名單欄位（例如 `fields`、`kind`、`enabled`、`added`／`updated`／`skipped` 統計），`password`、`secret`、`token`、`stream_key`、`url`、`hash` 等敏感鍵與其值會被剝除；推流金鑰、轉推串流碼、Webhook URL／密鑰／Bot Token 與密碼雜湊不會出現在稽核紀錄、匯出檔或錯誤訊息中。
-- 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`relays.rtmp_url_userinfo`、`relays.rtmp_url_query`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示；`rtmp_url` 只輸出不含帳密的基準網址（若原本網址夾帶 userinfo／query token 會被剝除）。
+- 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`relays.rtmp_url_userinfo`、`relays.rtmp_url_query`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示；`rtmp_url` 只輸出不含帳密的基準網址（若原本網址夾帶 userinfo／query token 會被剝除）。設定過候選金鑰的轉推目標會以 `candidate_stream_key`（擁有者＋app 名稱＋金鑰標題）一併匯出。
 - 匯入（`POST /api/v1/config/import`，上限 1 MiB、拒絕未知欄位）比對身分：使用者以 `username`、推流金鑰與轉推目標以擁有者＋app／平台＋名稱、Webhook 以名稱、綁定以兩端參照。既有使用者一律跳過（不覆寫密碼或角色）；新建使用者沒有可用密碼，需由管理員重設。新建推流金鑰會自動產生新的 `sk_` 密鑰；更新既有金鑰只調整啟用與錄影旗標，不覆寫原密鑰。檔案內重複的推流金鑰／轉推目標／Webhook 身分（或資料庫已有多筆相符）會跳過並警告，因此含重複身分的正常匯出檔仍可安全重匯。轉推網址若原本夾帶 userinfo／query，匯入相同基準網址時會保留原值；網址變更時會清除並警告。
 - 新轉推目標與 Webhook 因未匯出秘密而強制以停用狀態建立並附警告（一次性轉推目標可保持啟用）；既有目標有秘密時保留原值、只更新名稱／網址／旗標。同名但種類不同的 Webhook、或資料庫中已有多筆相符項目會被跳過並警告；匯入不會刪除匯出檔未列出的既有資料。dry-run 不寫入也不記稽核，正式套用會記一筆 `config.import`。
 
@@ -374,7 +387,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 
 - **協定與串流引擎**：AMF0 編解碼、Chunk Stream 分段與重組、握手、時間戳處理、`CertReloader` 憑證熱載入與併發、Hub 非阻塞轉發與 GOP Cache、重複推流踢舊連線、轉推佇列丟幀策略、HTTP-FLV 封裝。
 - **本地雙埠模擬轉推**：主推流同步轉推到兩個模擬平台，驗證單一平台斷線後自動重連並補發 Sequence Headers（不影響主推流與另一平台），以及直播中熱新增、熱停用與強制重連。
-- **認證、API 與設定**：JWT／bcrypt／RBAC、Passkey 完整流程（註冊、登入、防重放、限流、上限、RP ID）、帳號停用踢流、推流金鑰與轉推權限／密鑰遮罩、一次性串流與多金鑰共用清除規則、存取日誌與遮罩、WebSocket 統計與使用者過濾、RTMPS 啟用時自動停用明文 RTMP 的設定判斷。
+- **認證、API 與設定**：JWT／bcrypt／RBAC、Passkey 完整流程（註冊、登入、防重放、限流、上限、RP ID）、帳號停用踢流、推流金鑰與轉推權限／密鑰遮罩、一次性串流與多金鑰共用清除規則、共享轉推目標的單一推送仲裁（候選金鑰設定／熱切換、先開播優先、自動接手、待命狀態、匯入匯出候選參照）、存取日誌與遮罩、WebSocket 統計與使用者過濾、RTMPS 啟用時自動停用明文 RTMP 的設定判斷。
 - **告警與轉推錯誤處理**：Generic／Discord／Telegram 格式與 HMAC 簽章、冷卻與佇列滿載丟棄、SSRF 位址檢查、測試通知、告警事件組裝與去重、非預期斷線與主動停止的區分、停滯監控與恢復、永久性錯誤立即停止、重試上限與一次性串流提示、錯誤訊息敏感資料去除、Webhook CRUD API 與遮罩。
 - **斷線緩衝（Grace Period）**：Hub 狀態機（live／reconnecting／結束）、時限內重連接回同一工作階段且不重建轉推 worker、時間戳不倒退（轉推跨 epoch 單調遞增、HTTP-FLV 於 epoch 切換時正常結束讓播放器重連）、重連時更新推流來源位址與標題、超過時限關閉訂閱與轉推並清除一次性串流碼、緩衝期間踢流立即原子收尾（含伺服器關閉時一併收尾緩衝串流並拒絕晚到的推流）、重連與踢流競態不會留下殭屍推流、停滯監控不誤報。
 - **操作稽核與設定備份**：稽核紀錄寫入與篩選分頁、各類變更操作的 action／失敗狀態碼、敏感值遮罩、留存筆數與天數清理、設定匯出不含任何秘密與 `omitted_fields`、匯入 dry-run 與正式套用、冪等重匯、使用者／金鑰／轉推／Webhook 規則與警告、SSRF 與欄位驗證、1 MiB 上限、schema 版本與未知欄位拒絕。

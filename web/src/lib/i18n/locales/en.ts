@@ -124,6 +124,9 @@ export const en: Record<MessageKey, string> = {
   'relayState.offline.desc': 'Enabled, waiting for source stream',
   'relayState.awaiting_secret.label': 'Awaiting secret',
   'relayState.awaiting_secret.desc': 'One-time stream: set a stream secret for this broadcast',
+  'relayState.standby.label': 'Standby',
+  'relayState.standby.desc':
+    'Shared target is currently pushed by another live key; switch the candidate key to push from this key',
 
   // Passkey / WebAuthn errors
   'webauthn.registrationCredentialMissing':
@@ -343,6 +346,14 @@ export const en: Record<MessageKey, string> = {
     'No stream secret is set for this broadcast. Set it in Relay Targets to start relaying.',
   'streams.awaitingSecretOther':
     'No stream secret is set. The target owner must set it before relaying can start.',
+  'streams.standbyHint':
+    'Shared target is currently pushed by "{key}"; this key is on standby and will not duplicate the stream.',
+  'streams.standbyHintUnknownKey':
+    'Shared target is currently pushed by another live key; this key is on standby and will not duplicate the stream.',
+  'streams.switchToThisKey': 'Switch to this key',
+  'streams.switchCandidateSuccess': 'Switched: "{key}" is now pushing the shared target',
+  'streams.switchCandidateFailed': 'Failed to switch candidate key.',
+  'streams.standbyRestartTooltip': 'A standby key has no active relay connection to reconnect',
   'streams.toggleAria': 'Toggle relay "{name}"',
   'streams.relayOn': 'Relay on',
   'streams.forceReconnect': 'Force reconnect',
@@ -423,6 +434,13 @@ export const en: Record<MessageKey, string> = {
   'targets.hiddenKeysTooltip':
     'Applied to another user’s stream key that you do not have permission to view',
   'targets.hiddenKeysSrOnly': ' (owned by another user; details hidden)',
+  'targets.candidateLabel': 'Candidate key',
+  'targets.candidateAuto': 'Automatic',
+  'targets.candidateHint':
+    'A shared target is pushed by only one live key at a time. When live, the candidate key takes priority; switching takes effect immediately without interrupting ingest. Without a candidate, the current pusher keeps the target until it ends, then the earliest-started live key takes over.',
+  'targets.candidateAria': 'Choose the candidate key for this shared relay target',
+  'targets.standbyBadge': 'Standby',
+  'targets.candidateUnknownKey': 'Other key (#{id})',
   'targets.outBitrate': 'Out bitrate',
   'targets.dropped': 'Dropped',
   'targets.reconnects': 'Reconnects',
@@ -482,6 +500,9 @@ export const en: Record<MessageKey, string> = {
   'targets.toastRestarted': 'Forced reconnect for "{name}"',
   'targets.toastRestartSkipped': '"{name}" is offline or disabled; reconnect skipped.',
   'targets.toastRestartFailed': 'Failed to force reconnect.',
+  'targets.toastCandidateSet': 'Set "{key}" as candidate key',
+  'targets.toastCandidateCleared': 'Switched candidate key to automatic',
+  'targets.toastCandidateFailed': 'Failed to update candidate key.',
   'targets.toastRelayDeleted': 'Deleted relay target "{name}"',
   'targets.toastDeleteRelayFailed': 'Failed to delete relay target.',
   'targets.errLoadFreshBinding':
