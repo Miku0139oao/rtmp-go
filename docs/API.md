@@ -246,28 +246,53 @@ from the runtime owner. Edits that change a shared target for several live keys
 every affected session in one election pass, so a key is never elected against
 another live key's stale view of the target.
 
-**Three levels of relay switches.** `is_enabled` on the target is the **global
-master switch**: when off, no bound key relays to it (it reports `disabled`).
-Each binding additionally has a **persistent per-key switch**
-(`stream_key_relays.is_enabled`, exposed as `bindings[].is_enabled` and, on
-per-key views, `binding_enabled`): turning it off stops that stream key from
-relaying to the target by default while other bound keys keep relaying. While a
-stream key is live, a **temporary per-broadcast override** (`live_override`,
-set/cleared via the live endpoint below) can force the target on or off for
-that broadcast only, superseding the persistent per-key switch in either
-direction without changing it; it is in-memory, carried over to a replacement
-publish of the same key, and disappears when the broadcast ends (the next
-broadcast follows the persistent switch again) or when the binding is removed
-(unbind, binding-set update, target deletion). A persisted per-key switch that
-is off therefore still lets a live broadcast opt in temporarily, and a
-persisted on switch can be muted for a single broadcast. The global master
-switch always wins over both. A key is eligible to publish to a target only
-when the target is globally enabled, has a secret and its effective per-key
-switch (override if set, else the persistent binding switch) is on; candidate,
-reclaim, sticky-owner and first-live rules then choose the single owner among
-eligible live keys, and the other eligible live keys are `standby`. Switching a
-key off (persistently or via its live override) while it owns the target
-promotes the next eligible key immediately.
+**Relay switches: global, persistent per-key, and temporary per-broadcast.**
+`is_enabled` on the target is the **global master switch**: when off, no bound
+key relays to it (it reports `disabled`). Each binding additionally has a
+**persistent per-key switch** (`stream_key_relays.is_enabled`, exposed as
+`bindings[].is_enabled` and, on per-key views, `binding_enabled`): turning it
+off stops that stream key from relaying to the target by default while other
+bound keys keep relaying. On top of the persistent default a broadcast can
+carry a **temporary override** that supersedes the persistent per-key switch in
+either direction without changing it:
+
+- `live_override` (**while the key is live**): an in-memory switch on the live
+  relay session, set/cleared via `PUT /api/v1/stream-keys/{id}/relays/{relayID}/live`
+  or in bulk via the broadcast plan endpoint below. It applies immediately,
+  is carried over to a replacement publish of the same key, and disappears when
+  the broadcast ends (the next broadcast follows the persistent switch again)
+  or when the binding is removed.
+- `pending_override` (**while the key is offline**): a stored scheduled switch
+  (`stream_key_relay_plans`, schema v11) set via the broadcast plan endpoint
+  below. It applies to exactly one upcoming broadcast: the ingest lifecycle
+  reads the plan atomically when a publish starts, merges it into the new
+  session's overrides before the first election (so the target never connects
+  against the plan), and deletes the key's plan rows once the broadcast has
+  started (if loading the plan or the target list fails transiently, the rows
+  are kept for the next broadcast instead of being discarded). A live override
+  carried over from a replacement publish wins over a
+  scheduled plan for the same target. Plan rows are removed automatically when
+  the binding is removed (unbind, binding-set update, target deletion, key or
+  target deletion) and when the persistent default is switched to the value a
+  plan row already forces.
+
+Broadcast plan requests (`PUT /api/v1/stream-keys/{id}/broadcast-plan`) are
+normalized so an override only exists when it differs from the persistent
+default: a choice that equals the resulting default clears any existing live
+override or pending plan row instead of keeping a redundant one, and switching
+the persistent default to the value a pending plan already forces removes that
+redundant row. (The standalone live endpoint stores its value as requested; a
+live override equal to the default is simply redundant.) A persisted
+per-key switch that is off therefore still lets a broadcast opt in temporarily,
+and a persisted on switch can be muted for a single broadcast. The global
+master switch always wins over both. A key is eligible to publish to a target
+only when the target is globally enabled, has a secret and its effective
+per-key switch (live override if set, else the persistent binding switch while
+live; pending override if set, else the persistent binding switch while
+offline) is on; candidate, reclaim, sticky-owner and first-live rules then
+choose the single owner among eligible live keys, and the other eligible live
+keys are `standby`. Switching a key off (persistently or via its live override)
+while it owns the target promotes the next eligible key immediately.
 
 `Relay` (flattened with live runtime state):
 
@@ -297,6 +322,11 @@ promotes the next eligible key immediately.
   create / update / toggle response. The full value is only returned by
   `GET /api/v1/relays/{id}/secret`. When the stored secret is empty (a
   one-time target waiting for its next key) the field is `""`.
+A live per-key view carries `live_override` only; an offline per-key view with
+a scheduled choice carries `pending_override` only (for example
+`"binding_enabled": true, "pending_override": false, "state": "disabled"`). The
+two fields are mutually exclusive and never appear together.
+
 - `bound_stream_key_ids`: ids of every stream key the target is currently bound
   to, sorted ascending (`[]` when bound to none; the library can contain
   unbound targets after unbinding them from all keys).
@@ -308,6 +338,13 @@ promotes the next eligible key immediately.
 - `live_override`: **per-key views only** — the temporary per-broadcast switch
   set on that key's live session (`true` forced on, `false` forced off).
   Omitted when no override is set (follow the persistent per-key switch).
+- `pending_override`: **offline per-key views only** — the scheduled
+  next-broadcast switch stored for that key (`true` forced on, `false` forced
+  off). Omitted when nothing is scheduled, and on live views (a live key uses
+  `live_override`) and target-level views. Present on
+  `GET /api/v1/stream-keys/{id}/relays`, `PUT /api/v1/stream-keys/{id}/broadcast-plan`
+  and per-key relay responses while the key is offline; on live keys the
+  stored plan is not reported because it was already consumed at publish start.
 - `active_stream_key_id`: id of the live stream key currently elected to
   publish to this target, or `null` when no bound key is live (or the target is
   disabled / awaiting a one-time secret). Shared targets publish from at most
@@ -338,10 +375,12 @@ promotes the next eligible key immediately.
   `last_error` is sanitized and never contains the target's stream secret or
   the normalized stream name/query built from it.
   `offline` = enabled target with no relevant live stream (per-key: the key's
-  effective per-key switch is on and the key is offline; target-level: no bound
-  stream is live); `disabled` = the target is globally disabled, or a per-key
+  effective per-key switch — pending override if scheduled, else persistent
+  binding — is on and the key is offline; target-level: no bound stream is
+  live); `disabled` = the target is globally disabled, or a per-key
   view whose effective per-key switch is off (persistent binding off without a
-  live override, or live override off) whether or not the key is live, or a
+  live/pending override, or live override off, or pending override off) whether
+  or not the key is live, or a
   target-level view of a globally enabled target whose live bound keys are all
   switched off (a live key switched off while another bound key still relays
   the target also reports `disabled`); `awaiting_secret` = enabled one-time
@@ -356,9 +395,10 @@ promotes the next eligible key immediately.
   exists its state (`connecting`, `connected`, `reconnecting`, `error`) and
   counters are reported as-is.
   Per-key responses (`GET /stream-keys/{id}/relays`, create/bind on a key, live
-  `streams[].relays`) report `state` for that key's session (including
-  `standby` and per-key `disabled`) and carry `binding_enabled` /
-  `live_override`. Target-level responses (`GET /relays`, update, toggle,
+  `streams[].relays`, broadcast plan) report `state` for that key's session
+  (including `standby` and per-key `disabled`) and carry `binding_enabled` plus
+  `live_override` (live key) or `pending_override` (offline key when a plan is
+  scheduled). Target-level responses (`GET /relays`, update, toggle,
   candidate, binding switch) merge the runtime from the active owner key,
   falling back to the first live bound key's non-standby, non-disabled runtime,
   then to `connecting` / `disabled` for live bound keys, and finally to
@@ -397,6 +437,7 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
 - `POST /api/v1/relays/{id}/toggle` — body optional `{ "enabled"?: bool }`; omitted toggles. This is the target's **global master switch**: it enables/disables the target for every bound key (hot switch; workers stop/start on all live bound keys). For a single key use the binding switch or live override endpoints below. → `200 { "relay": Relay }`
 - `PUT /api/v1/relays/{id}/stream-keys/{keyID}` — body `{ "enabled": bool }` (required); sets the **persistent per-key switch** of an existing binding without changing the target's global switch or other bindings. Caller must own the target and, for non-admins, the stream key (`404` otherwise; admins may toggle any bound key); unbound pair → `404`; invalid ids, malformed JSON, unknown fields or missing `enabled` → `400`; global-disabled targets stay disabled regardless. Hot-applies to every live bound key in one election pass (switching the owner off promotes a standby key, switching a standby key off just removes it from standby). Audited as `relay.binding_toggle` with `detail: { bound_key_id, enabled }`. → `200 { "relay": Relay }` (target-level state).
 - `PUT /api/v1/stream-keys/{id}/relays/{relayID}/live` — body `{ "enabled": bool | null }`; empty body, `{}`, an omitted field or `null` clears the override, `true`/`false` forces the target on/off for this broadcast only. Sets/clears the **temporary per-broadcast override** of the key's live session: it supersedes the persistent per-key switch in either direction without changing it, is carried over to a replacement publish of the same key, and disappears when the broadcast ends (the next broadcast follows the persistent switch) or when the binding is removed (unbind, binding-set update, target deletion). The target's global switch always wins while off. Caller must own both the stream key and the target, or be an admin (`404` otherwise); invalid ids, malformed JSON or unknown fields → `400`; unbound key → `404`; key not live → `409`. Applies immediately (switching the owner off promotes the next eligible live key; switching the candidate on preempts the owner). Audited as `relay.live_toggle` with `detail: { bound_key_id, enabled }` (`enabled` is `null` when cleared). → `200 { "relay": Relay }` (per-key state, including `binding_enabled`/`live_override`).
+- `PUT /api/v1/stream-keys/{id}/broadcast-plan` — one request used by the WebUI "建立本次直播" setup wizard to apply the per-target decisions for one stream key. Body `{ "targets": [{ "relay_id": number, "enabled": bool, "remember_default"?: bool }, ...] }` (`targets` required, may be `[]` → no-op success, max 100 entries, no duplicate `relay_id`, `enabled` required per entry, `remember_default` defaults to `false`; unknown fields → `400`). For each listed target the server first updates the persistent per-key switch when `remember_default` is `true`; the requested `enabled` value then becomes a **temporary override only when it differs from the resulting persistent default** (an equal value clears any existing override/pending row instead). When the key is **live** the choice is applied immediately as live overrides for the current broadcast and the shared-target election runs once (hot failover/promotion happens in the same pass); the temporary overrides are not written to `stream_key_relay_plans`, while any `remember_default: true` decisions still update the persistent per-key switches immediately (and clear redundant plan rows). If the broadcast ends between the liveness check and applying the live overrides, the temporary choices are stored as an offline plan for the next broadcast instead and the response reports `live: false`. When the key is **offline** the overrides are stored in `stream_key_relay_plans` for the next broadcast only and consumed/cleared when that broadcast starts (see the switch section above). Targets not listed are left untouched (e.g. globally disabled or other-owner targets are excluded by the WebUI and keep their stored state). Caller must own the stream key and each listed target, or be an admin (`404` otherwise); unknown key/target → `404`; a target not currently bound to the key → `404`; invalid body/id/duplicate/limit → `400`; storage errors → `500`. Audited as `stream_key.broadcast_plan` (target: the stream key id/title) with `detail: { live, defaults_updated, overrides, targets_total, targets: [{ relay_id, enabled, default, remember_default }], targets_truncated? }` — `targets` lists at most the first 32 entries (`targets_total` is the full number of listed targets and `targets_truncated` is `true` when more than 32 were listed); never the relay URL or secret. → `200 { "stream_key_id": number, "live": bool, "relays": [Relay] }` (per-key views: `pending_override` when offline and scheduled, `live_override` when live and overridden, plus the updated `binding_enabled`/`state`).
 - `PUT /api/v1/relays/{id}/candidate` — body `{ "stream_key_id": number | null }`; sets the shared target's candidate (preferred) stream key, or clears it with `null` (empty/omitted field also clears). The key must currently be bound to the target (`400` otherwise) and the caller must own the target or be an admin (`404` otherwise). Applies immediately to live streams: if the chosen key is live and eligible (its effective per-key switch on) the publish worker hot-switches to it at once; if it is offline nothing connects and the current owner, if any, is kept; a live but switched-off candidate takes over only once it becomes eligible. Audited as `relay.select_key` with `detail.candidate_key_id` (`0` when cleared). → `200 { "relay": Relay }` (target-level state).
 - `POST /api/v1/relays/{id}/restart` — force reconnect the active owner worker of this target (shared targets run one worker at a time; standby keys have no worker to restart) → `200 { "ok": true, "restarted": true|false }` (`false` when no bound key is live / target disabled / one-time target still `awaiting_secret`).
 
@@ -429,7 +470,9 @@ description instead of forwarding the packet;
 runtime state merged in (per-key: `standby` when another live key owns the
 target, `disabled` when the target is globally off or this key's effective
 per-key / live-override switch is off, `binding_enabled` for the persistent
-per-key switch, `live_override` when a temporary switch is set,
+per-key switch, `live_override` when a temporary switch is set (a scheduled
+`pending_override` was consumed at publish start and is never shown on a live
+stream),
 `active_stream_key_id` naming the owner, `preferred_stream_key_id` the stored
 candidate) and `bound_stream_key_ids` / `bindings` showing every key the target
 is bound to.

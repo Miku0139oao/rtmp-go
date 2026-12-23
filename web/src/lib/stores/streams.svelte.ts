@@ -56,6 +56,13 @@ class StreamsStore {
     });
   }
 
+  updateStreamRelays(streamKeyId: number, relays: Relay[]): void {
+    this.items = this.items.map((stream) => {
+      if (stream.stream_key_id !== streamKeyId) return stream;
+      return { ...stream, relays: relays.map((r) => ({ ...r })) };
+    });
+  }
+
   updateRelay(updated: Relay): void {
     const hasActiveOwner =
       typeof updated.active_stream_key_id === 'number' &&
@@ -98,6 +105,7 @@ class StreamsStore {
         } else {
           delete base.live_override;
         }
+        delete base.pending_override;
 
         if (!updated.is_enabled || !effectiveOn) {
           return {

@@ -1419,3 +1419,273 @@ INSERT INTO stream_key_relays (stream_key_id, relay_target_id) VALUES (1, 10), (
 		t.Fatalf("targets after migration switch-off = %+v err=%v", targets, err)
 	}
 }
+
+func TestRelayBroadcastPlanLifecycle(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k1, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-plan-1", "One", true, false)
+	k2, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-plan-2", "Two", true, false)
+	r1, err := d.CreateRelayTarget(ctx, &RelayTarget{UserID: u.ID, Platform: "youtube", Name: "One", RTMPURL: "rtmp://a.rtmp.youtube.com/live2", StreamSecret: "s1", IsEnabled: true})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget r1: %v", err)
+	}
+	r2, err := d.CreateRelayTarget(ctx, &RelayTarget{UserID: u.ID, Platform: "twitch", Name: "Two", RTMPURL: "rtmp://live.twitch.tv/app", StreamSecret: "s2", IsEnabled: true})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget r2: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, r1.ID); err != nil {
+		t.Fatalf("bind k1 r1: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, r2.ID); err != nil {
+		t.Fatalf("bind k1 r2: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k2.ID, r1.ID); err != nil {
+		t.Fatalf("bind k2 r1: %v", err)
+	}
+
+	// Empty plan is a no-op success.
+	if applied, err := d.ApplyRelayPlan(ctx, k1.ID, nil, false); err != nil || len(applied) != 0 {
+		t.Fatalf("empty plan = %+v err=%v", applied, err)
+	}
+
+	// Offline plan: r1 temporarily off (default stays on), r2 remembered on
+	// (default already on, so no override). Only r1 is scheduled.
+	applied, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: false, RememberDefault: false},
+		{RelayID: r2.ID, Enabled: true, RememberDefault: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("ApplyRelayPlan offline: %v", err)
+	}
+	if len(applied) != 2 {
+		t.Fatalf("applied = %+v", applied)
+	}
+	if a := applied[0]; !a.Default || a.DefaultChanged || a.Override == nil || *a.Override {
+		t.Fatalf("r1 applied = %+v, want default=true unchanged override=false", a)
+	}
+	if a := applied[1]; !a.Default || a.DefaultChanged || a.Override != nil {
+		t.Fatalf("r2 applied = %+v, want default=true unchanged override=nil", a)
+	}
+	plans, err := d.ListRelayPlanOverrides(ctx, k1.ID)
+	if err != nil || len(plans) != 1 || plans[r1.ID] {
+		t.Fatalf("plans after offline apply = %v err=%v, want {%d:false}", plans, err, r1.ID)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k2.ID); len(plans) != 0 {
+		t.Fatalf("k2 plans = %v, want empty", plans)
+	}
+
+	// Remembering the override as default makes the plan row redundant and
+	// clears it while flipping the persistent switch.
+	applied, err = d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: false, RememberDefault: true},
+	}, false)
+	if err != nil {
+		t.Fatalf("ApplyRelayPlan remember off: %v", err)
+	}
+	if a := applied[0]; a.Default || !a.DefaultChanged || a.Override != nil {
+		t.Fatalf("r1 remembered off = %+v", a)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 0 {
+		t.Fatalf("plans after remember = %v, want empty", plans)
+	}
+	targets, _ := d.ListRelayTargetsByStreamKey(ctx, k1.ID)
+	for _, tg := range targets {
+		if tg.ID == r1.ID && !tg.BindingDisabled {
+			t.Fatalf("r1 binding not disabled after remember: %+v", tg)
+		}
+	}
+
+	// A plan override on a persistently-off binding (temporary on), then the
+	// persistent switch is toggled to the value the plan already forces: the
+	// redundant plan row is dropped by SetRelayBindingEnabled.
+	applied, err = d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: true, RememberDefault: false},
+	}, true) // live apply never persists a plan
+	if err != nil {
+		t.Fatalf("ApplyRelayPlan live: %v", err)
+	}
+	if a := applied[0]; a.Override == nil || !*a.Override || a.Default {
+		t.Fatalf("live override on = %+v, want override=true default=false", a)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 0 {
+		t.Fatalf("live plan persisted rows: %v", plans)
+	}
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: true, RememberDefault: false},
+	}, false); err != nil {
+		t.Fatalf("schedule override on: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 1 || !plans[r1.ID] {
+		t.Fatalf("scheduled override on = %v", plans)
+	}
+	if err := d.SetRelayBindingEnabled(ctx, r1.ID, k1.ID, true); err != nil {
+		t.Fatalf("SetRelayBindingEnabled on: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 0 {
+		t.Fatalf("redundant plan kept after default flip: %v", plans)
+	}
+	// Toggling to a value different from the plan keeps the plan row.
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: false, RememberDefault: false},
+	}, false); err != nil {
+		t.Fatalf("schedule override off: %v", err)
+	}
+	if err := d.SetRelayBindingEnabled(ctx, r1.ID, k1.ID, true); err != nil {
+		t.Fatalf("SetRelayBindingEnabled same on: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 1 || plans[r1.ID] {
+		t.Fatalf("plan row after non-conflicting toggle = %v", plans)
+	}
+
+	// A plan containing an unbound target fails atomically: earlier entries are
+	// rolled back and no plan row is written.
+	if _, err := d.ApplyRelayPlan(ctx, k2.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: false, RememberDefault: true},
+		{RelayID: r2.ID, Enabled: false, RememberDefault: false},
+	}, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ApplyRelayPlan unbound err = %v, want ErrNotFound", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k2.ID); len(plans) != 0 {
+		t.Fatalf("partial plan committed: %v", plans)
+	}
+	byRelay, _ := d.ListRelayBindingsByRelay(ctx, r1.ID)
+	for _, b := range byRelay {
+		if b.StreamKeyID == k2.ID && !b.IsEnabled {
+			t.Fatalf("k2 default changed by failed plan: %+v", b)
+		}
+	}
+
+	// ClearRelayPlanOverrides removes every scheduled row of the key only.
+	if err := d.ClearRelayPlanOverrides(ctx, k1.ID); err != nil {
+		t.Fatalf("ClearRelayPlanOverrides: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 0 {
+		t.Fatalf("plans after clear = %v", plans)
+	}
+
+	// Unbinding cascades to the plan row; targets not listed keep their rows.
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: false}, {RelayID: r2.ID, Enabled: false},
+	}, false); err != nil {
+		t.Fatalf("schedule both: %v", err)
+	}
+	if err := d.UnbindRelayFromStreamKey(ctx, k1.ID, r1.ID); err != nil {
+		t.Fatalf("unbind k1 r1: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 1 || plans[r2.ID] {
+		t.Fatalf("plans after unbind r1 = %v, want only r2", plans)
+	}
+	if err := d.DeleteRelayTarget(ctx, r2.ID); err != nil {
+		t.Fatalf("DeleteRelayTarget r2: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 0 {
+		t.Fatalf("plans after relay delete = %v", plans)
+	}
+}
+
+func TestMigrationV10ToV11RelayPlans(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v10.db")
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 10`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'admin', 'h', 'admin', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled, record_enabled) VALUES
+  (1, 1, 'live', 'sk_one', 'One', 1, 1);
+INSERT INTO relay_targets (id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time) VALUES
+  (10, 1, 'youtube', 'Shared', 'rtmp://a.rtmp.youtube.com/live2', 'sec', 1, 0);
+INSERT INTO stream_key_relays (stream_key_id, relay_target_id, is_enabled) VALUES (1, 10, 1);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v10 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, len(migrations))
+	}
+	if plans, err := d.ListRelayPlanOverrides(ctx, 1); err != nil || len(plans) != 0 {
+		t.Fatalf("plans on migrated db = %v err=%v", plans, err)
+	}
+	if _, err := d.ApplyRelayPlan(ctx, 1, []RelayPlanEntry{{RelayID: 10, Enabled: false}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan after migration: %v", err)
+	}
+	plans, err := d.ListRelayPlanOverrides(ctx, 1)
+	if err != nil || len(plans) != 1 || plans[10] {
+		t.Fatalf("plans after apply = %v err=%v", plans, err)
+	}
+	// The composite foreign key targets the primary key of stream_key_relays
+	// and cascades on unbind.
+	if _, err := d.sql.Exec(`DELETE FROM stream_key_relays WHERE stream_key_id = 1 AND relay_target_id = 10`); err != nil {
+		t.Fatalf("delete binding: %v", err)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, 1); len(plans) != 0 {
+		t.Fatalf("plans after cascade = %v", plans)
+	}
+}
+
+func TestRelayPlanOverrideSnapshotRestore(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k1, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-snap-1", "One", true, false)
+	k2, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-snap-2", "Two", true, false)
+	relay, err := d.CreateRelayTarget(ctx, &RelayTarget{UserID: u.ID, Platform: "youtube", Name: "Snap", RTMPURL: "rtmp://a.rtmp.youtube.com/live2", StreamSecret: "s", IsEnabled: true})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if _, ok, err := d.GetRelayPlanOverride(ctx, k1.ID, relay.ID); err != nil || ok {
+		t.Fatalf("initial GetRelayPlanOverride = ok %v err %v, want none", ok, err)
+	}
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: relay.ID, Enabled: false}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan: %v", err)
+	}
+	if v, ok, err := d.GetRelayPlanOverride(ctx, k1.ID, relay.ID); err != nil || !ok || v {
+		t.Fatalf("GetRelayPlanOverride = (%v, %v, %v), want (false, true, nil)", v, ok, err)
+	}
+	// Switching the persistent default to the plan's value removes the redundant
+	// row; the snapshot helpers restore it for a config-import rollback.
+	if err := d.SetRelayBindingEnabled(ctx, relay.ID, k1.ID, false); err != nil {
+		t.Fatalf("SetRelayBindingEnabled: %v", err)
+	}
+	if _, ok, _ := d.GetRelayPlanOverride(ctx, k1.ID, relay.ID); ok {
+		t.Fatal("redundant plan row survived default switch")
+	}
+	if err := d.RestoreRelayPlanOverride(ctx, k1.ID, relay.ID, false); err != nil {
+		t.Fatalf("RestoreRelayPlanOverride: %v", err)
+	}
+	if v, ok, err := d.GetRelayPlanOverride(ctx, k1.ID, relay.ID); err != nil || !ok || v {
+		t.Fatalf("restored GetRelayPlanOverride = (%v, %v, %v), want (false, true, nil)", v, ok, err)
+	}
+	// The k2 binding is untouched by the restore.
+	if _, ok, _ := d.GetRelayPlanOverride(ctx, k2.ID, relay.ID); ok {
+		t.Fatal("plan override leaked into another key")
+	}
+}

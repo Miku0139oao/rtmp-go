@@ -117,12 +117,26 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 		if lc.shuttingDown.Load() {
 			return
 		}
-		lc.relays.StartStream(s, func() []rtmp.RelayTargetConfig {
+		// Scheduled next-broadcast overrides are consumed atomically with the
+		// session start (before the first election) and then cleared from the
+		// database so the plan applies to exactly one broadcast.
+		planCtx, planCancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
+		keyPlan, planErr := lc.db.ListRelayPlanOverrides(planCtx, s.Info().StreamKeyID)
+		planCancel()
+		planLoaded := planErr == nil
+		if planErr != nil {
+			lc.log("load relay plan for stream key %d: %v", s.Info().StreamKeyID, planErr)
+			keyPlan = nil
+		}
+		targetsLoaded := false
+		started := lc.relays.StartStreamWithPlan(s, func() []rtmp.RelayTargetConfig {
 			ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
 			defer cancel()
 			targets, err := lc.db.ListRelayTargetsByStreamKey(ctx, s.Info().StreamKeyID)
 			if err != nil {
 				lc.log("load relay targets for stream key %d: %v", s.Info().StreamKeyID, err)
+			} else {
+				targetsLoaded = true
 			}
 			cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
 			startSecrets := make(map[int64]string)
@@ -162,7 +176,18 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 			}
 			lc.startSecrets.Store(s, startSecrets)
 			return cfgs
-		})
+		}, keyPlan)
+		// Only consume the stored plan when it was actually loaded and the
+		// target list loaded too (otherwise setTargets would have dropped the
+		// merged overrides): a transient load error must leave the plan for the
+		// next broadcast rather than silently deleting it.
+		if started && planLoaded && targetsLoaded {
+			clearCtx, clearCancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
+			if err := lc.db.ClearRelayPlanOverrides(clearCtx, s.Info().StreamKeyID); err != nil {
+				lc.log("clear relay plan for stream key %d: %v", s.Info().StreamKeyID, err)
+			}
+			clearCancel()
+		}
 	}()
 	if lc.shuttingDown.Load() {
 		return

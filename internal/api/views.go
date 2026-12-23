@@ -52,13 +52,17 @@ type RelayBindingView struct {
 //
 // Per-key views (streams[].relays, GET /stream-keys/{id}/relays, relay
 // endpoints scoped to a stream key) also carry BindingEnabled — the persistent
-// per-key switch for that key — and LiveOverride, the temporary per-broadcast
-// switch set on that key's live session (omitted when none is set). A relay is
-// effectively on for a live broadcast when the override, if set, else the
-// binding switch is enabled; the target's IsEnabled master switch always wins.
-// Per-key views report state "disabled" when the target is globally disabled
-// or the binding switch/override turns the target off for that key, while other
-// bound keys may still be relaying it.
+// per-key switch for that key — and, while the key is live, LiveOverride, the
+// temporary per-broadcast switch set on that key's live session (omitted when
+// none is set). While the key is offline they carry PendingOverride, the
+// scheduled temporary switch for the next broadcast (omitted when none is set).
+// A relay is effectively on for a live broadcast when the live override, if
+// set, else the binding switch is enabled; for an offline key the pending
+// override, if set, else the binding switch predicts the next broadcast; the
+// target's IsEnabled master switch always wins. Per-key views report state
+// "disabled" when the target is globally disabled or the effective binding
+// switch turns the target off for that key, while other bound keys may still
+// be relaying it.
 type RelayView struct {
 	ID                   int64              `json:"id"`
 	UserID               int64              `json:"user_id"`
@@ -68,6 +72,7 @@ type RelayView struct {
 	PreferredStreamKeyID *int64             `json:"preferred_stream_key_id"`
 	BindingEnabled       *bool              `json:"binding_enabled,omitempty"`
 	LiveOverride         *bool              `json:"live_override,omitempty"`
+	PendingOverride      *bool              `json:"pending_override,omitempty"`
 	Platform             string             `json:"platform"`
 	Name                 string             `json:"name"`
 	RTMPURL              string             `json:"rtmp_url"`
@@ -156,8 +161,11 @@ type relayViewOpts struct {
 	// bindings lists every stream key bound to the target (ascending key id).
 	bindings []db.RelayBinding
 	// override is the live session's temporary per-broadcast switch for keyID
-	// (per-key views only); nil when none is set.
+	// (per-key live views only); nil when none is set.
 	override *bool
+	// pending is the scheduled next-broadcast override for keyID (per-key
+	// offline views only); nil when none is set.
+	pending *bool
 	// live reports whether the relevant key (per-key view) or any bound key
 	// (target-level view) is currently publishing.
 	live bool
@@ -220,9 +228,15 @@ func (rt *Router) makeRelayView(t db.RelayTarget, o relayViewOpts) RelayView {
 			ov := *o.override
 			v.LiveOverride = &ov
 		}
+		if o.pending != nil {
+			pv := *o.pending
+			v.PendingOverride = &pv
+		}
 		effectiveBinding = persistentEnabled
 		if o.override != nil {
 			effectiveBinding = *o.override
+		} else if o.pending != nil {
+			effectiveBinding = *o.pending
 		}
 	}
 	switch {
@@ -274,6 +288,13 @@ func (rt *Router) relayViewsForKeyCtx(ctx context.Context, keyID int64, live boo
 		return nil, err
 	}
 	overrides := rt.relays.LiveOverrides(keyID)
+	var plans map[int64]bool
+	if !live {
+		plans, err = rt.db.ListRelayPlanOverrides(ctx, keyID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	byID := make(map[int64]rtmp.RelayRuntime, len(runtimes))
 	for _, rr := range runtimes {
 		byID[rr.TargetID] = rr
@@ -285,18 +306,22 @@ func (rt *Router) relayViewsForKeyCtx(ctx context.Context, keyID int64, live boo
 			cp := rr
 			ptr = &cp
 		}
-		var override *bool
+		var override, pending *bool
 		if live {
 			if v, ok := overrides[t.ID]; ok {
 				cp := v
 				override = &cp
 			}
+		} else if v, ok := plans[t.ID]; ok {
+			cp := v
+			pending = &cp
 		}
 		kbps, _ := rt.stats.Relay(keyID, t.ID)
 		out = append(out, rt.makeRelayView(t, relayViewOpts{
 			keyID:       keyID,
 			bindings:    states[t.ID],
 			override:    override,
+			pending:     pending,
 			live:        live,
 			runtime:     ptr,
 			bitrateKbps: kbps,
@@ -310,7 +335,7 @@ func (rt *Router) relayViewsForKeyCtx(ctx context.Context, keyID int64, live boo
 func (rt *Router) relayViewForKey(ctx context.Context, keyID int64, t *db.RelayTarget) RelayView {
 	live := rt.hub.FindByStreamKeyID(keyID) != nil
 	var ptr *rtmp.RelayRuntime
-	var override *bool
+	var override, pending *bool
 	if live {
 		for _, rr := range rt.relays.Snapshot(keyID) {
 			if rr.TargetID == t.ID {
@@ -323,6 +348,13 @@ func (rt *Router) relayViewForKey(ctx context.Context, keyID int64, t *db.RelayT
 			cp := v
 			override = &cp
 		}
+	} else if plans, err := rt.db.ListRelayPlanOverrides(ctx, keyID); err == nil {
+		if v, ok := plans[t.ID]; ok {
+			cp := v
+			pending = &cp
+		}
+	} else {
+		log.Printf("api: relay plan for stream key %d: %v", keyID, err)
 	}
 	bindings, err := rt.db.ListRelayBindingsByRelay(ctx, t.ID)
 	if err != nil {
@@ -334,6 +366,7 @@ func (rt *Router) relayViewForKey(ctx context.Context, keyID int64, t *db.RelayT
 		keyID:       keyID,
 		bindings:    bindings,
 		override:    override,
+		pending:     pending,
 		live:        live,
 		runtime:     ptr,
 		bitrateKbps: kbps,

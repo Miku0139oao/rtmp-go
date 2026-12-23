@@ -221,13 +221,24 @@ func NewRelayManager(hub *Hub, opts RelayManagerOptions) *RelayManager {
 // Loading inside the lock guarantees a concurrent SyncTargets either observes
 // the new session or is reflected in the loaded list.
 func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTargetConfig) {
+	m.StartStreamWithPlan(stream, loadTargets, nil)
+}
+
+// StartStreamWithPlan is StartStream with a scheduled next-broadcast override
+// plan (relay target id -> forced switch). The plan is merged into the new
+// session's overrides before the first election so a target cannot publish
+// against the plan and then be stopped; live overrides carried over from a
+// replacement session win over the plan for the same target. It reports
+// whether the session was actually installed (false when the stream was stale
+// or resumed an existing session).
+func (m *RelayManager) StartStreamWithPlan(stream *Stream, loadTargets func() []RelayTargetConfig, plan map[int64]bool) bool {
 	if stream == nil {
-		return
+		return false
 	}
 	keyID := stream.Info().StreamKeyID
 	sub, err := m.hub.Subscribe(stream, "relay", sessionSubBuffer)
 	if err != nil {
-		return
+		return false
 	}
 	sess := &relaySession{
 		mgr:         m,
@@ -247,7 +258,7 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 	if cur := m.hub.Get(stream.Info().App, stream.Info().StreamKey); cur != stream {
 		m.mu.Unlock()
 		sub.Close()
-		return
+		return false
 	}
 	old := m.sessions[keyID]
 	if old != nil && old.stream == stream {
@@ -255,12 +266,12 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 		// session and workers were kept alive, so leave them untouched.
 		m.mu.Unlock()
 		sub.Close()
-		return
+		return false
 	}
 	if old != nil && old.stream != stream && old.stream.ID > stream.ID {
 		m.mu.Unlock()
 		sub.Close()
-		return
+		return false
 	}
 	m.sessions[keyID] = sess
 	affected := make(map[int64]struct{})
@@ -294,6 +305,13 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 			}
 		}
 	}
+	// Scheduled next-broadcast overrides apply to this new broadcast; live
+	// overrides carried over above win if both somehow exist.
+	for id, v := range plan {
+		if _, exists := sess.overrides[id]; !exists {
+			sess.overrides[id] = v
+		}
+	}
 	var targets []RelayTargetConfig
 	if loadTargets != nil {
 		targets = loadTargets()
@@ -313,6 +331,7 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 	m.mu.Unlock()
 
 	go sess.dispatch()
+	return true
 }
 
 // SyncTargets reconciles the running session for streamKeyID with the latest
@@ -415,6 +434,52 @@ func (m *RelayManager) SetLiveOverride(streamKeyID, targetID int64, enabled *boo
 	}
 	sess.mu.Unlock()
 	m.reconcileTargetLocked(targetID)
+	return true
+}
+
+// HasSession reports whether streamKeyID currently has an active relay
+// session (a live broadcast whose relays are managed by this manager).
+func (m *RelayManager) HasSession(streamKeyID int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return !sess.stopped
+}
+
+// SetLiveOverrides replaces the temporary switches of several targets on
+// streamKeyID's live session in one step without reconciling (the caller
+// follows with a batch sync so all affected targets are re-elected once). A
+// nil value clears the override for that target. It returns false when
+// streamKeyID has no live session or any target is not bound to it.
+func (m *RelayManager) SetLiveOverrides(streamKeyID int64, overrides map[int64]*bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.stopped {
+		return false
+	}
+	for id := range overrides {
+		if _, bound := sess.targets[id]; !bound {
+			return false
+		}
+	}
+	for id, v := range overrides {
+		if v == nil {
+			delete(sess.overrides, id)
+		} else {
+			sess.overrides[id] = *v
+		}
+	}
 	return true
 }
 

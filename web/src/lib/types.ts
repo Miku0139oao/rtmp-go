@@ -149,6 +149,7 @@ export interface Relay {
   bindings?: RelayBinding[];
   binding_enabled?: boolean;
   live_override?: boolean;
+  pending_override?: boolean;
   active_stream_key_id?: number | null;
   preferred_stream_key_id?: number | null;
   platform: Platform;
@@ -167,6 +168,18 @@ export interface Relay {
   bytes_sent: number;
   bitrate_kbps: number;
   queue_len: number;
+}
+
+export interface BroadcastPlanTarget {
+  relay_id: number;
+  enabled: boolean;
+  remember_default?: boolean;
+}
+
+export interface BroadcastPlanResponse {
+  stream_key_id: number;
+  live: boolean;
+  relays: Relay[];
 }
 
 export type WebhookKind = 'generic' | 'discord' | 'telegram';
@@ -340,6 +353,7 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'stream_key.update',
   'stream_key.regenerate',
   'stream_key.delete',
+  'stream_key.broadcast_plan',
   'relay.create',
   'relay.update',
   'relay.delete',

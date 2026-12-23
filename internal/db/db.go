@@ -213,6 +213,21 @@ ALTER TABLE relay_targets ADD COLUMN preferred_stream_key_id INTEGER REFERENCES 
 	`
 ALTER TABLE stream_key_relays ADD COLUMN is_enabled BOOLEAN NOT NULL DEFAULT 1;
 `,
+	// v11: scheduled per-broadcast relay plan overrides. A row overrides the
+	// persistent per-key switch for exactly one upcoming broadcast of a stream
+	// key; it is consumed when that broadcast starts (the lifecycle deletes the
+	// rows after starting the relay session). Rows follow the binding: removing
+	// a binding (unbind, key or relay deletion) cascades.
+	`
+CREATE TABLE stream_key_relay_plans (
+    stream_key_id   INTEGER NOT NULL,
+    relay_target_id INTEGER NOT NULL,
+    is_enabled      BOOLEAN NOT NULL,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (stream_key_id, relay_target_id),
+    FOREIGN KEY (stream_key_id, relay_target_id) REFERENCES stream_key_relays(stream_key_id, relay_target_id) ON DELETE CASCADE
+);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

@@ -1197,6 +1197,209 @@ func (rt *Router) handleSetRelayLiveOverride(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 
+// broadcastPlanTarget is one per-target choice in a broadcast-plan request.
+type broadcastPlanTarget struct {
+	RelayID         int64 `json:"relay_id"`
+	Enabled         *bool `json:"enabled"`
+	RememberDefault bool  `json:"remember_default"`
+}
+
+// handleApplyBroadcastPlan serves PUT /api/v1/stream-keys/{id}/broadcast-plan:
+// the setup wizard sends the whole per-key decision in one atomic request. For
+// each listed target the persistent per-key switch may be updated (remember
+// default) and the requested on/off choice becomes a temporary override only
+// when it differs from the resulting default: an immediate live override when
+// the key is broadcasting, otherwise a stored plan consumed by the next
+// broadcast. Targets that are not listed are left untouched.
+func (rt *Router) handleApplyBroadcastPlan(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	keyID, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	var req struct {
+		Targets []broadcastPlanTarget `json:"targets"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Targets == nil {
+		writeErr(w, http.StatusBadRequest, "targets is required")
+		return
+	}
+	if len(req.Targets) > 100 {
+		writeErr(w, http.StatusBadRequest, "too many targets (max 100)")
+		return
+	}
+	seen := make(map[int64]struct{}, len(req.Targets))
+	entries := make([]db.RelayPlanEntry, 0, len(req.Targets))
+	for _, t := range req.Targets {
+		if t.RelayID <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid relay_id")
+			return
+		}
+		if t.Enabled == nil {
+			writeErr(w, http.StatusBadRequest, "enabled is required for every target")
+			return
+		}
+		if _, dup := seen[t.RelayID]; dup {
+			writeErr(w, http.StatusBadRequest, "duplicate relay_id")
+			return
+		}
+		seen[t.RelayID] = struct{}{}
+		entries = append(entries, db.RelayPlanEntry{
+			RelayID:         t.RelayID,
+			Enabled:         *t.Enabled,
+			RememberDefault: t.RememberDefault,
+		})
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	key, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	// Every listed target must be owned by the caller (admins may manage any)
+	// and currently bound to this key.
+	for _, e := range entries {
+		if _, status, msg := rt.loadRelayOwned(r.Context(), caller, e.RelayID); status != 0 {
+			writeErr(w, status, msg)
+			return
+		}
+	}
+	boundSet := func() (map[int64]struct{}, error) {
+		targets, err := rt.db.ListRelayTargetsByStreamKey(r.Context(), keyID)
+		if err != nil {
+			return nil, err
+		}
+		set := make(map[int64]struct{}, len(targets))
+		for _, t := range targets {
+			set[t.ID] = struct{}{}
+		}
+		return set, nil
+	}
+	bound, err := boundSet()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay bindings")
+		return
+	}
+	for _, e := range entries {
+		if _, ok := bound[e.RelayID]; !ok {
+			writeErr(w, http.StatusNotFound, "relay is not bound to this stream key")
+			return
+		}
+	}
+	// Serialise with the ingest lifecycle: whether the key is live, the live
+	// overrides and the one-time plan consumption all happen under its stripe.
+	unlock := rt.lockStreamKey(keyID)
+	defer unlock()
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	if bound, err = boundSet(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay bindings")
+		return
+	}
+	for _, e := range entries {
+		if _, ok := bound[e.RelayID]; !ok {
+			writeErr(w, http.StatusNotFound, "relay is not bound to this stream key")
+			return
+		}
+	}
+	// The key counts as live only when the hub still holds its stream and the
+	// relay session is attached. A broadcast that is starting (hub stream
+	// registered, session not installed yet) is treated as offline: the plan is
+	// stored and consumed by its own onPublishStart, which takes the same key
+	// stripe. A broadcast that is ending (session still attached briefly after
+	// the hub stream is gone) is treated as offline so the plan applies to the
+	// next broadcast instead of a dying session.
+	live := rt.hub.FindByStreamKeyID(keyID) != nil && rt.relays.HasSession(keyID)
+	applied, err := rt.db.ApplyRelayPlan(r.Context(), keyID, entries, live)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay is not bound to this stream key")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to apply broadcast plan")
+		return
+	}
+	// Remember which persistent defaults changed in the first transaction so
+	// the audit stays truthful if the live session disappears below.
+	defaultsChanged := make(map[int64]bool, len(applied))
+	for _, a := range applied {
+		if a.DefaultChanged {
+			defaultsChanged[a.RelayID] = true
+		}
+	}
+	if live {
+		overrides := make(map[int64]*bool, len(applied))
+		for _, a := range applied {
+			overrides[a.RelayID] = a.Override
+		}
+		if !rt.relays.SetLiveOverrides(keyID, overrides) {
+			// The broadcast ended between the liveness check and the live
+			// override update. Re-apply the same choices as an offline plan so
+			// the temporary switches are kept for the next broadcast instead of
+			// being lost; remember_default decisions are already committed.
+			applied, err = rt.db.ApplyRelayPlan(r.Context(), keyID, entries, false)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "failed to store broadcast plan")
+				return
+			}
+			live = false
+		}
+	}
+	// One election pass so the new defaults/overrides and any owner promotion
+	// or preemption happen together without duplicate publishes.
+	rt.syncRelaysForKeys([]int64{keyID})
+	const auditTargetsLimit = 32
+	targetsDetail := make([]any, 0, min(len(applied), auditTargetsLimit))
+	defaultsUpdated, overridesCount := 0, 0
+	for i, a := range applied {
+		if defaultsChanged[a.RelayID] {
+			defaultsUpdated++
+		}
+		if a.Override != nil {
+			overridesCount++
+		}
+		if i < auditTargetsLimit {
+			targetsDetail = append(targetsDetail, map[string]any{
+				"relay_id":         a.RelayID,
+				"enabled":          a.Enabled,
+				"default":          a.Default,
+				"remember_default": entries[i].RememberDefault,
+			})
+		}
+	}
+	detail := map[string]any{
+		"live":             live,
+		"defaults_updated": defaultsUpdated,
+		"overrides":        overridesCount,
+		"targets_total":    len(applied),
+		"targets":          targetsDetail,
+	}
+	if len(applied) > auditTargetsLimit {
+		detail["targets_truncated"] = true
+	}
+	auditSetTarget(r, key.ID, key.Title)
+	auditSetDetail(r, detail)
+	ctx := context.WithoutCancel(r.Context())
+	views, err := rt.relayViewsForKeyCtx(ctx, keyID, live, rt.relays.Snapshot(keyID))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relays")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream_key_id": keyID,
+		"live":          live,
+		"relays":        views,
+	})
+}
+
 func (rt *Router) handleRestartRelay(w http.ResponseWriter, r *http.Request) {
 	caller := auth.UserFromContext(r.Context())
 	id, ok := parseIDParam(r)
