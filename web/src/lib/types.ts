@@ -132,7 +132,8 @@ export type RelayState =
   | 'error'
   | 'disabled'
   | 'offline'
-  | 'awaiting_secret';
+  | 'awaiting_secret'
+  | 'standby';
 
 export type RelayErrorClass = '' | 'retryable' | 'permanent';
 
@@ -140,6 +141,8 @@ export interface Relay {
   id: number;
   user_id: number;
   bound_stream_key_ids: number[];
+  active_stream_key_id?: number | null;
+  preferred_stream_key_id?: number | null;
   platform: Platform;
   name: string;
   rtmp_url: string;
@@ -336,6 +339,7 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'relay.unbind',
   'relay.toggle',
   'relay.restart',
+  'relay.select_key',
   'relay.bindings_update',
   'webhook.create',
   'webhook.update',
@@ -544,6 +548,10 @@ const RELAY_STATE_STYLES: Record<RelayState, { dotClass: string; badgeClass: str
   awaiting_secret: {
     dotClass: 'bg-sky-400',
     badgeClass: 'bg-sky-500/12 text-sky-300 border-sky-500/30'
+  },
+  standby: {
+    dotClass: 'bg-violet-400',
+    badgeClass: 'bg-violet-500/12 text-violet-300 border-violet-500/30'
   }
 };
 
@@ -590,6 +598,12 @@ export function getRelayStateMeta(state: RelayState): {
         ...styles,
         label: t('relayState.awaiting_secret.label'),
         description: t('relayState.awaiting_secret.desc')
+      };
+    case 'standby':
+      return {
+        ...styles,
+        label: t('relayState.standby.label'),
+        description: t('relayState.standby.desc')
       };
     default:
       return {

@@ -52,6 +52,9 @@ type backupRelay struct {
 	RTMPURL   string `json:"rtmp_url"`
 	IsEnabled bool   `json:"is_enabled"`
 	IsOneTime bool   `json:"is_one_time"`
+	// CandidateStreamKey is the shared target's candidate (preferred) stream
+	// key, when one is set. It must also appear in bindings for this relay.
+	CandidateStreamKey *backupStreamKeyRef `json:"candidate_stream_key,omitempty"`
 }
 
 type backupStreamKeyRef struct {
@@ -216,10 +219,17 @@ func (rt *Router) handleExportConfig(w http.ResponseWriter, r *http.Request) {
 	for _, t := range relays {
 		owner := usernameByID[t.UserID]
 		relayRefs[t.ID] = backupRelayRef{Owner: owner, Platform: t.Platform, Name: t.Name}
-		export.Relays = append(export.Relays, backupRelay{
+		br := backupRelay{
 			Owner: owner, Platform: t.Platform, Name: t.Name, RTMPURL: sanitizeRelayURLForExport(t.RTMPURL),
 			IsEnabled: t.IsEnabled, IsOneTime: t.IsOneTime,
-		})
+		}
+		if t.PreferredStreamKeyID != nil {
+			if ref, ok := keyRefs[*t.PreferredStreamKeyID]; ok {
+				refCopy := ref
+				br.CandidateStreamKey = &refCopy
+			}
+		}
+		export.Relays = append(export.Relays, br)
 	}
 	relayIDs := make([]int64, 0, len(bindings))
 	for id := range bindings {
@@ -276,6 +286,11 @@ func normalizeBackupConfig(cfg *configExport) {
 		cfg.Relays[i].Platform = strings.ToLower(strings.TrimSpace(cfg.Relays[i].Platform))
 		cfg.Relays[i].Name = strings.TrimSpace(cfg.Relays[i].Name)
 		cfg.Relays[i].RTMPURL = strings.TrimSpace(cfg.Relays[i].RTMPURL)
+		if c := cfg.Relays[i].CandidateStreamKey; c != nil {
+			c.Owner = strings.TrimSpace(c.Owner)
+			c.AppName = db.NormalizeApp(strings.TrimSpace(c.AppName))
+			c.Title = strings.TrimSpace(c.Title)
+		}
 	}
 	for i := range cfg.Bindings {
 		cfg.Bindings[i].StreamKey.Owner = strings.TrimSpace(cfg.Bindings[i].StreamKey.Owner)
@@ -372,6 +387,9 @@ func (rt *Router) validateBackupConfig(cfg *configExport) []string {
 				}
 			}
 		}
+		if t.CandidateStreamKey != nil && !keyIDs[backupKeyRefIdentity(*t.CandidateStreamKey)] {
+			add("relays[%d]: candidate_stream_key reference is not listed in stream_keys", i)
+		}
 	}
 	bindingIDs := make(map[string]bool, len(cfg.Bindings))
 	for i, b := range cfg.Bindings {
@@ -388,6 +406,19 @@ func (rt *Router) validateBackupConfig(cfg *configExport) []string {
 			add("bindings[%d]: duplicate binding", i)
 		}
 		bindingIDs[bid] = true
+	}
+	for i, t := range cfg.Relays {
+		if t.CandidateStreamKey == nil {
+			continue
+		}
+		kid := backupKeyRefIdentity(*t.CandidateStreamKey)
+		if !keyIDs[kid] {
+			continue // already reported above
+		}
+		rid := backupRelayIdentity(t.Owner, t.Platform, t.Name)
+		if !relayIDs[rid] || !bindingIDs[kid+"\x01"+rid] {
+			add("relays[%d]: candidate_stream_key must be bound to this relay (add the binding)", i)
+		}
 	}
 	for i := range cfg.Webhooks {
 		w := &cfg.Webhooks[i]
@@ -518,20 +549,23 @@ type configImportPlan struct {
 	snap   *importSnapshot
 	result *configImportResult
 
-	userStatus       []string
-	keyStatus        []string
-	keyExisting      []*db.StreamKey
-	keyAmbiguous     []bool
-	relayStatus      []string
-	relayExisting    []*db.RelayTarget
-	relayAmbiguous   []bool
-	relayDesired     []bool
-	relayRTMPURL     []string
-	webhookStatus    []string
-	webhookExisting  []*db.AlertWebhook
-	webhookAmbiguous []bool
-	webhookDesired   []bool
-	bindingStatus    []string
+	userStatus     []string
+	keyStatus      []string
+	keyExisting    []*db.StreamKey
+	keyAmbiguous   []bool
+	relayStatus    []string
+	relayExisting  []*db.RelayTarget
+	relayAmbiguous []bool
+	relayDesired   []bool
+	relayRTMPURL   []string
+	// relayCandidateIdx holds the cfg.StreamKeys index selected as each relay's
+	// candidate key, or -1 when the candidate is unchanged / not imported.
+	relayCandidateIdx []int
+	webhookStatus     []string
+	webhookExisting   []*db.AlertWebhook
+	webhookAmbiguous  []bool
+	webhookDesired    []bool
+	bindingStatus     []string
 
 	newUsernames map[string]bool
 	errors       []string
@@ -636,6 +670,7 @@ func (rt *Router) planConfigImport(ctx context.Context, cfg *configExport, dryRu
 		p.relayAmbiguous = append(p.relayAmbiguous, false)
 		p.relayDesired = append(p.relayDesired, false)
 		p.relayRTMPURL = append(p.relayRTMPURL, t.RTMPURL)
+		p.relayCandidateIdx = append(p.relayCandidateIdx, -1)
 		_, newOwner, ok := ownerResolve(t.Owner)
 		if !ok {
 			p.errors = append(p.errors, fmt.Sprintf("relays[%d]: owner %q is not defined in users or existing accounts", i, t.Owner))
@@ -710,6 +745,51 @@ func (rt *Router) planConfigImport(ctx context.Context, cfg *configExport, dryRu
 			p.bindingStatus = append(p.bindingStatus, importStatusSkip)
 		} else {
 			p.bindingStatus = append(p.bindingStatus, importStatusAdd)
+		}
+	}
+
+	// Resolve each relay's candidate stream key after bindings are planned so
+	// the reference can be checked against the bindings that will exist.
+	bindingAdded := make(map[string]bool, len(cfg.Bindings))
+	for i, b := range cfg.Bindings {
+		if p.bindingStatus[i] == importStatusAdd {
+			bindingAdded[backupKeyRefIdentity(b.StreamKey)+"\x01"+backupRelayRefIdentity(b.Relay)] = true
+		}
+	}
+	for i, t := range cfg.Relays {
+		if t.CandidateStreamKey == nil {
+			continue
+		}
+		kid := backupKeyRefIdentity(*t.CandidateStreamKey)
+		ki, kok := keyIdxByIdentity[kid]
+		if !kok || p.keyAmbiguous[ki] {
+			p.warn("relay %q: candidate stream key is ambiguous or missing, skipped", t.Name)
+			continue
+		}
+		if p.relayAmbiguous[i] {
+			// The relay itself is skipped (duplicate identity or ambiguous
+			// existing match); the warning for the relay already covers it.
+			continue
+		}
+		if p.relayStatus[i] == importStatusSkip && p.relayExisting[i] == nil {
+			p.warn("relay %q: candidate stream key skipped (relay is not imported)", t.Name)
+			continue
+		}
+		rid := backupRelayIdentity(t.Owner, t.Platform, t.Name)
+		existingBinding := p.relayExisting[i] != nil && p.keyExisting[ki] != nil &&
+			snap.bindings[p.relayExisting[i].ID][p.keyExisting[ki].ID]
+		if !existingBinding && !bindingAdded[kid+"\x01"+rid] {
+			p.warn("relay %q: candidate stream key is not bound to this relay, skipped", t.Name)
+			continue
+		}
+		if p.relayExisting[i] != nil && p.relayExisting[i].PreferredStreamKeyID != nil &&
+			p.keyExisting[ki] != nil && *p.relayExisting[i].PreferredStreamKeyID == p.keyExisting[ki].ID {
+			continue // candidate already set to this key
+		}
+		p.relayCandidateIdx[i] = ki
+		if p.relayStatus[i] == importStatusSkip {
+			// The only change on this relay is its candidate stream key.
+			p.relayStatus[i] = importStatusUpdate
 		}
 	}
 
@@ -998,6 +1078,33 @@ func (rt *Router) applyConfigImport(ctx context.Context, p *configImportPlan) er
 			return rt.db.UnbindRelayFromStreamKey(rb, boundKeyID, boundRelayID)
 		})
 		boundKeys[kid] = true
+	}
+
+	for i := range cfg.Relays {
+		ki := p.relayCandidateIdx[i]
+		if ki < 0 {
+			continue
+		}
+		sk := cfg.StreamKeys[ki]
+		kid := keyIDs[backupKeyIdentity(sk.Owner, sk.AppName, sk.Title)]
+		r := cfg.Relays[i]
+		rid := relayIDs[backupRelayIdentity(r.Owner, r.Platform, r.Name)]
+		if kid == 0 || rid == 0 {
+			return fail(fmt.Errorf("candidate stream key reference could not be resolved"))
+		}
+		if _, err := rt.db.SetRelayPreferredStreamKey(ctx, rid, &kid); err != nil {
+			return fail(fmt.Errorf("set candidate stream key for relay %q: %w", r.Name, err))
+		}
+		var prevPref *int64
+		if existing := p.relayExisting[i]; existing != nil && existing.PreferredStreamKeyID != nil {
+			v := *existing.PreferredStreamKeyID
+			prevPref = &v
+		}
+		restoreRelayID, restorePref := rid, prevPref
+		undo = append(undo, func(rb context.Context) error {
+			_, err := rt.db.SetRelayPreferredStreamKey(rb, restoreRelayID, restorePref)
+			return err
+		})
 	}
 
 	for i, w := range cfg.Webhooks {

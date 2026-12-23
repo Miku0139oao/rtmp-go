@@ -1215,35 +1215,41 @@ func TestSharedRelayLiveHotSync(t *testing.T) {
 	}
 	startSession(stream1, k1ID)
 	startSession(stream2, k2ID)
-	waitUntil(t, 3*time.Second, "both keys relay to mock", func() bool {
-		return len(e.relays.Snapshot(k1ID)) == 1 && len(e.relays.Snapshot(k2ID)) == 1
+	// A shared target runs one worker at a time: the earlier live key is
+	// elected owner and the other bound live key waits on standby.
+	waitUntil(t, 3*time.Second, "k1 elected owner, k2 on standby", func() bool {
+		return relaySnapState(e.relays, k1ID, relayID) == rtmp.RelayStateConnected &&
+			relaySnapState(e.relays, k2ID, relayID) == rtmp.RelayStateStandby
 	})
 
-	// Disabling the shared target hot-stops the worker on both live keys.
+	// Disabling the shared target hot-stops the owner worker and clears the
+	// standby marker on the other live key.
 	if status, _, _ := e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": false}); status != http.StatusOK {
 		t.Fatalf("toggle off status = %d", status)
 	}
-	waitUntil(t, 2*time.Second, "workers stopped on both keys", func() bool {
+	waitUntil(t, 2*time.Second, "workers and standby cleared on both keys", func() bool {
 		return len(e.relays.Snapshot(k1ID)) == 0 && len(e.relays.Snapshot(k2ID)) == 0
 	})
-	// Re-enabling hot-starts a worker on both live keys.
+	// Re-enabling re-elects the earlier live key as owner and puts the other
+	// back on standby.
 	if status, _, _ := e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/toggle", e.aliceTok, map[string]any{"enabled": true}); status != http.StatusOK {
 		t.Fatalf("toggle on status = %d", status)
 	}
-	waitUntil(t, 3*time.Second, "workers restarted on both keys", func() bool {
-		return len(e.relays.Snapshot(k1ID)) == 1 && len(e.relays.Snapshot(k2ID)) == 1
+	waitUntil(t, 3*time.Second, "owner re-elected and other key on standby", func() bool {
+		return relaySnapState(e.relays, k1ID, relayID) == rtmp.RelayStateConnected &&
+			relaySnapState(e.relays, k2ID, relayID) == rtmp.RelayStateStandby
 	})
-	// Restart applies to every live worker of the shared target.
+	// Restart applies to the active owner worker of the shared target.
 	status, m, _ = e.do("POST", "/api/v1/relays/"+itoa(relayID)+"/restart", e.aliceTok, nil)
 	if status != http.StatusOK || m["restarted"] != true {
 		t.Fatalf("restart shared relay: status %d body %v", status, m)
 	}
-	// Unbinding from k1 stops only k1's worker.
+	// Unbinding the owner key removes its session and promotes the standby key.
 	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
 		t.Fatalf("unbind k1 status = %d", status)
 	}
-	waitUntil(t, 2*time.Second, "k1 worker removed", func() bool {
-		return len(e.relays.Snapshot(k1ID)) == 0 && len(e.relays.Snapshot(k2ID)) == 1
+	waitUntil(t, 3*time.Second, "k1 removed and k2 promoted", func() bool {
+		return len(e.relays.Snapshot(k1ID)) == 0 && relaySnapState(e.relays, k2ID, relayID) == rtmp.RelayStateConnected
 	})
 	_, m, _ = e.do("GET", "/api/v1/streams", e.aliceTok, nil)
 	for _, sv := range m["streams"].([]any) {
@@ -1256,12 +1262,14 @@ func TestSharedRelayLiveHotSync(t *testing.T) {
 			t.Fatalf("k2 live relays after k1 unbind = %v", relays)
 		}
 	}
-	// Re-binding to k1 while live hot-adds the worker back.
+	// Re-binding to k1 while live adds it back on standby: k2 keeps ownership
+	// until it ends.
 	if status, _, _ := e.do("PUT", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
 		t.Fatalf("re-bind k1 status = %d", status)
 	}
-	waitUntil(t, 3*time.Second, "k1 worker re-added", func() bool {
-		return len(e.relays.Snapshot(k1ID)) == 1 && len(e.relays.Snapshot(k2ID)) == 1
+	waitUntil(t, 3*time.Second, "k1 re-added on standby while k2 owns", func() bool {
+		return relaySnapState(e.relays, k1ID, relayID) == rtmp.RelayStateStandby &&
+			relaySnapState(e.relays, k2ID, relayID) == rtmp.RelayStateConnected
 	})
 	// Deleting the shared target stops workers on both keys.
 	if status, _, _ := e.do("DELETE", "/api/v1/relays/"+itoa(relayID), e.aliceTok, nil); status != http.StatusOK {
@@ -2243,7 +2251,11 @@ func TestRecordingStatusAndPerKeyToggle(t *testing.T) {
 	for {
 		recObj = streamRecording()
 		if recObj != nil && recObj["state"] == "recording" {
-			break
+			// The filename is assigned by the writer goroutine once the file
+			// is open; wait for both fields before asserting on the filename.
+			if fn, _ := recObj["filename"].(string); fn != "" {
+				break
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("stream recording view = %v, want state recording", recObj)

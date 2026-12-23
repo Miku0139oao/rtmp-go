@@ -203,7 +203,7 @@ immediately.
 Relay targets are **shared per owner**: each target belongs to a user and lives
 in that user's library, and can be bound to any number of stream keys (a
 many-to-many binding, `stream_key_relays`). Binding the same target to several
-keys means every bound key pushes to that target when it goes live (useful for
+keys means each bound key pushes to that target when it goes live (useful for
 alternate OBS keys for the same platforms). A target's config and secret are
 shared by all bound keys. Non-admins see targets they own plus any target bound
 to one of their stream keys (a foreign target is read-only except that the key
@@ -211,11 +211,42 @@ owner may remove their own keys' bindings); non-admin owners can manage their
 own targets and bind them to their own keys; admins see and manage all targets
 and bindings.
 
+**One live publisher per target.** A shared target runs at most one outbound
+publish connection at a time, so two bound stream keys that go live together
+never fight over the same platform stream (the platform would otherwise kick
+one ingest or mix both). Election order:
+
+1. the target's **candidate stream key** (`preferred_stream_key_id`) whenever
+   that key is live and the target is enabled with a secret;
+2. otherwise the key that owned the target and stopped within the last 15
+   seconds, when it is live and eligible again (its replacement publish
+   reconnected after the old session was torn down first);
+3. otherwise the current owner if it is still live and eligible (ownership is
+   sticky across target edits and replacement publishes of the same key);
+4. otherwise the earliest-started live bound key ("first live wins").
+
+Every other live bound key stays in state `standby` without opening a
+connection. When the owner stops, becomes ineligible (target disabled, secret
+cleared or key unbound), or enters grace and the grace period expires, the next
+key is promoted automatically, and the promoted worker only connects after the
+previous owner's outbound connection has been closed. An enabled one-time
+target waiting for a secret is not eligible, so nothing is elected until the
+secret is supplied. Selecting or clearing the candidate via
+`PUT /api/v1/relays/{id}/candidate` hot-switches a live target immediately (old
+worker stops, new worker connects) without interrupting ingest. Unbinding or
+deleting the candidate key clears the stored candidate. The candidate
+preference is separate from the runtime owner: clearing it keeps the current
+owner until it ends. Edits that change a shared target for several live keys
+(toggle, update, delete, bindings, candidate, config import) are applied to
+every affected session in one election pass, so a key is never elected against
+another live key's stale view of the target.
+
 `Relay` (flattened with live runtime state):
 
 ```json
 {
   "id": 7, "user_id": 1, "bound_stream_key_ids": [1, 2],
+  "active_stream_key_id": 1, "preferred_stream_key_id": 2,
   "platform": "youtube", "name": "YouTube Main",
   "rtmp_url": "rtmp://a.rtmp.youtube.com/live2",
   "stream_secret": "••••••••abcd",
@@ -239,7 +270,16 @@ and bindings.
 - `bound_stream_key_ids`: ids of every stream key the target is currently bound
   to, sorted ascending (`[]` when bound to none; the library can contain
   unbound targets after unbinding them from all keys).
-- `state`: `connected` | `connecting` | `reconnecting` | `error` | `disabled` | `offline` | `awaiting_secret`.
+- `active_stream_key_id`: id of the live stream key currently elected to
+  publish to this target, or `null` when no bound key is live (or the target is
+  disabled / awaiting a one-time secret). Shared targets publish from at most
+  one key at a time.
+- `preferred_stream_key_id`: the persisted candidate stream key chosen in the
+  WebUI, or `null` for automatic election (first live bound key wins). It wins
+  whenever that key is live and the target is eligible; when the candidate is
+  offline, another live bound key may own the target. Cleared automatically
+  when the candidate key is unbound from the target or deleted.
+- `state`: `connected` | `connecting` | `reconnecting` | `error` | `disabled` | `offline` | `awaiting_secret` | `standby`.
   `error` means the worker stopped auto-reconnecting and stays in that state
   until it is force-restarted (`POST /api/v1/relays/{id}/restart`) or the
   target is retargeted/toggled.
@@ -263,12 +303,16 @@ and bindings.
   `awaiting_secret` = enabled one-time target whose secret has not been set yet and
   no worker exists for it (no worker is started until a secret is provided; if a
   worker is somehow still running after the stored secret was cleared, its runtime
-  state and counters are reported as-is). Per-key responses
-  (`GET /stream-keys/{id}/relays`, create/bind on a key) report `state` for that
-  key's session. Target-level responses (`GET /relays`, update, toggle) merge
-  the runtime from the first live bound key (lowest bound stream key id), or
-  fall back to `offline` / `disabled` / `awaiting_secret` when no bound key is
-  live.
+  state and counters are reported as-is). `standby` = this key is live and
+  bound to the target, but another live key owns it (only one key publishes to
+  a shared target at a time, see above); no outbound connection is open and
+  counters are zero.
+  Per-key responses (`GET /stream-keys/{id}/relays`, create/bind on a key, live
+  `streams[].relays`) report `state` for that key's session (including
+  `standby`). Target-level responses (`GET /relays`, update, toggle, candidate)
+  merge the runtime from the active owner key, falling back to the first live
+  bound key's non-standby runtime, and then to `offline` / `disabled` /
+  `awaiting_secret` when no bound key is live.
 - `is_one_time`: one-time stream mode for platforms that issue a new stream key
   per broadcast (e.g. Facebook Live). For a one-time target `stream_secret` may
   be omitted/empty on create; the target stays `awaiting_secret` until a secret
@@ -301,7 +345,8 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
 - `PUT /api/v1/relays/{id}` — body any subset of `{ "platform", "name", "rtmp_url", "stream_secret", "is_enabled", "is_one_time" }`; edits the shared target and hot-applies to every live bound stream. An omitted or empty `stream_secret` keeps the existing secret (edit forms leave it blank to mean "unchanged"); on a one-time target that is how a freshly cleared target is left waiting, and sending a non-empty `stream_secret` sets the key for the next broadcast. → `200 { "relay": Relay }`
 - `DELETE /api/v1/relays/{id}` → deletes the shared target from the library and unbinds it from every stream key (stops live relays on all bound keys) → `200 { "ok": true }`
 - `POST /api/v1/relays/{id}/toggle` — body optional `{ "enabled"?: bool }`; omitted toggles. Works during live streams on every bound key (hot switch). → `200 { "relay": Relay }`
-- `POST /api/v1/relays/{id}/restart` — force reconnect every live worker currently relaying this target → `200 { "ok": true, "restarted": true|false }` (`false` when no bound key is live / target disabled / one-time target still `awaiting_secret`).
+- `PUT /api/v1/relays/{id}/candidate` — body `{ "stream_key_id": number | null }`; sets the shared target's candidate (preferred) stream key, or clears it with `null` (empty/omitted field also clears). The key must currently be bound to the target (`400` otherwise) and the caller must own the target or be an admin (`404` otherwise). Applies immediately to live streams: if the chosen key is live the publish worker hot-switches to it at once; if it is offline nothing connects and the current owner, if any, is kept. Audited as `relay.select_key` with `detail.candidate_key_id` (`0` when cleared). → `200 { "relay": Relay }` (target-level state).
+- `POST /api/v1/relays/{id}/restart` — force reconnect the active owner worker of this target (shared targets run one worker at a time; standby keys have no worker to restart) → `200 { "ok": true, "restarted": true|false }` (`false` when no bound key is live / target disabled / one-time target still `awaiting_secret`).
 
 ## Active Streams
 
@@ -329,8 +374,10 @@ with an `onStatus` error (`NetStream.Publish.BadMedia`) and a readable
 description instead of forwarding the packet;
 `width` / `height` are `0` until known. `viewers` = HTTP-FLV preview clients.
 `relays` lists **all** shared relay targets bound to the stream's key, with
-runtime state merged in and `bound_stream_key_ids` showing every key the target
-is bound to.
+runtime state merged in (per-key: `standby` when another live key owns the
+target, `active_stream_key_id` naming the owner, `preferred_stream_key_id` the
+stored candidate) and `bound_stream_key_ids` showing every key the target is
+bound to.
 
 - `state`: `"live"` while a publisher is attached, or `"reconnecting"` when the
   publisher disconnected unexpectedly and the stream is inside the ingest grace
@@ -656,7 +703,7 @@ underlying request.
   ],
   "users": [{ "username": "alice", "role": "user", "is_active": true }],
   "stream_keys": [{ "owner": "alice", "app_name": "live", "title": "Main Key", "is_enabled": true, "record_enabled": false }],
-  "relays": [{ "owner": "alice", "platform": "youtube", "name": "YT Main", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "is_enabled": true, "is_one_time": false }],
+  "relays": [{ "owner": "alice", "platform": "youtube", "name": "YT Main", "rtmp_url": "rtmp://a.rtmp.youtube.com/live2", "is_enabled": true, "is_one_time": false, "candidate_stream_key": { "owner": "alice", "app_name": "live", "title": "Main Key" } }],
   "bindings": [{ "stream_key": { "owner": "alice", "app_name": "live", "title": "Main Key" }, "relay": { "owner": "alice", "platform": "youtube", "name": "YT Main" } }],
   "webhooks": [{ "name": "Ops Hook", "kind": "generic", "events": ["ingest.disconnected"], "is_enabled": true }]
 }
@@ -666,7 +713,9 @@ Every secret field is omitted and listed in `omitted_fields`; webhooks include
 `chat_id` (only for `telegram`). `relays.rtmp_url` is exported as the base
 URL only: embedded userinfo, query string and fragment (which may carry
 publish tokens) are stripped. Bindings are ordered by relay id, then stream key
-id.
+id. A relay with a configured candidate key includes it as
+`candidate_stream_key` (the same `owner` / `app_name` / `title` reference used
+by bindings); it is omitted when no candidate is set.
 
 ### Import
 
@@ -679,9 +728,10 @@ id.
     `rtmp_url` (scheme/host rules; loopback/private/link-local hosts are
     rejected unless `RELAY_ALLOW_PRIVATE_NETWORKS=true`; userinfo/query/fragment
     are rejected — store query secrets in `stream_secret`), binding references,
-    webhook name / kind / events / `chat_id` rules (telegram requires a valid
-    `chat_id`), duplicate usernames/bindings and that every stream key / relay
-    owner exists in `users` or the database.
+    `candidate_stream_key` (must be listed in `stream_keys` and bound to its
+    relay in `bindings`), webhook name / kind / events / `chat_id` rules
+    (telegram requires a valid `chat_id`), duplicate usernames/bindings and that
+    every stream key / relay owner exists in `users` or the database.
   - Identity keys: users by `username`; stream keys by
     `owner + app_name + title`; relays by `owner + platform + name`; webhooks by
     `name`; bindings by both ends. Existing users are always skipped (roles,
@@ -692,7 +742,14 @@ id.
     a warning, so an export of a database that contains legitimate duplicate
     identities can be re-imported safely.
   - New stream keys get freshly generated `sk_` secrets; updates only adjust
-    `is_enabled` / `record_enabled` and never overwrite an existing secret.
+    `is_enabled` / `record_enabled` and never overwrite an existing secret. A
+    relay's `candidate_stream_key` is resolved to the existing or newly created
+    stream key; the reference must pass validation (listed in `stream_keys` and
+    bound to its relay in `bindings`, otherwise the whole import is rejected
+    with `400`). If the referenced key or relay identity is ambiguous in the
+    database (multiple existing rows match) or the planned binding is skipped,
+    the candidate is skipped with a warning instead; setting a candidate counts
+    as a relay update.
   - For an existing relay whose stored URL has hidden userinfo/query parts and
     whose imported base URL is unchanged, those hidden parts are preserved; if
     the base URL changes they are cleared with a warning.

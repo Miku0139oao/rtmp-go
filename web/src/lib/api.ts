@@ -284,6 +284,12 @@ export const api = {
       method: 'POST'
     });
   },
+  setRelayCandidate(id: number, streamKeyId: number | null): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/relays/${id}/candidate`, {
+      method: 'PUT',
+      body: { stream_key_id: streamKeyId }
+    });
+  },
 
   // Access Log (admin only)
   getAccessLog(params: { limit?: number; kind?: string } = {}): Promise<AccessLogResponse> {

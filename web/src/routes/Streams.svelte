@@ -213,6 +213,20 @@
     }
   }
 
+  async function handleSwitchCandidate(stream: Stream, relay: Relay) {
+    if (!canManageRelay(relay) || relaysStore.isSettingCandidate(relay.id)) return;
+    try {
+      await relaysStore.setCandidate(relay.id, stream.stream_key_id);
+      const keyLabel = stream.title || maskSecret(stream.stream_key);
+      toast.success(t('streams.switchCandidateSuccess', { key: keyLabel }));
+      void streamsStore.fetch();
+    } catch (err) {
+      toast.error(
+        err instanceof Error && err.message ? err.message : t('streams.switchCandidateFailed')
+      );
+    }
+  }
+
   function maskRelayUrl(url: string): string {
     return url.trim();
   }
@@ -548,10 +562,15 @@
                   {#each stream.relays as relay (relay.id)}
                     {const toggling = $derived(relaysStore.isToggling(relay.id))}
                     {const restarting = $derived(relaysStore.isRestarting(relay.id))}
+                    {const settingCandidate = $derived(relaysStore.isSettingCandidate(relay.id))}
                     {const relayBoundIds = $derived(boundKeyIds(relay))}
                     {const isSharedRelay = $derived(
                       relayBoundIds.length > 1 ||
                         relayBoundIds.some((id) => id !== stream.stream_key_id)
+                    )}
+                    {const standbyOwnerKnown = $derived(
+                      typeof relay.active_stream_key_id === 'number' &&
+                        streamsStore.items.some((s) => s.stream_key_id === relay.active_stream_key_id)
                     )}
                     {const canManage = $derived(canManageRelay(relay))}
                     {const errorClass = $derived(relay.last_error_class ?? '')}
@@ -642,6 +661,36 @@
                             <span class="font-mono-num text-amber-300">{t('streams.relayQueue', { count: relay.queue_len })}</span>
                           {/if}
                         </div>
+
+                        {#if relay.state === 'standby'}
+                          <div
+                            class="flex flex-col gap-2 rounded-lg border border-violet-500/25 bg-violet-500/10 px-2.5 py-2 text-[11px] text-violet-200"
+                          >
+                            <div class="flex items-start gap-1.5">
+                              <Icon name="info" size={13} class="mt-0.5 shrink-0 text-violet-400" />
+                              <span class="min-w-0 flex-1 break-words leading-snug">
+                                {#if standbyOwnerKnown && typeof relay.active_stream_key_id === 'number'}
+                                  {t('streams.standbyHint', {
+                                    key: streamKeyLabel(relay.active_stream_key_id)
+                                  })}
+                                {:else}
+                                  {t('streams.standbyHintUnknownKey')}
+                                {/if}
+                              </span>
+                            </div>
+                            {#if canManage}
+                              <button
+                                type="button"
+                                disabled={settingCandidate}
+                                onclick={() => handleSwitchCandidate(stream, relay)}
+                                class="inline-flex min-h-[34px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-semibold whitespace-nowrap text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-55 max-sm:min-h-[38px]"
+                              >
+                                <Icon name={settingCandidate ? 'spinner' : 'arrow-up'} size={13} />
+                                <span>{t('streams.switchToThisKey')}</span>
+                              </button>
+                            {/if}
+                          </div>
+                        {/if}
 
                         {#if relay.state === 'awaiting_secret'}
                           <div
@@ -739,10 +788,16 @@
 
                           <button
                             type="button"
-                            disabled={restarting || !relay.is_enabled || relay.stream_secret === '' || relay.state === 'awaiting_secret'}
-                            title={relay.stream_secret === '' || relay.state === 'awaiting_secret'
-                              ? t('streams.secretNotSetTooltip')
-                              : undefined}
+                            disabled={restarting ||
+                              !relay.is_enabled ||
+                              relay.stream_secret === '' ||
+                              relay.state === 'awaiting_secret' ||
+                              relay.state === 'standby'}
+                            title={relay.state === 'standby'
+                              ? t('streams.standbyRestartTooltip')
+                              : relay.stream_secret === '' || relay.state === 'awaiting_secret'
+                                ? t('streams.secretNotSetTooltip')
+                                : undefined}
                             onclick={() => requestRestartRelay(stream, relay)}
                             class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
                           >

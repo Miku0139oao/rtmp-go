@@ -1072,3 +1072,189 @@ INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled, r
 		t.Fatalf("audit log after migration = %+v total=%d err=%v", got, total, err)
 	}
 }
+
+func TestRelayPreferredStreamKeyLifecycle(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k1, err := d.CreateStreamKey(ctx, u.ID, "live", "key-preferred-1", "One", true, false)
+	if err != nil {
+		t.Fatalf("CreateStreamKey k1: %v", err)
+	}
+	k2, err := d.CreateStreamKey(ctx, u.ID, "live", "key-preferred-2", "Two", true, false)
+	if err != nil {
+		t.Fatalf("CreateStreamKey k2: %v", err)
+	}
+	relay, err := d.CreateRelayTarget(ctx, &RelayTarget{
+		UserID: u.ID, Platform: "youtube", Name: "Shared", RTMPURL: "rtmp://a.rtmp.youtube.com/live2",
+		StreamSecret: "secret", IsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget: %v", err)
+	}
+	if relay.PreferredStreamKeyID != nil {
+		t.Fatalf("new relay preferred = %v, want nil", *relay.PreferredStreamKeyID)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("bind k1: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k2.ID, relay.ID); err != nil {
+		t.Fatalf("bind k2: %v", err)
+	}
+
+	// Setting, reading back and clearing the candidate key.
+	got, err := d.SetRelayPreferredStreamKey(ctx, relay.ID, &k1.ID)
+	if err != nil || got.PreferredStreamKeyID == nil || *got.PreferredStreamKeyID != k1.ID {
+		t.Fatalf("set preferred k1 = %+v err=%v", got, err)
+	}
+	fetched, err := d.GetRelayTarget(ctx, relay.ID)
+	if err != nil || fetched.PreferredStreamKeyID == nil || *fetched.PreferredStreamKeyID != k1.ID {
+		t.Fatalf("GetRelayTarget preferred = %+v err=%v", fetched, err)
+	}
+	list, err := d.ListRelayTargetsByStreamKey(ctx, k2.ID)
+	if err != nil || len(list) != 1 || list[0].PreferredStreamKeyID == nil || *list[0].PreferredStreamKeyID != k1.ID {
+		t.Fatalf("ListRelayTargetsByStreamKey preferred = %+v err=%v", list, err)
+	}
+	if got, err := d.SetRelayPreferredStreamKey(ctx, relay.ID, nil); err != nil || got.PreferredStreamKeyID != nil {
+		t.Fatalf("clear preferred = %+v err=%v", got, err)
+	}
+
+	// Unbinding the candidate key clears the preference in the same operation.
+	if _, err := d.SetRelayPreferredStreamKey(ctx, relay.ID, &k1.ID); err != nil {
+		t.Fatalf("re-set preferred k1: %v", err)
+	}
+	if err := d.UnbindRelayFromStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("unbind k1: %v", err)
+	}
+	fetched, _ = d.GetRelayTarget(ctx, relay.ID)
+	if fetched.PreferredStreamKeyID != nil {
+		t.Fatalf("preferred after unbinding candidate = %v, want nil", *fetched.PreferredStreamKeyID)
+	}
+
+	// Replacing bindings to remove the candidate key also clears it.
+	if err := d.BindRelayToStreamKey(ctx, k1.ID, relay.ID); err != nil {
+		t.Fatalf("re-bind k1: %v", err)
+	}
+	if _, err := d.SetRelayPreferredStreamKey(ctx, relay.ID, &k2.ID); err != nil {
+		t.Fatalf("set preferred k2: %v", err)
+	}
+	if err := d.ReplaceRelayBindings(ctx, relay.ID, nil, []int64{k2.ID}); err != nil {
+		t.Fatalf("ReplaceRelayBindings remove k2: %v", err)
+	}
+	fetched, _ = d.GetRelayTarget(ctx, relay.ID)
+	if fetched.PreferredStreamKeyID != nil {
+		t.Fatalf("preferred after bulk removal = %v, want nil", *fetched.PreferredStreamKeyID)
+	}
+
+	// Removing another bound key keeps the candidate intact (exercises the
+	// real removal path, not just the no-op early return).
+	k3, err := d.CreateStreamKey(ctx, u.ID, "live", "key-preferred-3", "Three", true, false)
+	if err != nil {
+		t.Fatalf("CreateStreamKey k3: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k3.ID, relay.ID); err != nil {
+		t.Fatalf("bind k3: %v", err)
+	}
+	if _, err := d.SetRelayPreferredStreamKey(ctx, relay.ID, &k1.ID); err != nil {
+		t.Fatalf("set preferred k1: %v", err)
+	}
+	if err := d.ReplaceRelayBindings(ctx, relay.ID, nil, []int64{k3.ID}); err != nil {
+		t.Fatalf("ReplaceRelayBindings remove k3: %v", err)
+	}
+	remaining, err := d.ListStreamKeyIDsByRelayTarget(ctx, relay.ID)
+	if err != nil || len(remaining) != 1 || remaining[0] != k1.ID {
+		t.Fatalf("bindings after removing k3 = %v err=%v, want [%d]", remaining, err, k1.ID)
+	}
+	fetched, _ = d.GetRelayTarget(ctx, relay.ID)
+	if fetched.PreferredStreamKeyID == nil || *fetched.PreferredStreamKeyID != k1.ID {
+		t.Fatalf("preferred after removing non-candidate k3 = %+v, want %d", fetched.PreferredStreamKeyID, k1.ID)
+	}
+	if err := d.ReplaceRelayBindings(ctx, relay.ID, nil, nil); err != nil {
+		t.Fatalf("no-op ReplaceRelayBindings: %v", err)
+	}
+	fetched, _ = d.GetRelayTarget(ctx, relay.ID)
+	if fetched.PreferredStreamKeyID == nil || *fetched.PreferredStreamKeyID != k1.ID {
+		t.Fatalf("preferred after no-op binding update = %+v", fetched.PreferredStreamKeyID)
+	}
+
+	// Deleting the candidate stream key clears the preference via
+	// ON DELETE SET NULL.
+	if err := d.DeleteStreamKey(ctx, k1.ID); err != nil {
+		t.Fatalf("DeleteStreamKey k1: %v", err)
+	}
+	fetched, err = d.GetRelayTarget(ctx, relay.ID)
+	if err != nil || fetched.PreferredStreamKeyID != nil {
+		t.Fatalf("preferred after deleting candidate key = %+v err=%v", fetched, err)
+	}
+
+	// Unknown key and unknown relay errors.
+	if _, err := d.SetRelayPreferredStreamKey(ctx, relay.ID, &k1.ID); err == nil {
+		t.Fatal("SetRelayPreferredStreamKey with deleted key unexpectedly succeeded")
+	}
+	if _, err := d.SetRelayPreferredStreamKey(ctx, 999999, &k2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetRelayPreferredStreamKey unknown relay err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestMigrationV8ToV9PreferredStreamKey(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v8.db")
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 8`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'admin', 'h', 'admin', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled, record_enabled) VALUES
+  (1, 1, 'live', 'sk_one', 'One', 1, 1),
+  (2, 1, 'live', 'sk_two', 'Two', 1, 1);
+INSERT INTO relay_targets (id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time) VALUES
+  (10, 1, 'youtube', 'Shared', 'rtmp://a.rtmp.youtube.com/live2', 'sec', 1, 0);
+INSERT INTO stream_key_relays (stream_key_id, relay_target_id) VALUES (1, 10), (2, 10);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v8 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, len(migrations))
+	}
+	got, err := d.GetRelayTarget(ctx, 10)
+	if err != nil || got.PreferredStreamKeyID != nil || got.Name != "Shared" {
+		t.Fatalf("migrated relay = %+v err=%v", got, err)
+	}
+	if _, err := d.SetRelayPreferredStreamKey(ctx, 10, ptrInt64(2)); err != nil {
+		t.Fatalf("set preferred after migration: %v", err)
+	}
+	got, _ = d.GetRelayTarget(ctx, 10)
+	if got.PreferredStreamKeyID == nil || *got.PreferredStreamKeyID != 2 {
+		t.Fatalf("preferred after migration = %+v", got.PreferredStreamKeyID)
+	}
+	if _, err := d.SetRelayPreferredStreamKey(ctx, 10, ptrInt64(999)); err == nil {
+		t.Fatal("migration FK did not reject unknown stream key")
+	}
+	if _, err := d.SetRelayPreferredStreamKey(ctx, 10, nil); err != nil {
+		t.Fatalf("clear preferred after migration: %v", err)
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }

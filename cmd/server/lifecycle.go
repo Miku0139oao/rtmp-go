@@ -130,15 +130,20 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 				if t.IsOneTime && t.StreamSecret != "" {
 					startSecrets[t.ID] = t.StreamSecret
 				}
+				var candidateKey int64
+				if t.PreferredStreamKeyID != nil {
+					candidateKey = *t.PreferredStreamKeyID
+				}
 				cfgs = append(cfgs, rtmp.RelayTargetConfig{
-					ID:           t.ID,
-					StreamKeyID:  s.Info().StreamKeyID,
-					Platform:     t.Platform,
-					Name:         t.Name,
-					RTMPURL:      t.RTMPURL,
-					StreamSecret: t.StreamSecret,
-					Enabled:      t.IsEnabled,
-					IsOneTime:    t.IsOneTime,
+					ID:                   t.ID,
+					StreamKeyID:          s.Info().StreamKeyID,
+					Platform:             t.Platform,
+					Name:                 t.Name,
+					RTMPURL:              t.RTMPURL,
+					StreamSecret:         t.StreamSecret,
+					Enabled:              t.IsEnabled,
+					IsOneTime:            t.IsOneTime,
+					CandidateStreamKeyID: candidateKey,
 				})
 			}
 			// A new broadcast takes over cleanup for this key. Carry over entries

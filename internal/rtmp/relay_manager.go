@@ -19,6 +19,11 @@ const (
 	RelayStateDisabled       = "disabled"
 	RelayStateOffline        = "offline"
 	RelayStateAwaitingSecret = "awaiting_secret"
+	// RelayStateStandby marks an enabled bound target on a live stream key
+	// that is not elected to publish because another live stream key sharing
+	// the target owns it (shared targets publish from at most one key at a
+	// time).
+	RelayStateStandby = "standby"
 )
 
 const (
@@ -34,6 +39,10 @@ const (
 	// shorter-lived connections (including a platform that accepts publish and
 	// immediately closes) count toward MaxRetries.
 	relayStableConnectionReset = 30 * time.Second
+	// relayOwnerReclaimWindow is how long the most recently departed owner of a
+	// shared target may reclaim it when its stream key resumes publishing (a
+	// replacement publish reconnecting after the old session was torn down).
+	relayOwnerReclaimWindow = 15 * time.Second
 )
 
 // Relay lifecycle event kinds delivered through RelayManagerOptions.OnEvent.
@@ -71,6 +80,10 @@ type RelayTargetConfig struct {
 	StreamSecret string
 	Enabled      bool
 	IsOneTime    bool
+	// CandidateStreamKeyID is the shared target's persisted candidate key
+	// (preferred_stream_key_id) when one is set: it owns the target whenever it
+	// is live and eligible. Zero means automatic (first live wins).
+	CandidateStreamKeyID int64
 }
 
 // RelayRuntime is a point-in-time status snapshot of one relay worker.
@@ -132,13 +145,36 @@ func (o RelayManagerOptions) withDefaults() RelayManagerOptions {
 	return o
 }
 
-// RelayManager owns one relay session per live stream key.
+// RelayManager owns one relay session per live stream key and elects at most
+// one active session per relay target, so two live stream keys bound to the
+// same shared target never publish to the same platform stream at once.
 type RelayManager struct {
 	hub  *Hub
 	opts RelayManagerOptions
 
 	mu       sync.Mutex
 	sessions map[int64]*relaySession
+	// owners maps a relay target id to the live session currently elected to
+	// publish to it (absent when no eligible bound key is live).
+	owners map[int64]*relaySession
+	// recent maps a relay target id to the stream key that owned it when its
+	// session stopped, so a replacement broadcast of that key starting shortly
+	// afterwards regains ownership instead of being treated as a newcomer.
+	recent map[int64]recentRelayOwner
+	// reclaimWindow bounds how long a recent entry can reclaim ownership
+	// (relayOwnerReclaimWindow; tests may shorten it).
+	reclaimWindow time.Duration
+
+	// slotMu serialises lastWorker updates (restartWorker runs without mu).
+	slotMu     sync.Mutex
+	lastWorker map[int64]*relayWorker
+}
+
+// recentRelayOwner records the key that owned a shared target when its relay
+// session stopped, and when.
+type recentRelayOwner struct {
+	keyID int64
+	at    time.Time
 }
 
 // NewRelayManager creates a RelayManager bound to hub.
@@ -147,15 +183,20 @@ func NewRelayManager(hub *Hub, opts RelayManagerOptions) *RelayManager {
 		hub = NewHub()
 	}
 	return &RelayManager{
-		hub:      hub,
-		opts:     opts.withDefaults(),
-		sessions: make(map[int64]*relaySession),
+		hub:           hub,
+		opts:          opts.withDefaults(),
+		sessions:      make(map[int64]*relaySession),
+		owners:        make(map[int64]*relaySession),
+		recent:        make(map[int64]recentRelayOwner),
+		reclaimWindow: relayOwnerReclaimWindow,
+		lastWorker:    make(map[int64]*relayWorker),
 	}
 }
 
 // StartStream attaches a relay session to a live stream. loadTargets is called
 // once, under the manager lock after the session is registered, and returns
-// every configured relay (enabled or not); only enabled targets get workers.
+// every configured relay (enabled or not); only enabled targets with a secret
+// get an elected worker (other live keys sharing a target are put on standby).
 // Loading inside the lock guarantees a concurrent SyncTargets either observes
 // the new session or is reflected in the loaded list.
 func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTargetConfig) {
@@ -173,6 +214,8 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 		streamKeyID: keyID,
 		sub:         sub,
 		workers:     make(map[int64]*relayWorker),
+		targets:     make(map[int64]RelayTargetConfig),
+		standby:     make(map[int64]RelayTargetConfig),
 		stopCh:      make(chan struct{}),
 	}
 
@@ -198,6 +241,19 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 		return
 	}
 	m.sessions[keyID] = sess
+	affected := make(map[int64]struct{})
+	if old != nil && old != sess {
+		// A replacement publish for the same stream key keeps that key's active
+		// ownership of shared targets: hand the old session's ownership to the
+		// replacement before re-electing, so another live key bound to the same
+		// target does not take it over just because its stream started earlier.
+		for _, id := range old.targetIDs() {
+			affected[id] = struct{}{}
+			if m.owners[id] == old {
+				m.owners[id] = sess
+			}
+		}
+	}
 	var targets []RelayTargetConfig
 	if loadTargets != nil {
 		targets = loadTargets()
@@ -205,30 +261,57 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 	// Apply the loaded targets while still holding the manager lock so a
 	// concurrent SyncTargets (which needs the lock to find the session) cannot
 	// be overtaken by this older snapshot.
-	sess.syncWorkers(targets)
-	m.mu.Unlock()
+	for _, id := range sess.setTargets(targets) {
+		affected[id] = struct{}{}
+	}
 	if old != nil && old != sess {
 		old.stop()
 	}
+	for id := range affected {
+		m.reconcileTargetLocked(id)
+	}
+	m.mu.Unlock()
 
 	go sess.dispatch()
 }
 
 // SyncTargets reconciles the running session for streamKeyID with the latest
 // target list (hot add/remove/toggle/edit while live). It is a no-op when the
-// stream is offline.
+// stream is offline. Shared target ownership is re-elected for every target
+// whose desired config changed.
 func (m *RelayManager) SyncTargets(streamKeyID int64, targets []RelayTargetConfig) {
-	m.mu.Lock()
-	sess := m.sessions[streamKeyID]
-	m.mu.Unlock()
-	if sess == nil {
-		return
-	}
-	sess.syncWorkers(targets)
+	m.SyncTargetsBatch(map[int64][]RelayTargetConfig{streamKeyID: targets})
 }
 
-// RestartWorker force-reconnects a single relay worker. It returns false when
-// the stream is offline, the target is disabled, or no worker exists.
+// SyncTargetsBatch installs the latest target lists for several stream keys and
+// reconciles shared-target ownership once every list is in place. Use it
+// whenever an edit can change the desired state of a target on more than one
+// live key (target toggle/edit/delete, binding or candidate change): syncing
+// keys one at a time would let the first synced key be elected against other
+// sessions' stale lists (for example promoting a bystander to a target that is
+// being disabled, or electing a later-starting key over the earliest one).
+// Offline keys are ignored.
+func (m *RelayManager) SyncTargetsBatch(lists map[int64][]RelayTargetConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	affected := make(map[int64]struct{})
+	for keyID, targets := range lists {
+		sess := m.sessions[keyID]
+		if sess == nil {
+			continue
+		}
+		for _, id := range sess.setTargets(targets) {
+			affected[id] = struct{}{}
+		}
+	}
+	for id := range affected {
+		m.reconcileTargetLocked(id)
+	}
+}
+
+// RestartWorker force-reconnects a single relay worker of streamKeyID. It
+// returns false when the stream is offline, the target is disabled, the key is
+// only on standby for the target, or no worker exists.
 func (m *RelayManager) RestartWorker(streamKeyID, targetID int64) bool {
 	m.mu.Lock()
 	sess := m.sessions[streamKeyID]
@@ -239,39 +322,65 @@ func (m *RelayManager) RestartWorker(streamKeyID, targetID int64) bool {
 	return sess.restartWorker(targetID)
 }
 
-// RestartTarget force-reconnects targetID in every live session that relays
-// it (shared targets can be bound to several stream keys). It returns true
-// when at least one worker was restarted.
+// RestartTarget force-reconnects the active worker of targetID. A shared
+// target runs at most one worker (the elected owner key), so only that worker
+// is restarted. It returns true when the target had a running worker.
 func (m *RelayManager) RestartTarget(targetID int64) bool {
 	m.mu.Lock()
-	sessions := make([]*relaySession, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		sessions = append(sessions, s)
+	defer m.mu.Unlock()
+	sess := m.owners[targetID]
+	if sess == nil || m.sessions[sess.streamKeyID] != sess {
+		return false
 	}
-	m.mu.Unlock()
-	restarted := false
-	for _, s := range sessions {
-		if s.restartWorker(targetID) {
-			restarted = true
-		}
-	}
-	return restarted
+	return sess.restartWorker(targetID)
 }
 
-// StopStream stops the relay session belonging to stream (if it is still current).
+// ActiveStreamKey returns the stream key id currently elected to publish to
+// targetID, or 0 when no bound stream key is live (or the target is not
+// eligible).
+func (m *RelayManager) ActiveStreamKey(targetID int64) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sess := m.owners[targetID]; sess != nil && m.sessions[sess.streamKeyID] == sess {
+		return sess.streamKeyID
+	}
+	return 0
+}
+
+// StopStream stops the relay session belonging to stream (if it is still
+// current) and re-elects owners for every target it was bound to, so a standby
+// live key on a shared target takes over automatically.
 func (m *RelayManager) StopStream(stream *Stream) {
 	if stream == nil {
 		return
 	}
 	keyID := stream.Info().StreamKeyID
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	sess := m.sessions[keyID]
-	if sess != nil && sess.stream == stream {
-		delete(m.sessions, keyID)
+	if sess == nil || sess.stream != stream {
+		return
 	}
-	m.mu.Unlock()
-	if sess != nil && sess.stream == stream {
-		sess.stop()
+	m.detachSessionLocked(sess)
+}
+
+// detachSessionLocked removes s from the live sessions, stops its workers and
+// re-elects owners for every target it was bound to, so a standby live key on a
+// shared target takes over automatically. Targets s owned are recorded in
+// recent so a replacement session for the same key can reclaim them. The caller
+// holds m.mu.
+func (m *RelayManager) detachSessionLocked(s *relaySession) {
+	delete(m.sessions, s.streamKeyID)
+	affected := s.targetIDs()
+	now := time.Now()
+	for _, id := range affected {
+		if m.owners[id] == s {
+			m.recent[id] = recentRelayOwner{keyID: s.streamKeyID, at: now}
+		}
+	}
+	s.stop()
+	for _, id := range affected {
+		m.reconcileTargetLocked(id)
 	}
 }
 
@@ -283,6 +392,8 @@ func (m *RelayManager) StopAll() {
 		sessions = append(sessions, s)
 	}
 	m.sessions = make(map[int64]*relaySession)
+	m.owners = make(map[int64]*relaySession)
+	m.recent = make(map[int64]recentRelayOwner)
 	m.mu.Unlock()
 	for _, s := range sessions {
 		s.stop()
@@ -325,12 +436,17 @@ func (m *RelayManager) ActiveSessionCount() int {
 	return len(m.sessions)
 }
 
+// removeSession tears down s when its hub subscription closed (stream ended,
+// grace expired or the publisher was replaced). It mirrors StopStream so a
+// subscriber-close that wins the race against onPublishEnd still re-elects
+// owners and promotes a standby key.
 func (m *RelayManager) removeSession(s *relaySession) {
 	m.mu.Lock()
-	if m.sessions[s.streamKeyID] == s {
-		delete(m.sessions, s.streamKeyID)
+	defer m.mu.Unlock()
+	if m.sessions[s.streamKeyID] != s {
+		return
 	}
-	m.mu.Unlock()
+	m.detachSessionLocked(s)
 }
 
 // relaySession ties one live stream to its relay workers.
@@ -343,6 +459,11 @@ type relaySession struct {
 
 	mu      sync.Mutex
 	workers map[int64]*relayWorker
+	// targets is the latest desired target list (every bound target, enabled
+	// or not). standby holds eligible targets this session is bound to but is
+	// not elected to publish to because another live key owns them.
+	targets map[int64]RelayTargetConfig
+	standby map[int64]RelayTargetConfig
 	stopped bool
 }
 
@@ -353,7 +474,6 @@ func (s *relaySession) dispatch() {
 		case pkt, ok := <-s.sub.C:
 			if !ok {
 				s.mgr.removeSession(s)
-				s.stop()
 				return
 			}
 			s.mu.Lock()
@@ -384,6 +504,12 @@ func (s *relaySession) stop() {
 		workers = append(workers, w)
 		delete(s.workers, id)
 	}
+	for id := range s.targets {
+		delete(s.targets, id)
+	}
+	for id := range s.standby {
+		delete(s.standby, id)
+	}
 	s.mu.Unlock()
 	for _, w := range workers {
 		w.stop()
@@ -391,40 +517,225 @@ func (s *relaySession) stop() {
 	s.sub.Close()
 }
 
-func (s *relaySession) syncWorkers(targets []RelayTargetConfig) {
-	enabled := make(map[int64]RelayTargetConfig, len(targets))
-	for _, t := range targets {
-		// An enabled target without a secret (a one-time target waiting for
-		// this broadcast's key) has nothing to publish to; no worker runs until
-		// a secret is set.
-		if t.Enabled && t.StreamSecret != "" {
-			enabled[t.ID] = t
-		}
-	}
-
+// setTargets installs the session's desired target list and returns every
+// target id whose role may have changed (all new targets plus removed ones).
+func (s *relaySession) setTargets(targets []RelayTargetConfig) []int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
+		return nil
+	}
+	next := make(map[int64]RelayTargetConfig, len(targets))
+	affected := make([]int64, 0, len(targets)+len(s.targets))
+	for _, t := range targets {
+		next[t.ID] = t
+		affected = append(affected, t.ID)
+	}
+	for id := range s.targets {
+		if _, ok := next[id]; !ok {
+			affected = append(affected, id)
+		}
+	}
+	s.targets = next
+	return affected
+}
+
+// targetIDs returns the ids in the session's current desired target list.
+func (s *relaySession) targetIDs() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int64, 0, len(s.targets))
+	for id := range s.targets {
+		out = append(out, id)
+	}
+	return out
+}
+
+// applyTargetLocked makes the session's worker/standby state match cfg and its
+// elected role. active reports whether this session owns cfg.ID. The caller
+// holds the manager lock and this session's mu.
+func (s *relaySession) applyTargetLocked(cfg RelayTargetConfig, active bool) {
+	if s.stopped {
 		return
 	}
-	for id, w := range s.workers {
-		if _, keep := enabled[id]; !keep {
+	id := cfg.ID
+	if !active || !relayTargetEligible(cfg) {
+		if w, ok := s.workers[id]; ok {
 			w.stop()
 			delete(s.workers, id)
+		}
+		if !active && relayTargetEligible(cfg) {
+			// Eligible but owned by another live key: wait as a candidate
+			// without opening a second publish connection.
+			s.standby[id] = cfg
+		} else {
+			delete(s.standby, id)
+		}
+		return
+	}
+	delete(s.standby, id)
+	if w, ok := s.workers[id]; ok {
+		if sameConnectionTarget(w.config(), cfg) {
+			// Display-only change (name/platform/candidate): update metadata
+			// without dropping the live publish connection.
+			w.setConfig(cfg)
+			return
+		}
+		w.stop()
+		delete(s.workers, id)
+	}
+	s.startWorkerLocked(cfg)
+}
+
+// removeTargetLocked stops the session's worker for a target that is no longer
+// bound to its stream key and clears any standby state.
+func (s *relaySession) removeTargetLocked(targetID int64) {
+	if w, ok := s.workers[targetID]; ok {
+		w.stop()
+		delete(s.workers, targetID)
+	}
+	delete(s.standby, targetID)
+}
+
+func (s *relaySession) startWorkerLocked(cfg RelayTargetConfig) {
+	seed := s.mgr.hub.Cache(s.stream)
+	w := newRelayWorker(s, cfg, seed, s.mgr.opts)
+	s.mgr.slotMu.Lock()
+	prev := s.mgr.lastWorker[cfg.ID]
+	s.mgr.lastWorker[cfg.ID] = w
+	s.mgr.slotMu.Unlock()
+	if prev != nil {
+		// The new worker must not dial the platform until the previous worker
+		// for this target has closed its outbound connection, so a hot switch
+		// or failover never has two platform publishes open at once.
+		w.waitFor = prev.done
+	}
+	s.workers[cfg.ID] = w
+	go w.run()
+}
+
+// relayTargetEligible reports whether a live session may publish to a target:
+// the target is enabled and has a stream secret. An enabled one-time target
+// waiting for its next secret is not eligible (no worker, no standby entry).
+func relayTargetEligible(cfg RelayTargetConfig) bool {
+	return cfg.Enabled && cfg.StreamSecret != ""
+}
+
+// relaySessionOlder orders two live sessions for the default "first live wins"
+// election: earlier stream start first, then lower stream id, then lower
+// stream key id so the choice is deterministic.
+func relaySessionOlder(a, b *relaySession) bool {
+	if a.stream == nil || b.stream == nil {
+		return a.streamKeyID < b.streamKeyID
+	}
+	at, bt := a.stream.StartedAt(), b.stream.StartedAt()
+	if !at.Equal(bt) {
+		return at.Before(bt)
+	}
+	if a.stream.ID != b.stream.ID {
+		return a.stream.ID < b.stream.ID
+	}
+	return a.streamKeyID < b.streamKeyID
+}
+
+// reconcileTargetLocked elects which live session (if any) may publish to
+// targetID and applies the active/standby role to every session that has the
+// target in its desired list. Shared relay targets run at most one worker at a
+// time so two live bound stream keys never fight over the same platform
+// stream.
+//
+// Election order:
+//  1. the persisted candidate stream key (preferred_stream_key_id) when it is
+//     live and eligible;
+//  2. the key that owned the target and stopped within the reclaim window when
+//     it is live and eligible again (its replacement publish reconnected after
+//     the old session was torn down first);
+//  3. the current owner when it is still live and eligible (keeps ownership
+//     stable across target edits and replacement publishes of the same key);
+//  4. the earliest-started live bound stream (first live wins).
+//
+// The caller holds m.mu.
+func (m *RelayManager) reconcileTargetLocked(targetID int64) {
+	type eligibleSession struct {
+		sess *relaySession
+		cfg  RelayTargetConfig
+	}
+	var eligible []eligibleSession
+	candidateKey := int64(0)
+	for _, sess := range m.sessions {
+		sess.mu.Lock()
+		cfg, ok := sess.targets[targetID]
+		sess.mu.Unlock()
+		if !ok {
+			continue
+		}
+		if cfg.CandidateStreamKeyID != 0 {
+			candidateKey = cfg.CandidateStreamKeyID
+		}
+		if relayTargetEligible(cfg) {
+			eligible = append(eligible, eligibleSession{sess: sess, cfg: cfg})
 		}
 	}
-	for id, cfg := range enabled {
-		if w, ok := s.workers[id]; ok {
-			if sameConnectionTarget(w.config(), cfg) {
-				// Display-only change (name/platform): update metadata without
-				// dropping the live publish connection.
-				w.setConfig(cfg)
-				continue
+	if rec, ok := m.recent[targetID]; ok && time.Since(rec.at) > m.reclaimWindow {
+		delete(m.recent, targetID)
+	}
+	var owner *relaySession
+	if candidateKey != 0 {
+		for _, e := range eligible {
+			if e.sess.streamKeyID == candidateKey {
+				owner = e.sess
+				break
 			}
-			w.stop()
-			delete(s.workers, id)
 		}
-		s.startWorkerLocked(cfg)
+		if owner != nil {
+			// An explicit candidate supersedes a pending reclaim claim.
+			delete(m.recent, targetID)
+		}
+	}
+	if owner == nil {
+		if rec, ok := m.recent[targetID]; ok {
+			for _, e := range eligible {
+				if e.sess.streamKeyID == rec.keyID {
+					owner = e.sess
+					delete(m.recent, targetID)
+					break
+				}
+			}
+		}
+	}
+	if owner == nil {
+		if cur := m.owners[targetID]; cur != nil && m.sessions[cur.streamKeyID] == cur {
+			for _, e := range eligible {
+				if e.sess == cur {
+					owner = cur
+					break
+				}
+			}
+		}
+	}
+	if owner == nil && len(eligible) > 0 {
+		best := 0
+		for i := 1; i < len(eligible); i++ {
+			if relaySessionOlder(eligible[i].sess, eligible[best].sess) {
+				best = i
+			}
+		}
+		owner = eligible[best].sess
+	}
+	if owner != nil {
+		m.owners[targetID] = owner
+	} else {
+		delete(m.owners, targetID)
+	}
+	for _, sess := range m.sessions {
+		sess.mu.Lock()
+		cfg, ok := sess.targets[targetID]
+		if !ok {
+			sess.removeTargetLocked(targetID)
+		} else {
+			sess.applyTargetLocked(cfg, sess == owner)
+		}
+		sess.mu.Unlock()
 	}
 }
 
@@ -433,13 +744,6 @@ func (s *relaySession) syncWorkers(targets []RelayTargetConfig) {
 func sameConnectionTarget(a, b RelayTargetConfig) bool {
 	return a.ID == b.ID && a.StreamKeyID == b.StreamKeyID &&
 		a.RTMPURL == b.RTMPURL && a.StreamSecret == b.StreamSecret && a.Enabled == b.Enabled
-}
-
-func (s *relaySession) startWorkerLocked(cfg RelayTargetConfig) {
-	seed := s.mgr.hub.Cache(s.stream)
-	w := newRelayWorker(s, cfg, seed, s.mgr.opts)
-	s.workers[cfg.ID] = w
-	go w.run()
 }
 
 func (s *relaySession) restartWorker(targetID int64) bool {
@@ -462,11 +766,14 @@ func (s *relaySession) restartWorker(targetID int64) bool {
 func (s *relaySession) snapshot() []RelayRuntime {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]RelayRuntime, 0, len(s.workers))
+	out := make([]RelayRuntime, 0, len(s.workers)+len(s.standby))
 	for id, w := range s.workers {
 		rt := w.status()
 		rt.TargetID = id
 		out = append(out, rt)
+	}
+	for id := range s.standby {
+		out = append(out, RelayRuntime{TargetID: id, State: RelayStateStandby})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].TargetID < out[j].TargetID })
 	return out
@@ -490,6 +797,13 @@ type relayWorker struct {
 	cancel context.CancelFunc
 	stopCh chan struct{}
 	once   sync.Once
+	// done is closed when run exits, after the outbound connection (if any)
+	// has been closed.
+	done chan struct{}
+	// waitFor, when set before run starts, is the done channel of the previous
+	// worker for the same target; run waits for it before connecting so two
+	// platform publishes never overlap.
+	waitFor <-chan struct{}
 
 	mu       sync.Mutex
 	queue    []Packet
@@ -540,6 +854,7 @@ func newRelayWorker(sess *relaySession, cfg RelayTargetConfig, seed []Packet, op
 		ctx:         ctx,
 		cancel:      cancel,
 		stopCh:      make(chan struct{}),
+		done:        make(chan struct{}),
 		queue:       make([]Packet, 0, opts.QueueSize),
 		notify:      make(chan struct{}, 1),
 		state:       RelayStateConnecting,
@@ -820,6 +1135,14 @@ func (w *relayWorker) connect() (*Client, error) {
 // cases the worker ends in the "error" state with RetryExhausted set until it
 // is force-restarted or the target is retargeted.
 func (w *relayWorker) run() {
+	defer close(w.done)
+	if w.waitFor != nil {
+		select {
+		case <-w.waitFor:
+		case <-w.stopCh:
+			return
+		}
+	}
 	backoff := w.opts.BaseBackoff
 	failures := 0 // consecutive failed attempts (connect failure or short-lived connection)
 	firstAttempt := true

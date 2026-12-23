@@ -199,6 +199,13 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
 `,
+	// v9: candidate stream key for shared relay targets. When several bound
+	// stream keys are live at once only the candidate (preferred) key publishes
+	// to the target; NULL means automatic (first live key wins). The column is
+	// cleared automatically when the key is unbound or deleted.
+	`
+ALTER TABLE relay_targets ADD COLUMN preferred_stream_key_id INTEGER REFERENCES stream_keys(id) ON DELETE SET NULL;
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.
