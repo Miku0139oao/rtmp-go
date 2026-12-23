@@ -7,6 +7,7 @@ package record
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,8 @@ const (
 	// falls behind the buffer fills and the hub drops packets for this
 	// subscriber only (non-blocking); the recording stays a valid FLV file.
 	subBuffer = 512
-	// stopTimeout bounds how long Stop waits for a writer to flush its file.
+	// stopTimeout bounds how long Close/CloseAll wait for in-flight writers to
+	// flush their files.
 	stopTimeout = 10 * time.Second
 	// sweepInterval is how often expired recordings are removed when a
 	// retention period is configured.
@@ -86,8 +88,11 @@ type Manager struct {
 
 	totalBytes atomic.Int64
 
-	mu     sync.Mutex
-	active map[uint64]*recording
+	mu       sync.Mutex
+	active   map[uint64]*recording
+	stopping map[*recording]struct{}
+	closed   bool
+	wg       sync.WaitGroup
 
 	stopSweep chan struct{}
 	sweepDone chan struct{}
@@ -108,7 +113,12 @@ func NewManager(hub *rtmp.Hub, opts Options) *Manager {
 	if opts.Dir == "" {
 		opts.Dir = "./data/recordings"
 	}
-	m := &Manager{hub: hub, opts: opts, active: make(map[uint64]*recording)}
+	m := &Manager{
+		hub:      hub,
+		opts:     opts,
+		active:   make(map[uint64]*recording),
+		stopping: make(map[*recording]struct{}),
+	}
 	if opts.Enabled {
 		m.totalBytes.Store(scanDirSize(opts.Dir))
 		if opts.Retention > 0 {
@@ -148,6 +158,9 @@ func (m *Manager) Start(stream *rtmp.Stream) {
 	info := stream.Info()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
 	if _, exists := m.active[stream.ID]; exists {
 		return
 	}
@@ -166,47 +179,78 @@ func (m *Manager) Start(stream *rtmp.Stream) {
 		state:     StateRecording,
 	}
 	m.active[stream.ID] = rec
+	m.wg.Add(1)
 	go m.run(rec)
 }
 
-// Stop finishes the recording for stream (if any), flushing and closing the
-// FLV file before returning.
+// Stop signals the recording for stream (if any) to finish. It never waits for
+// disk I/O: the writer flushes and closes the FLV file in the background, so a
+// slow disk cannot stall stream teardown or hold stream-key locks. Close and
+// CloseAll wait for pending flushes.
 func (m *Manager) Stop(stream *rtmp.Stream) {
 	if m == nil || stream == nil {
 		return
 	}
 	m.mu.Lock()
 	rec := m.active[stream.ID]
-	if rec != nil && rec.stream == stream {
-		delete(m.active, stream.ID)
-	} else {
-		rec = nil
-	}
-	m.mu.Unlock()
-	if rec == nil {
+	if rec == nil || rec.stream != stream {
+		m.mu.Unlock()
 		return
 	}
-	m.stopRecording(rec)
+	delete(m.active, stream.ID)
+	pending := false
+	select {
+	case <-rec.done:
+		// The writer already finished (size limit or write error); only the
+		// visible status needs to be dropped.
+	default:
+		m.stopping[rec] = struct{}{}
+		pending = true
+	}
+	m.mu.Unlock()
+	if pending {
+		rec.stopOnce.Do(func() { close(rec.stopCh) })
+	}
 }
 
-// CloseAll finishes every active recording, flushing and closing each file.
+// CloseAll signals every active recording to finish and waits (bounded) for
+// their files to be flushed and closed. It does not prevent later Start calls.
 func (m *Manager) CloseAll() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	recs := make([]*recording, 0, len(m.active))
 	for id, rec := range m.active {
-		recs = append(recs, rec)
 		delete(m.active, id)
+		select {
+		case <-rec.done:
+		default:
+			m.stopping[rec] = struct{}{}
+			rec.stopOnce.Do(func() { close(rec.stopCh) })
+		}
 	}
+	for rec := range m.stopping {
+		rec.stopOnce.Do(func() { close(rec.stopCh) })
+	}
+	pending := len(m.stopping)
 	m.mu.Unlock()
-	for _, rec := range recs {
-		m.stopRecording(rec)
+	if pending == 0 {
+		return
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(stopTimeout):
+		m.logf("record: timed out waiting for %d recording(s) to flush", pending)
 	}
 }
 
-// Close stops the retention sweeper and finishes every active recording.
+// Close stops the retention sweeper, prevents new recordings from starting and
+// finishes every active recording (waiting bounded for pending flushes).
 func (m *Manager) Close() {
 	if m == nil {
 		return
@@ -217,16 +261,10 @@ func (m *Manager) Close() {
 			<-m.sweepDone
 		}
 	})
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
 	m.CloseAll()
-}
-
-func (m *Manager) stopRecording(rec *recording) {
-	rec.stopOnce.Do(func() { close(rec.stopCh) })
-	select {
-	case <-rec.done:
-	case <-time.After(stopTimeout):
-		m.logf("record: stream %d (key #%d): timed out waiting for recording to flush", rec.stream.ID, rec.keyID)
-	}
 }
 
 // Status returns the recording status for streamID, if a recording session
@@ -254,8 +292,22 @@ func (m *Manager) Status(streamID uint64) (Status, bool) {
 // run writes one recording. It owns the file and the recording goroutine.
 func (m *Manager) run(rec *recording) {
 	sub := rec.sub
-	defer sub.Close()
-	defer close(rec.done)
+	defer func() {
+		sub.Close()
+		m.mu.Lock()
+		rec.mu.Lock()
+		state := rec.state
+		rec.mu.Unlock()
+		if state == StateRecording && m.active[rec.stream.ID] == rec {
+			// The hub closed the subscription without a Stop call; there is
+			// no finished session worth reporting.
+			delete(m.active, rec.stream.ID)
+		}
+		delete(m.stopping, rec)
+		close(rec.done)
+		m.mu.Unlock()
+		m.wg.Done()
+	}()
 
 	setState := func(state string) {
 		rec.mu.Lock()
@@ -279,11 +331,6 @@ func (m *Manager) run(rec *recording) {
 		setState(StateError)
 		return
 	}
-	m.logf("record: stream %d (key #%d): recording to %s", rec.stream.ID, rec.keyID, name)
-	rec.mu.Lock()
-	rec.filename = name
-	rec.mu.Unlock()
-
 	w := &flvWriter{m: m, f: f, rec: rec, awaitingKey: true}
 	removeEmpty := func() { _ = f.Close(); _ = os.Remove(filepath.Join(m.opts.Dir, name)) }
 	state := StateRecording
@@ -300,6 +347,12 @@ func (m *Manager) run(rec *recording) {
 		setState(state)
 		return
 	}
+	// Only expose the filename once the header was written, so an error status
+	// never points at a deleted file.
+	rec.mu.Lock()
+	rec.filename = name
+	rec.mu.Unlock()
+	m.logf("record: stream %d (key #%d): recording to %s", rec.stream.ID, rec.keyID, name)
 
 	process := func(pkt rtmp.Packet) (done bool) {
 		limit, err := w.writeTag(pkt)
@@ -321,9 +374,15 @@ func (m *Manager) run(rec *recording) {
 
 	// A recording that started mid-broadcast is primed with the hub's cached
 	// metadata, sequence headers and GOP so the file is immediately decodable.
+priming:
 	for _, pkt := range rec.init {
+		select {
+		case <-rec.stopCh:
+			break priming
+		default:
+		}
 		if process(pkt) {
-			break
+			break priming
 		}
 	}
 
@@ -334,17 +393,16 @@ loop:
 		}
 		select {
 		case <-rec.stopCh:
-			// Flush packets already buffered by the hub, then finalize.
-			for {
-				select {
-				case pkt, ok := <-sub.C:
-					if !ok || process(pkt) {
-						break loop
-					}
-				default:
-					break loop
+			// Stop receiving new packets first; the channel is then closed
+			// after its buffered packets, so the drain is bounded by the
+			// subscriber buffer instead of racing a live publisher.
+			sub.Close()
+			for pkt := range sub.C {
+				if process(pkt) {
+					break
 				}
 			}
+			break loop
 		case pkt, ok := <-sub.C:
 			if !ok {
 				break loop
@@ -398,6 +456,8 @@ type flvWriter struct {
 	epoch       uint64
 	haveEpoch   bool
 	awaitingKey bool
+	lastTS      uint32
+	haveTS      bool
 	hasAudio    bool
 	hasVideo    bool
 	written     int64
@@ -428,8 +488,12 @@ func (w *flvWriter) writeHeader() (limit bool, err error) {
 	if !w.reserve(int64(len(hdr))) {
 		return true, nil
 	}
-	if _, err := w.f.Write(hdr); err != nil {
+	if n, err := w.f.Write(hdr); err != nil || n != len(hdr) {
+		// The caller removes the file on a header failure.
 		w.m.totalBytes.Add(-int64(len(hdr)))
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return false, err
 	}
 	w.written = int64(len(hdr))
@@ -449,6 +513,15 @@ func (w *flvWriter) writeTag(pkt rtmp.Packet) (limit bool, err error) {
 	default:
 		return false, nil
 	}
+	// A publisher reconnect during the ingest grace period changes the packet
+	// epoch: continue timestamps monotonically and wait for a fresh keyframe so
+	// the new GOP starts cleanly (delta frames before it are skipped).
+	if w.haveEpoch && pkt.Epoch != w.epoch {
+		w.rebaser.Discontinuity()
+		w.awaitingKey = true
+	}
+	w.epoch = pkt.Epoch
+	w.haveEpoch = true
 	// A recording started mid-GOP must not lead with undecodable video delta
 	// frames; wait for the next keyframe.
 	if pkt.IsVideo() && !pkt.IsSeqHeader && w.awaitingKey {
@@ -457,16 +530,15 @@ func (w *flvWriter) writeTag(pkt rtmp.Packet) (limit bool, err error) {
 		}
 		w.awaitingKey = false
 	}
-	ts := uint32(0)
+	var ts uint32
 	if pkt.IsMedia() && !pkt.IsSeqHeader {
-		// Continue monotonically across a publisher reconnect during the ingest
-		// grace period (packet epoch change).
-		if w.haveEpoch && pkt.Epoch != w.epoch {
-			w.rebaser.Discontinuity()
-		}
-		w.epoch = pkt.Epoch
-		w.haveEpoch = true
 		ts = w.rebaser.Map(pkt.Timestamp)
+		w.lastTS = ts
+		w.haveTS = true
+	} else if w.haveTS {
+		// Stamp sequence headers and metadata with the latest media timestamp;
+		// writing 0 mid-file would look like a backward jump to players.
+		ts = w.lastTS
 	}
 	tagType := pkt.TypeID
 	if tagType == rtmp.MsgDataAMF0 {
@@ -486,9 +558,24 @@ func (w *flvWriter) writeTag(pkt rtmp.Packet) (limit bool, err error) {
 	if w.m.opts.slowWrite > 0 {
 		time.Sleep(w.m.opts.slowWrite)
 	}
-	if _, err := w.f.Write(buf); err != nil {
-		w.m.totalBytes.Add(-size)
-		return false, err
+	n, werr := w.f.Write(buf)
+	if werr != nil || n != len(buf) {
+		if n == len(buf) {
+			// The whole tag reached the file despite the reported error; keep
+			// the reservation and stop recording.
+			return false, werr
+		}
+		if terr := w.f.Truncate(w.written); terr != nil {
+			// The partial tag could not be rolled back; keep accounting for the
+			// bytes that did reach the file.
+			w.m.totalBytes.Add(-(size - int64(n)))
+		} else {
+			w.m.totalBytes.Add(-size)
+		}
+		if werr == nil {
+			werr = io.ErrShortWrite
+		}
+		return false, werr
 	}
 	w.written += size
 	return false, nil

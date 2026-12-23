@@ -122,20 +122,24 @@ func TestRecordWritesPlayableFLVAndContinuesAcrossGraceResume(t *testing.T) {
 		t.Fatal("BeginGrace returned false")
 	}
 	key2 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x77, 0x88}
+	earlyDelta := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0x66, 0x77}
 	delta2 := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0x99, 0xAA}
 	resumed, replaced := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: secretKey, StreamKeyID: 7, UserID: 1}, func() {})
 	if resumed != stream || replaced != nil {
 		t.Fatalf("resume = (%p, %p), want the same stream", resumed, replaced)
 	}
 	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: vseq, IsSeqHeader: true})
+	// A delta frame before the resumed keyframe must be skipped again.
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 0, Payload: earlyDelta})
 	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 0, Payload: key2, IsKeyFrame: true})
 	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 40, Payload: delta2})
 
-	// Stopping finalizes the file synchronously.
+	// Stop only signals the writer; CloseAll waits for the background flush.
 	m.Stop(stream)
 	if _, ok := m.Status(stream.ID); ok {
 		t.Fatal("status still present after Stop")
 	}
+	m.CloseAll()
 
 	path := onlyFile(t, dir)
 	name := filepath.Base(path)
@@ -161,7 +165,9 @@ func TestRecordWritesPlayableFLVAndContinuesAcrossGraceResume(t *testing.T) {
 		{9, 0, key1},
 		{9, 40, delta1},
 		{8, 40, audio1},
-		{9, 0, vseq},
+		// Sequence headers carry the latest media timestamp once media exists
+		// so players do not see a backward jump after the resume.
+		{9, 40, vseq},
 		{9, 40, key2},
 		{9, 80, delta2},
 	}
@@ -195,6 +201,7 @@ func TestRecordHotStartWaitsForKeyframe(t *testing.T) {
 	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 4080, Payload: later})
 
 	m.Stop(stream)
+	m.CloseAll()
 	flags, tags := parseFLVFile(t, onlyFile(t, dir))
 	if flags != 0x05 {
 		t.Fatalf("FLV flags = %#x, want audio+video 0x05", flags)
@@ -245,6 +252,7 @@ func TestRecordSizeLimitStopsAndDoesNotBlockPublish(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	m.Stop(stream)
+	m.CloseAll()
 	path := onlyFile(t, dir)
 	info, err := os.Stat(path)
 	if err != nil {
@@ -295,6 +303,7 @@ func TestRecordSlowDiskDropsInsteadOfBlocking(t *testing.T) {
 		t.Fatal("expected the bounded recording queue to drop packets while the disk writer was slow")
 	}
 	m.Stop(stream)
+	m.CloseAll()
 	flags, tags := parseFLVFile(t, onlyFile(t, dir))
 	if flags != 0x04 || len(tags) == 0 {
 		t.Fatalf("recording flags=%#x tags=%d, want a valid audio-only FLV", flags, len(tags))
@@ -414,6 +423,7 @@ func TestRecordHotStartPrimesFromHubCache(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	m.Stop(stream)
+	m.CloseAll()
 
 	flags, tags := parseFLVFile(t, onlyFile(t, dir))
 	if flags != 0x05 {
@@ -429,5 +439,128 @@ func TestRecordHotStartPrimesFromHubCache(t *testing.T) {
 		if tags[i].Type != wantTypes[i] || tags[i].TS != wantTS[i] || !bytes.Equal(tags[i].Data, wantData[i]) {
 			t.Fatalf("tag %d = type %d ts %d, want type %d ts %d", i, tags[i].Type, tags[i].TS, wantTypes[i], wantTS[i])
 		}
+	}
+}
+
+func TestRecordStopIsNonBlockingAndCloseWaitsForFlush(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	m := NewManager(hub, Options{Enabled: true, Dir: dir, slowWrite: 5 * time.Millisecond})
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "flush-key", StreamKeyID: 9, UserID: 1}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+	payload := bytes.Repeat([]byte{0xEE}, 20)
+	for i := 0; i < 200; i++ {
+		hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: uint32(i * 20), Payload: payload})
+	}
+	// Let the writer start and queue packets behind the slow disk.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if st, ok := m.Status(stream.ID); ok && st.Bytes > 13 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("recording did not start writing")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Stop must return immediately even though hundreds of milliseconds of
+	// buffered writes are still pending.
+	start := time.Now()
+	m.Stop(stream)
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("Stop blocked for %s; it must only signal the writer", elapsed)
+	}
+	// Close waits for the in-flight flush (bounded), leaving a complete file.
+	m.Close()
+	flags, tags := parseFLVFile(t, onlyFile(t, dir))
+	if flags != 0x04 || len(tags) == 0 {
+		t.Fatalf("recording flags=%#x tags=%d, want a finalized audio-only FLV", flags, len(tags))
+	}
+	// After Close, new recordings must not start.
+	m.Start(stream)
+	if _, ok := m.Status(stream.ID); ok {
+		t.Fatal("Start after Close began a recording")
+	}
+}
+
+func TestRecordDirectoryErrorReportsErrorState(t *testing.T) {
+	hub := rtmp.NewHub()
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "not-a-dir")
+	if err := os.WriteFile(dir, []byte("x"), 0o640); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	m := NewManager(hub, Options{Enabled: true, Dir: dir})
+	defer m.Close()
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "err-key", StreamKeyID: 10, UserID: 1}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+	deadline := time.Now().Add(2 * time.Second)
+	var st Status
+	for {
+		var ok bool
+		st, ok = m.Status(stream.ID)
+		if ok && st.State == StateError {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status = %+v ok=%v, want state %q", st, ok, StateError)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st.Filename != "" {
+		t.Fatalf("error status filename = %q, want empty", st.Filename)
+	}
+	if got := m.totalBytes.Load(); got != 0 {
+		t.Fatalf("total bytes after directory error = %d, want 0", got)
+	}
+	m.Stop(stream)
+	if _, ok := m.Status(stream.ID); ok {
+		t.Fatal("status still present after Stop following error state")
+	}
+}
+
+func TestRecordRetentionSweepKeepsActiveFile(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	m := NewManager(hub, Options{Enabled: true, Dir: dir, Retention: 24 * time.Hour})
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "sweep-key", StreamKeyID: 11, UserID: 1}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: 0, Payload: []byte{0xAF, 0x01, 0x00}})
+	deadline := time.Now().Add(2 * time.Second)
+	var path string
+	for {
+		if st, ok := m.Status(stream.ID); ok && st.Bytes > 0 && st.Filename != "" {
+			path = filepath.Join(dir, st.Filename)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("recording did not start writing")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatalf("chtimes active recording: %v", err)
+	}
+	if removed := m.sweepExpired(time.Now()); removed != 0 {
+		t.Fatalf("sweepExpired removed %d file(s), want 0 (active recording must be kept)", removed)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("active recording deleted by retention sweep: %v", err)
+	}
+	m.Stop(stream)
+	m.CloseAll()
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatalf("chtimes finished recording: %v", err)
+	}
+	if removed := m.sweepExpired(time.Now()); removed != 1 {
+		t.Fatalf("sweepExpired removed %d file(s), want 1 after the recording ended", removed)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expired finished recording still present: %v", err)
 	}
 }

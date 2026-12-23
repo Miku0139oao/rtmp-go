@@ -109,54 +109,62 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 	}
 	unlock := lc.locker.Lock(s.Info().StreamKeyID)
 	defer unlock()
-	lc.cleanupMu.Lock()
-	defer lc.cleanupMu.Unlock()
-	if lc.shuttingDown.Load() {
-		return
-	}
-	lc.relays.StartStream(s, func() []rtmp.RelayTargetConfig {
-		ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
-		defer cancel()
-		targets, err := lc.db.ListRelayTargetsByStreamKey(ctx, s.Info().StreamKeyID)
-		if err != nil {
-			lc.log("load relay targets for stream key %d: %v", s.Info().StreamKeyID, err)
+	// Relays are started under cleanupMu; the recording start does not touch
+	// relay state or one-time secrets, so it runs outside cleanupMu.
+	func() {
+		lc.cleanupMu.Lock()
+		defer lc.cleanupMu.Unlock()
+		if lc.shuttingDown.Load() {
+			return
 		}
-		cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
-		startSecrets := make(map[int64]string)
-		for _, t := range targets {
-			if t.IsOneTime && t.StreamSecret != "" {
-				startSecrets[t.ID] = t.StreamSecret
+		lc.relays.StartStream(s, func() []rtmp.RelayTargetConfig {
+			ctx, cancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
+			defer cancel()
+			targets, err := lc.db.ListRelayTargetsByStreamKey(ctx, s.Info().StreamKeyID)
+			if err != nil {
+				lc.log("load relay targets for stream key %d: %v", s.Info().StreamKeyID, err)
 			}
-			cfgs = append(cfgs, rtmp.RelayTargetConfig{
-				ID:           t.ID,
-				StreamKeyID:  s.Info().StreamKeyID,
-				Platform:     t.Platform,
-				Name:         t.Name,
-				RTMPURL:      t.RTMPURL,
-				StreamSecret: t.StreamSecret,
-				Enabled:      t.IsEnabled,
-				IsOneTime:    t.IsOneTime,
-			})
-		}
-		// A new broadcast takes over cleanup for this key. Carry over entries
-		// parked by a replaced broadcast that never started so one-time secrets
-		// from the previous broadcast are still consumed when this one ends;
-		// fresh entries win because they reflect what this broadcast uses.
-		if prev, ok := lc.pendingSecrets.LoadAndDelete(s.Info().StreamKeyID); ok {
-			if old, ok := prev.(map[int64]string); ok {
-				for id, secret := range old {
-					if _, exists := startSecrets[id]; !exists {
-						startSecrets[id] = secret
+			cfgs := make([]rtmp.RelayTargetConfig, 0, len(targets))
+			startSecrets := make(map[int64]string)
+			for _, t := range targets {
+				if t.IsOneTime && t.StreamSecret != "" {
+					startSecrets[t.ID] = t.StreamSecret
+				}
+				cfgs = append(cfgs, rtmp.RelayTargetConfig{
+					ID:           t.ID,
+					StreamKeyID:  s.Info().StreamKeyID,
+					Platform:     t.Platform,
+					Name:         t.Name,
+					RTMPURL:      t.RTMPURL,
+					StreamSecret: t.StreamSecret,
+					Enabled:      t.IsEnabled,
+					IsOneTime:    t.IsOneTime,
+				})
+			}
+			// A new broadcast takes over cleanup for this key. Carry over entries
+			// parked by a replaced broadcast that never started so one-time secrets
+			// from the previous broadcast are still consumed when this one ends;
+			// fresh entries win because they reflect what this broadcast uses.
+			if prev, ok := lc.pendingSecrets.LoadAndDelete(s.Info().StreamKeyID); ok {
+				if old, ok := prev.(map[int64]string); ok {
+					for id, secret := range old {
+						if _, exists := startSecrets[id]; !exists {
+							startSecrets[id] = secret
+						}
 					}
 				}
 			}
-		}
-		lc.startSecrets.Store(s, startSecrets)
-		return cfgs
-	})
+			lc.startSecrets.Store(s, startSecrets)
+			return cfgs
+		})
+	}()
+	if lc.shuttingDown.Load() {
+		return
+	}
 	if lc.recorder != nil && lc.recorder.Enabled() {
 		// Recording is independent of relay targets; the per-key toggle is read
-		// fresh so edits made just before the broadcast are honoured.
+		// fresh so edits made just before the broadcast are honoured. Start is
+		// non-blocking (the writer runs on its own goroutine).
 		rctx, rcancel := context.WithTimeout(context.Background(), oneTimeCleanupTimeout)
 		key, kerr := lc.db.GetStreamKey(rctx, s.Info().StreamKeyID)
 		rcancel()
@@ -208,13 +216,16 @@ func (lc *relayLifecycle) FinalizeKickedStream(s *rtmp.Stream) {
 // the last live broadcast using them ends.
 func (lc *relayLifecycle) finalizeStream(s *rtmp.Stream) {
 	keyID := s.Info().StreamKeyID
+	if lc.recorder != nil {
+		// Signal the backup recording to finish even during shutdown. Stop is
+		// non-blocking: the writer flushes and closes the file in the
+		// background, so this never holds cleanupMu or the stream-key lock on
+		// disk I/O.
+		lc.recorder.Stop(s)
+	}
 	lc.cleanupMu.Lock()
 	defer lc.cleanupMu.Unlock()
 	lc.relays.StopStream(s)
-	if lc.recorder != nil {
-		// Finalize (flush and close) the backup recording even during shutdown.
-		lc.recorder.Stop(s)
-	}
 	v, hasEntry := lc.startSecrets.LoadAndDelete(s)
 	if lc.shuttingDown.Load() {
 		return

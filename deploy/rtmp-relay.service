@@ -63,7 +63,8 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-# The only writable path the service needs (SQLite DB + WAL files).
+# The only writable path the service needs (SQLite DB + WAL files and, when
+# RECORD_ENABLED=true, the FLV recordings under RECORD_DIR=/var/lib/rtmp-relay/recordings).
 ReadWritePaths=/var/lib/rtmp-relay
 # Certificate directory is only read during TLS handshakes.
 ReadOnlyPaths=/var/lib/caddy

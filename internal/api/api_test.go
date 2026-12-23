@@ -2276,8 +2276,64 @@ func TestRecordingStatusAndPerKeyToggle(t *testing.T) {
 	if _, ok := rec.Status(stream.ID); !ok {
 		t.Fatal("recording did not restart after per-key enable on the live stream")
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) < 2 {
-		t.Fatalf("recordings after off/on toggle = %d (err %v), want 2 files", len(entries), err)
+	// The previous file was already created before the toggle; the new
+	// recording creates its file asynchronously on its writer goroutine.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		entries, err := os.ReadDir(dir)
+		if err == nil && len(entries) >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recordings after off/on toggle = %d (err %v), want 2 files", len(entries), err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestServerInfoRecordDisabledWithoutRecorder(t *testing.T) {
+	e := newTestEnvWith(t, nil)
+	status, info, _ := e.do("GET", "/api/v1/server-info", e.adminTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("server-info: status %d body %v", status, info)
+	}
+	if info["record_enabled"] != false {
+		t.Fatalf("server-info record_enabled = %v, want false when no recorder is configured", info["record_enabled"])
+	}
+}
+
+func TestStreamKeyRecordEnabledCreateUpdate(t *testing.T) {
+	e := newTestEnvWith(t, nil)
+	status, m, _ := e.do("POST", "/api/v1/stream-keys", e.adminTok, map[string]any{
+		"app_name": "live", "title": "No Rec", "record_enabled": false,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create stream key: status %d body %v", status, m)
+	}
+	keyObj := m["stream_key"].(map[string]any)
+	if keyObj["record_enabled"] != false {
+		t.Fatalf("created record_enabled = %v, want false", keyObj["record_enabled"])
+	}
+	keyPath := "/api/v1/stream-keys/" + strconv.FormatInt(int64(num(t, keyObj, "id")), 10)
+
+	// Updating an unrelated field must preserve record_enabled=false.
+	status, m, _ = e.do("PUT", keyPath, e.adminTok, map[string]any{"title": "Renamed"})
+	if status != http.StatusOK {
+		t.Fatalf("update title: status %d body %v", status, m)
+	}
+	keyObj = m["stream_key"].(map[string]any)
+	if keyObj["title"] != "Renamed" || keyObj["record_enabled"] != false {
+		t.Fatalf("after title update = %v, want title Renamed and record_enabled false", keyObj)
+	}
+
+	status, m, _ = e.do("PUT", keyPath, e.adminTok, map[string]any{"record_enabled": true})
+	if status != http.StatusOK || m["stream_key"].(map[string]any)["record_enabled"] != true {
+		t.Fatalf("enable recording: status %d body %v", status, m)
+	}
+
+	// Creating without the field still defaults to recording enabled.
+	status, m, _ = e.do("POST", "/api/v1/stream-keys", e.adminTok, map[string]any{"app_name": "live", "title": "Default"})
+	if status != http.StatusCreated || m["stream_key"].(map[string]any)["record_enabled"] != true {
+		t.Fatalf("default create: status %d body %v, want record_enabled true", status, m)
 	}
 }

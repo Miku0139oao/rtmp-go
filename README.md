@@ -184,9 +184,9 @@ docker compose up -d --build
 | 變數 | 預設值 | 說明 |
 |---|---|---|
 | `RECORD_ENABLED` | `false` | 是否啟用本地 FLV 備份錄影（全域總開關）；關閉時不論金鑰設定都不錄影 |
-| `RECORD_DIR` | `./data/recordings` | 錄影檔輸出目錄；檔名只含金鑰資料列 ID、UTC 開播時間與執行期 stream id，不含推流金鑰明文 |
-| `RECORD_MAX_SIZE_MB` | `0` | 單一錄影檔大小上限（MiB）；`0` 代表不限。達到上限時該場錄影收尾停止，串流狀態顯示 `limit_reached` |
-| `RECORD_MAX_TOTAL_GB` | `10` | 錄影目錄總容量上限（GiB）；`0` 代表不限。達到上限時停止錄影（`limit_reached`） |
+| `RECORD_DIR` | `./data/recordings` | 錄影檔輸出目錄（`deploy/rtmp-relay.service` 部署時請用 `/var/lib/rtmp-relay/recordings`，見 `deploy/env.example`）；檔名只含金鑰資料列 ID、UTC 開播時間與執行期 stream id，不含推流金鑰明文 |
+| `RECORD_MAX_SIZE_MB` | `0` | 單一錄影檔大小上限（MiB）；`0` 代表不限。達到上限時該場錄影收尾停止，串流的 `recording.state` 顯示 `limit_reached`（`stream.state` 仍是直播／重連狀態） |
+| `RECORD_MAX_TOTAL_GB` | `10` | 錄影目錄總容量上限（GiB）；`0` 代表不限。達到上限時停止錄影（`recording.state=limit_reached`） |
 | `RECORD_RETENTION_DAYS` | `0` | 自動刪除超過天數的 `.flv` 錄影檔（啟動時與每小時清理）；`0` 代表永久保留 |
 
 ## 建置與開發
@@ -269,7 +269,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - 全域總開關是 `RECORD_ENABLED`（預設 `false`）；開啟後每把推流金鑰預設錄影，可在推流金鑰的編輯視窗逐把開關（`record_enabled`），直播中切換會立即開始／收尾當場錄影。
 - 錄影直接寫入 FLV 容器（Header、onMetaData、Sequence Headers、連續 Tag），開錄時若已錯過關鍵影格會先等下一顆關鍵影格才寫入影像；推流端在斷線緩衝期間重連接回時，同一場錄影會持續、時間戳保持單調遞增，不會切成兩個檔。
 - 寫檔由每場錄影獨立的 goroutine 與有界佇列（512 個封包）負責；佇列滿載時只會丟棄錄影封包並在收尾 log 記錄，RTMP 入站、預覽與轉推完全不受影響。
-- 推流正常結束、管理員踢流、斷線緩衝逾時或伺服器優雅關閉時都會 flush 並關閉檔案；大小上限（`RECORD_MAX_SIZE_MB`／`RECORD_MAX_TOTAL_GB`）達到時收尾目前檔案並記錄 `limit_reached`，WebUI 的活躍串流頁會標示錄影狀態與容量上限警告。
+- 推流正常結束、管理員踢流、斷線緩衝逾時或伺服器優雅關閉時都會 flush 並關閉檔案；大小上限（`RECORD_MAX_SIZE_MB`／`RECORD_MAX_TOTAL_GB`）達到時收尾目前檔案並將 `recording.state` 標為 `limit_reached`（不影響串流本身），WebUI 的活躍串流頁會標示錄影狀態與容量上限警告。
 - 超過 `RECORD_RETENTION_DAYS` 的錄影檔會在啟動與每小時自動清除；`RECORD_DIR` 內的檔案請視為備份資料，自行搭配磁碟監控。
 
 </details>

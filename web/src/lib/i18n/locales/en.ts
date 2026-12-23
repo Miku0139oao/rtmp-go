@@ -308,6 +308,7 @@ export const en: Record<MessageKey, string> = {
   'streams.reconnectingHint':
     'Publisher disconnected — keeping relays alive while waiting to reconnect',
   'streams.recordingBadge': 'REC',
+  'streams.recordingTooltip': 'Recording to {filename}',
   'streams.recordingLimitBadge': 'Recording stopped',
   'streams.recordingLimitTooltip': 'Recording capacity limit reached',
   'streams.recordingErrorBadge': 'Recording failed',
@@ -438,6 +439,8 @@ export const en: Record<MessageKey, string> = {
   'targets.toggleKeyAria': 'Enable or disable stream key "{name}"',
   'targets.keyDvrBadge': 'DVR',
   'targets.keyDvrTitle': 'Local FLV backup recording is enabled for this key',
+  'targets.keyDvrServerDisabledTitle':
+    'Server recording is disabled (RECORD_ENABLED=false); this key will record once enabled',
   'targets.obsServerLabel': 'OBS server URL',
   'targets.streamKeyLabel': 'Stream key',
   'targets.showKeyAria': 'Show stream key',
@@ -606,7 +609,7 @@ export const en: Record<MessageKey, string> = {
     'Save the raw stream as a local FLV backup file on the server while live (requires RECORD_ENABLED). Toggling while live applies immediately without disconnecting.',
   'targets.recordKeyAria': 'Local DVR recording',
   'targets.recordKeyServerDisabledHint':
-    'Server-side recording is currently turned off (RECORD_ENABLED=false). Your per-key setting is preserved and will take effect once enabled.',
+    'Server-wide recording is currently disabled (RECORD_ENABLED=false); this per-key setting is saved and will take effect once the server enables it.',
   'targets.keySubmitCreate': 'Create key',
 
   // Targets confirm dialogs

@@ -37,6 +37,8 @@ func TestLifecycleRecordsStreamPerKeyToggleAndFlushesOnShutdown(t *testing.T) {
 	if _, ok := rec.Status(s.ID); ok {
 		t.Fatal("recording session survived publish end")
 	}
+	// Stop only signals the writer; CloseAll waits for the background flush.
+	rec.CloseAll()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("read recordings dir: %v", err)

@@ -266,7 +266,8 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 		rt.hub.KickStreamKey(updated.ID)
 	}
 	// Toggling the per-key recording switch applies to a live broadcast at once
-	// (the global RECORD_ENABLED master switch still wins inside the recorder).
+	// (the global RECORD_ENABLED master switch still wins inside the recorder;
+	// Stop/Start never block on disk I/O while this handler holds the key lock).
 	if updated.RecordEnabled != oldRecord {
 		if stream := rt.hub.FindByStreamKeyID(updated.ID); stream != nil && rt.recorder != nil {
 			if updated.RecordEnabled {

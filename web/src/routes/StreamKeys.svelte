@@ -1842,12 +1842,23 @@
                       </span>
                     {/if}
                   {/if}
-                  {#if item.record_enabled && serverInfo?.record_enabled}
+                  {#if item.record_enabled}
                     <span
-                      title={t('targets.keyDvrTitle')}
-                      class="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-rose-300"
+                      title={serverRecordDisabled
+                        ? t('targets.keyDvrServerDisabledTitle')
+                        : t('targets.keyDvrTitle')}
+                      class={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                        serverRecordDisabled
+                          ? 'border-white/12 bg-zinc-800/70 text-zinc-400'
+                          : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                      }`}
                     >
-                      <span class="h-1.5 w-1.5 rounded-full bg-rose-400" aria-hidden="true"></span>
+                      <span
+                        class={`h-1.5 w-1.5 rounded-full ${
+                          serverRecordDisabled ? 'bg-zinc-500' : 'bg-rose-400'
+                        }`}
+                        aria-hidden="true"
+                      ></span>
                       <span>{t('targets.keyDvrBadge')}</span>
                     </span>
                   {/if}
@@ -2707,7 +2718,6 @@
       <div class="pt-0.5">
         <Toggle
           checked={keyRecordEnabled}
-          disabled={serverRecordDisabled}
           label={t('targets.recordKeyAria')}
           onchange={(next) => (keyRecordEnabled = next)}
         />

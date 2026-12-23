@@ -19,7 +19,7 @@
   import { router } from '../lib/stores/router.svelte';
   import { statsStore } from '../lib/stores/stats.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
-  import { getRelayErrorClassBadge, getRelayStateMeta } from '../lib/types';
+  import { getRelayErrorClassBadge, getRelayStateMeta, type Recording } from '../lib/types';
 
   let nowMs = $state(statsStore.serverNowMs);
 
@@ -54,6 +54,36 @@
     return tPlural(secs, 'common.secondUnit_one', 'common.secondUnit_other');
   });
 </script>
+
+{#snippet recordingBadge(recording: Recording)}
+  {#if recording.state === 'recording'}
+    <span
+      title={recording.filename
+        ? t('streams.recordingTooltip', { filename: recording.filename })
+        : t('streams.recordingBadge')}
+      class="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-rose-300"
+    >
+      <span class="h-1.5 w-1.5 rounded-full bg-rose-400" aria-hidden="true"></span>
+      <span>{t('streams.recordingBadge')}</span>
+    </span>
+  {:else if recording.state === 'limit_reached'}
+    <span
+      title={t('streams.recordingLimitTooltip')}
+      class="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-300"
+    >
+      <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+      <span>{t('streams.recordingLimitBadge')}</span>
+    </span>
+  {:else if recording.state === 'error'}
+    <span
+      title={t('streams.recordingErrorTooltip')}
+      class="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-rose-200"
+    >
+      <span class="h-1.5 w-1.5 rounded-full bg-rose-400" aria-hidden="true"></span>
+      <span>{t('streams.recordingErrorBadge')}</span>
+    </span>
+  {/if}
+{/snippet}
 
 <div class="space-y-6">
   <!-- Header -->
@@ -427,6 +457,9 @@
                             LIVE
                           </span>
                         {/if}
+                        {#if stream.recording}
+                          {@render recordingBadge(stream.recording)}
+                        {/if}
                       </div>
                       <div class="font-mono-num mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-400">
                         <span class="max-w-[260px] truncate">{stream.app}/{maskSecret(stream.stream_key)}</span>
@@ -590,6 +623,9 @@
                       <span class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
                         LIVE
                       </span>
+                    {/if}
+                    {#if stream.recording}
+                      {@render recordingBadge(stream.recording)}
                     {/if}
                   </div>
                   <div class="font-mono-num mt-0.5 break-all text-xs text-zinc-400">
