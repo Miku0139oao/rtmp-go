@@ -6,6 +6,7 @@
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import { formatDateTime } from '../lib/format';
+  import { t } from '../lib/i18n/index.svelte';
   import { toast } from '../lib/stores/toast.svelte';
   import type { Passkey } from '../lib/types';
   import {
@@ -43,20 +44,20 @@
   const registerBusyLabel = $derived.by(() => {
     switch (registerStage) {
       case 'begin':
-        return '驗證密碼中…';
+        return t('security.stageBegin');
       case 'ceremony':
-        return '等待裝置驗證…';
+        return t('security.stageCeremony');
       case 'finish':
-        return '儲存中…';
+        return t('security.stageFinish');
     }
   });
 
   function attachmentMeta(attachment: string): { label: string; icon: 'fingerprint' | 'key' } | null {
     if (attachment === 'platform') {
-      return { label: '裝置內建', icon: 'fingerprint' };
+      return { label: t('security.attachPlatform'), icon: 'fingerprint' };
     }
     if (attachment === 'cross-platform') {
-      return { label: '外部安全金鑰', icon: 'key' };
+      return { label: t('security.attachCrossPlatform'), icon: 'key' };
     }
     return null;
   }
@@ -64,18 +65,18 @@
   function syncBadgeMeta(pk: Passkey): { label: string; className: string } {
     if (pk.backup_state) {
       return {
-        label: '已同步',
+        label: t('security.syncSynced'),
         className: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
       };
     }
     if (pk.backup_eligible) {
       return {
-        label: '可同步',
+        label: t('security.syncEligible'),
         className: 'border-sky-500/30 bg-sky-500/10 text-sky-300'
       };
     }
     return {
-      label: '僅此裝置',
+      label: t('security.syncLocal'),
       className: 'border-white/12 bg-zinc-800/80 text-zinc-300'
     };
   }
@@ -88,7 +89,7 @@
       passkeys = Array.isArray(res.passkeys) ? res.passkeys : [];
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      error = err instanceof Error ? err.message : '無法載入 Passkey 清單';
+      error = err instanceof Error ? err.message : t('security.errLoad');
     } finally {
       loading = false;
     }
@@ -128,17 +129,17 @@
     registerErrorDetail = null;
 
     if (!passkeySupported) {
-      registerError = '此瀏覽器不支援新增 Passkey。';
+      registerError = t('security.errUnsupported');
       return;
     }
     if (!registerPassword) {
-      registerError = '請輸入目前密碼以確認身分。';
+      registerError = t('security.errPasswordRequired');
       return;
     }
 
     const trimmedName = registerName.trim();
     if (trimmedName.length > MAX_PASSKEY_NAME_LENGTH) {
-      registerError = `Passkey 名稱最多 ${MAX_PASSKEY_NAME_LENGTH} 個字元。`;
+      registerError = t('security.errNameTooLong', { max: MAX_PASSKEY_NAME_LENGTH });
       return;
     }
 
@@ -164,7 +165,7 @@
       registerOpen = false;
       registerPassword = '';
       registerName = '';
-      toast.success(`已新增 Passkey「${res.passkey.name}」`);
+      toast.success(t('security.toastAdded', { name: res.passkey.name }));
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       registerError = getPasskeyRegisterErrorMessage(err, stage, platformAuthAvailable !== false);
@@ -181,11 +182,11 @@
     try {
       await api.deletePasskey(target.id);
       passkeys = passkeys.filter((item) => item.id !== target.id);
-      toast.success(`已刪除 Passkey「${target.name}」`);
+      toast.success(t('security.toastDeleted', { name: target.name }));
       deleteTarget = null;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
-      toast.error(err instanceof Error ? err.message : '刪除 Passkey 失敗');
+      toast.error(err instanceof Error ? err.message : t('security.errDelete'));
     } finally {
       deleting = false;
     }
@@ -196,9 +197,9 @@
   <!-- Header -->
   <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
-      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">帳號安全</h1>
+      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">{t('security.title')}</h1>
       <p class="mt-1 text-sm text-zinc-400">
-        管理登入方式：Passkey 可讓你用指紋、Face ID、Windows Hello 或安全金鑰登入，不必輸入密碼。
+        {t('security.subtitle')}
       </p>
     </div>
 
@@ -210,17 +211,17 @@
         class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50"
       >
         <Icon name={loading ? 'spinner' : 'refresh'} size={14} />
-        <span>重新整理</span>
+        <span>{t('common.refresh')}</span>
       </button>
       <button
         type="button"
         onclick={openRegisterModal}
         disabled={!passkeySupported}
-        title={passkeySupported ? '新增 Passkey' : '此瀏覽器或連線環境不支援 Passkey'}
-        class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
+        title={passkeySupported ? t('security.addPasskey') : t('security.addPasskeyUnsupportedTitle')}
+        class="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold whitespace-nowrap text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none"
       >
         <Icon name="plus" size={16} />
-        <span>新增 Passkey</span>
+        <span>{t('security.addPasskey')}</span>
       </button>
     </div>
   </div>
@@ -233,7 +234,7 @@
     >
       <Icon name="info" size={18} class="mt-0.5 text-amber-400" />
       <p class="leading-relaxed">
-        目前瀏覽器或連線環境不支援 Passkey（WebAuthn 需要 HTTPS 或 localhost）。您仍可檢視或刪除既有的 Passkey。
+        {t('security.unsupportedBanner')}
       </p>
     </div>
   {/if}
@@ -254,7 +255,7 @@
         class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
       >
         <Icon name="refresh" size={14} />
-        <span>重試</span>
+        <span>{t('common.retry')}</span>
       </button>
     </div>
   {/if}
@@ -264,7 +265,7 @@
     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 bg-zinc-950/35 px-5 py-4 sm:px-6">
       <div class="flex items-center gap-2.5">
         <Icon name="fingerprint" size={18} class="text-emerald-400" />
-        <h2 class="text-sm font-semibold text-zinc-100">已註冊的 Passkey</h2>
+        <h2 class="text-sm font-semibold text-zinc-100">{t('security.listTitle')}</h2>
       </div>
       <span class="font-mono-num rounded-full border border-white/10 bg-zinc-900 px-2.5 py-0.5 text-xs text-zinc-300">
         {passkeys.length} / {MAX_PASSKEYS}
@@ -284,12 +285,12 @@
         >
           <Icon name="fingerprint" size={22} />
         </div>
-        <h3 class="text-sm font-semibold text-zinc-100">尚未建立 Passkey</h3>
+        <h3 class="text-sm font-semibold text-zinc-100">{t('security.emptyTitle')}</h3>
         <p class="mt-1.5 max-w-sm text-xs leading-relaxed text-zinc-400">
           {#if passkeySupported}
-            點擊「新增 Passkey」綁定此裝置的生物辨識或安全金鑰，之後就能快速免密碼登入控制台；原本的密碼登入仍會保留。
+            {t('security.emptyDescSupported')}
           {:else}
-            目前瀏覽器或連線環境不支援建立 Passkey，請改用支援 WebAuthn 的瀏覽器並透過 HTTPS 或 localhost 開啟。
+            {t('security.emptyDescUnsupported')}
           {/if}
         </p>
         {#if passkeySupported}
@@ -299,7 +300,7 @@
             class="mt-5 inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
           >
             <Icon name="plus" size={16} />
-            <span>新增 Passkey</span>
+            <span>{t('security.addPasskey')}</span>
           </button>
         {/if}
       </div>
@@ -309,11 +310,11 @@
         <table class="w-full text-left text-sm">
           <thead>
             <tr class="border-b border-white/8 bg-zinc-950/45 text-xs font-medium text-zinc-400">
-              <th class="px-6 py-3.5">名稱</th>
-              <th class="px-4 py-3.5">裝置與同步狀態</th>
-              <th class="px-4 py-3.5">建立時間</th>
-              <th class="px-4 py-3.5">最後使用時間</th>
-              <th class="px-6 py-3.5 text-right">操作</th>
+              <th class="px-6 py-3.5">{t('security.colName')}</th>
+              <th class="px-4 py-3.5">{t('security.colDevice')}</th>
+              <th class="px-4 py-3.5">{t('security.colCreatedAt')}</th>
+              <th class="px-4 py-3.5">{t('security.colLastUsed')}</th>
+              <th class="px-6 py-3.5 text-right">{t('security.colActions')}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/6">
@@ -360,7 +361,7 @@
                     pk.last_used_at ? 'text-zinc-300' : 'text-zinc-500'
                   }`}
                 >
-                  {pk.last_used_at ? formatDateTime(pk.last_used_at) : '尚未使用'}
+                  {pk.last_used_at ? formatDateTime(pk.last_used_at) : t('security.neverUsed')}
                 </td>
 
                 <td class="px-6 py-4">
@@ -371,7 +372,7 @@
                       class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/12 hover:text-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70"
                     >
                       <Icon name="trash" size={13} />
-                      <span>刪除</span>
+                      <span>{t('common.delete')}</span>
                     </button>
                   </div>
                 </td>
@@ -416,13 +417,13 @@
 
             <div class="grid grid-cols-1 gap-1.5 rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5 text-xs">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-zinc-400">建立時間</span>
+                <span class="text-zinc-400">{t('security.colCreatedAt')}</span>
                 <span class="font-mono-num text-zinc-300">{formatDateTime(pk.created_at)}</span>
               </div>
               <div class="flex items-center justify-between gap-2">
-                <span class="text-zinc-400">最後使用</span>
+                <span class="text-zinc-400">{t('security.colLastUsedShort')}</span>
                 <span class={`font-mono-num ${pk.last_used_at ? 'text-zinc-300' : 'text-zinc-500'}`}>
-                  {pk.last_used_at ? formatDateTime(pk.last_used_at) : '尚未使用'}
+                  {pk.last_used_at ? formatDateTime(pk.last_used_at) : t('security.neverUsed')}
                 </span>
               </div>
             </div>
@@ -434,7 +435,7 @@
                 class="inline-flex min-h-[40px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 text-xs font-medium text-rose-200 transition-colors hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400/70"
               >
                 <Icon name="trash" size={13} />
-                <span>刪除 Passkey</span>
+                <span>{t('security.deletePasskey')}</span>
               </button>
             </div>
           </div>
@@ -447,8 +448,8 @@
 <!-- Register Passkey Modal -->
 <Modal
   open={registerOpen}
-  title="新增 Passkey"
-  description="需再次輸入目前密碼以確認身分；註冊時瀏覽器會要求指紋、Face ID、Windows Hello、手機或安全金鑰。"
+  title={t('security.modalTitle')}
+  description={t('security.modalDesc')}
   size="sm"
   onclose={() => {
     if (!registering) registerOpen = false;
@@ -480,14 +481,14 @@
       >
         <Icon name="info" size={15} class="mt-0.5 text-sky-400" />
         <p class="min-w-0 break-words leading-relaxed">
-          此裝置未偵測到 Windows Hello／指紋等平台驗證器。按「開始註冊」後，請在瀏覽器跳出的視窗選擇「使用手機或平板」掃描 QR 碼，或使用安全金鑰；若想用本機 Windows Hello，請先到 Windows 設定啟用 PIN。
+          {t('security.noPlatformNotice')}
         </p>
       </div>
     {/if}
 
     <div class="space-y-1.5">
       <label for="pk-current-password" class="block text-sm font-medium text-zinc-200">
-        目前密碼
+        {t('security.currentPasswordLabel')}
       </label>
       <div class="relative">
         <input
@@ -497,14 +498,14 @@
           autocomplete="current-password"
           disabled={registering}
           bind:value={registerPassword}
-          placeholder="請輸入目前帳號密碼"
+          placeholder={t('security.currentPasswordPlaceholder')}
           required
           class="block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 pr-11 pl-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25 disabled:opacity-60"
         />
         <button
           type="button"
           onclick={() => (registerShowPassword = !registerShowPassword)}
-          aria-label={registerShowPassword ? '隱藏密碼' : '顯示密碼'}
+          aria-label={registerShowPassword ? t('common.hidePassword') : t('common.showPassword')}
           aria-pressed={registerShowPassword}
           disabled={registering}
           class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-xl text-zinc-400 transition-colors hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/60 disabled:opacity-50"
@@ -517,7 +518,7 @@
     <div class="space-y-1.5">
       <div class="flex items-center justify-between gap-2">
         <label for="pk-name" class="block text-sm font-medium text-zinc-200">
-          Passkey 名稱 <span class="text-xs font-normal text-zinc-400">（選填）</span>
+          {t('security.nameLabel')}<span class="text-xs font-normal text-zinc-400">{t('common.optionalSuffix')}</span>
         </label>
         <span class="font-mono-num text-[11px] text-zinc-500">
           {registerName.length}/{MAX_PASSKEY_NAME_LENGTH}
@@ -529,11 +530,11 @@
         maxlength={MAX_PASSKEY_NAME_LENGTH}
         disabled={registering}
         bind:value={registerName}
-        placeholder="例如：MacBook Touch ID"
+        placeholder={t('security.namePlaceholder')}
         class="block min-h-[42px] w-full rounded-xl border border-white/12 bg-zinc-900/80 px-3.5 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:border-emerald-400/60 focus:outline-none focus:ring-2 focus:ring-emerald-400/25 disabled:opacity-60"
       />
       <p class="text-xs text-zinc-400">
-        留空時會自動命名為「Passkey」，方便日後辨識裝置。
+        {t('security.nameHint')}
       </p>
     </div>
   </form>
@@ -545,7 +546,7 @@
       onclick={() => (registerOpen = false)}
       class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-50"
     >
-      取消
+      {t('common.cancel')}
     </button>
     <button
       type="submit"
@@ -558,7 +559,7 @@
         <span>{registerBusyLabel}</span>
       {:else}
         <Icon name="fingerprint" size={16} />
-        <span>開始註冊</span>
+        <span>{t('security.startRegister')}</span>
       {/if}
     </button>
   {/snippet}
@@ -567,11 +568,9 @@
 <!-- Delete Confirm Dialog -->
 <ConfirmDialog
   open={deleteTarget !== null}
-  title="確認刪除 Passkey"
-  message={deleteTarget
-    ? `確定要刪除 Passkey「${deleteTarget.name}」嗎？刪除後此 Passkey 將無法再用來登入，但您仍可使用帳號密碼登入。`
-    : ''}
-  confirmLabel="確認刪除"
+  title={t('security.confirmDeleteTitle')}
+  message={deleteTarget ? t('security.confirmDeleteMsg', { name: deleteTarget.name }) : ''}
+  confirmLabel={t('common.confirmDelete')}
   busy={deleting}
   onconfirm={confirmDelete}
   oncancel={() => {

@@ -1,6 +1,7 @@
 # Build output
 /bin/
 /data/
+/certs/
 *.db
 *.db-shm
 *.db-wal

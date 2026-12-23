@@ -1,3 +1,5 @@
+import { t } from './i18n/index.svelte';
+
 export type UserRole = 'admin' | 'user';
 
 export interface User {
@@ -263,8 +265,6 @@ export interface UpdateUserInput {
 
 export interface PlatformPreset {
   id: Platform;
-  label: string;
-  defaultName: string;
   defaultUrl: string;
   shortCode: string;
 }
@@ -272,101 +272,154 @@ export interface PlatformPreset {
 export const PLATFORM_PRESETS: readonly PlatformPreset[] = [
   {
     id: 'douyin',
-    label: '抖音',
-    defaultName: '抖音主頻道',
     defaultUrl: 'rtmp://push-rtmp.online.douyincdn.com/third/',
     shortCode: 'DY'
   },
   {
     id: 'bilibili',
-    label: 'Bilibili',
-    defaultName: 'Bilibili 直播間',
     defaultUrl: 'rtmp://live-push.bilivideo.com/live-bvc/',
     shortCode: 'B'
   },
   {
     id: 'youtube',
-    label: 'YouTube',
-    defaultName: 'YouTube Main',
     defaultUrl: 'rtmp://a.rtmp.youtube.com/live2',
     shortCode: 'YT'
   },
   {
     id: 'twitch',
-    label: 'Twitch',
-    defaultName: 'Twitch Main',
     defaultUrl: 'rtmp://live.twitch.tv/app',
     shortCode: 'TW'
   },
   {
     id: 'facebook',
-    label: 'Facebook',
-    defaultName: 'Facebook Live',
     defaultUrl: 'rtmps://live-api-s.facebook.com:443/rtmp/',
     shortCode: 'FB'
   },
   {
     id: 'custom',
-    label: '自訂',
-    defaultName: '',
     defaultUrl: '',
     shortCode: 'RT'
   }
 ];
 
-export const PLATFORM_LABEL_MAP: Record<Platform, string> = {
-  douyin: '抖音',
-  bilibili: 'Bilibili',
-  youtube: 'YouTube',
-  twitch: 'Twitch',
-  facebook: 'Facebook',
-  custom: '自訂'
-};
+export function getPlatformLabel(platform: Platform): string {
+  switch (platform) {
+    case 'douyin':
+      return t('platform.douyin');
+    case 'bilibili':
+      return t('platform.bilibili');
+    case 'youtube':
+      return t('platform.youtube');
+    case 'twitch':
+      return t('platform.twitch');
+    case 'facebook':
+      return t('platform.facebook');
+    case 'custom':
+      return t('platform.custom');
+    default:
+      return platform;
+  }
+}
 
-export const RELAY_STATE_META: Record<
-  RelayState,
-  { label: string; dotClass: string; badgeClass: string; description: string }
-> = {
+export function getPlatformDefaultName(platform: Platform): string {
+  switch (platform) {
+    case 'douyin':
+      return t('platform.douyin.defaultName');
+    case 'bilibili':
+      return t('platform.bilibili.defaultName');
+    case 'youtube':
+      return t('platform.youtube.defaultName');
+    case 'twitch':
+      return t('platform.twitch.defaultName');
+    case 'facebook':
+      return t('platform.facebook.defaultName');
+    case 'custom':
+      return t('platform.custom.defaultName');
+    default:
+      return '';
+  }
+}
+
+const RELAY_STATE_STYLES: Record<RelayState, { dotClass: string; badgeClass: string }> = {
   connected: {
-    label: '已連線',
     dotClass: 'bg-emerald-400',
-    badgeClass: 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30',
-    description: '轉推穩定進行中'
+    badgeClass: 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30'
   },
   connecting: {
-    label: '連線中',
     dotClass: 'bg-amber-400',
-    badgeClass: 'bg-amber-500/12 text-amber-300 border-amber-500/30',
-    description: '正在建立 RTMP 連線'
+    badgeClass: 'bg-amber-500/12 text-amber-300 border-amber-500/30'
   },
   reconnecting: {
-    label: '重連中',
     dotClass: 'bg-amber-400',
-    badgeClass: 'bg-amber-500/12 text-amber-300 border-amber-500/30',
-    description: '連線中斷，正嘗試重新連線'
+    badgeClass: 'bg-amber-500/12 text-amber-300 border-amber-500/30'
   },
   error: {
-    label: '錯誤',
     dotClass: 'bg-rose-400',
-    badgeClass: 'bg-rose-500/12 text-rose-300 border-rose-500/30',
-    description: '轉推異常'
+    badgeClass: 'bg-rose-500/12 text-rose-300 border-rose-500/30'
   },
   disabled: {
-    label: '已停用',
     dotClass: 'bg-zinc-500',
-    badgeClass: 'bg-zinc-800/80 text-zinc-300 border-white/10',
-    description: '此轉推目標已關閉'
+    badgeClass: 'bg-zinc-800/80 text-zinc-300 border-white/10'
   },
   offline: {
-    label: '離線待機',
     dotClass: 'bg-zinc-400',
-    badgeClass: 'bg-zinc-800/60 text-zinc-300 border-white/10',
-    description: '已啟用，等待來源開播'
+    badgeClass: 'bg-zinc-800/60 text-zinc-300 border-white/10'
   },
   awaiting_secret: {
-    label: '等待串流碼',
     dotClass: 'bg-sky-400',
-    badgeClass: 'bg-sky-500/12 text-sky-300 border-sky-500/30',
-    description: '一次性串流：請設定本次串流碼'
+    badgeClass: 'bg-sky-500/12 text-sky-300 border-sky-500/30'
   }
 };
+
+export function getRelayStateMeta(state: RelayState): {
+  label: string;
+  dotClass: string;
+  badgeClass: string;
+  description: string;
+} {
+  const styles = RELAY_STATE_STYLES[state] ?? RELAY_STATE_STYLES.offline;
+  switch (state) {
+    case 'connected':
+      return {
+        ...styles,
+        label: t('relayState.connected.label'),
+        description: t('relayState.connected.desc')
+      };
+    case 'connecting':
+      return {
+        ...styles,
+        label: t('relayState.connecting.label'),
+        description: t('relayState.connecting.desc')
+      };
+    case 'reconnecting':
+      return {
+        ...styles,
+        label: t('relayState.reconnecting.label'),
+        description: t('relayState.reconnecting.desc')
+      };
+    case 'error':
+      return {
+        ...styles,
+        label: t('relayState.error.label'),
+        description: t('relayState.error.desc')
+      };
+    case 'disabled':
+      return {
+        ...styles,
+        label: t('relayState.disabled.label'),
+        description: t('relayState.disabled.desc')
+      };
+    case 'awaiting_secret':
+      return {
+        ...styles,
+        label: t('relayState.awaiting_secret.label'),
+        description: t('relayState.awaiting_secret.desc')
+      };
+    default:
+      return {
+        ...styles,
+        label: t('relayState.offline.label'),
+        description: t('relayState.offline.desc')
+      };
+  }
+}

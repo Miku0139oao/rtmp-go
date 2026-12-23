@@ -1,12 +1,13 @@
 <script lang="ts">
   import { copyTextToClipboard } from '../format';
+  import { t } from '../i18n/index.svelte';
   import { toast } from '../stores/toast.svelte';
   import Icon from './Icon.svelte';
 
   let {
     value,
-    label = '複製',
-    copiedLabel = '已複製',
+    label,
+    copiedLabel,
     compact = false,
     variant = 'ghost',
     class: className = '',
@@ -21,6 +22,9 @@
     oncopy?: () => void;
   } = $props();
 
+  const resolvedLabel = $derived(label ?? t('common.copy'));
+  const resolvedCopiedLabel = $derived(copiedLabel ?? t('common.copied'));
+
   let copied = $state(false);
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -28,7 +32,7 @@
     if (!value) return;
     const ok = await copyTextToClipboard(value);
     if (!ok) {
-      toast.error('無法存取剪貼簿，請手動選取複製');
+      toast.error(t('common.copyFailed'));
       return;
     }
     copied = true;
@@ -50,8 +54,8 @@
 <button
   type="button"
   onclick={handleCopy}
-  aria-label={copied ? copiedLabel : label}
-  title={copied ? copiedLabel : label}
+  aria-label={copied ? resolvedCopiedLabel : resolvedLabel}
+  title={copied ? resolvedCopiedLabel : resolvedLabel}
   class={`inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 ${
     compact ? 'min-h-[34px] min-w-[34px] px-2 max-sm:min-h-[40px] max-sm:min-w-[40px]' : 'min-h-[34px] px-2.5 max-sm:min-h-[40px]'
   } ${
@@ -64,6 +68,6 @@
 >
   <Icon name={copied ? 'check' : 'copy'} size={14} />
   {#if !compact}
-    <span>{copied ? copiedLabel : label}</span>
+    <span>{copied ? resolvedCopiedLabel : resolvedLabel}</span>
   {/if}
 </button>

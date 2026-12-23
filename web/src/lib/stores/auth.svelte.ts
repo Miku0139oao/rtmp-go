@@ -1,4 +1,5 @@
 import { api, ApiError, setUnauthorizedHandler } from '../api';
+import { t } from '../i18n/index.svelte';
 import type { LoginResponse, User } from '../types';
 import { router } from './router.svelte';
 
@@ -35,9 +36,7 @@ class AuthStore {
         // Network failure or server error: keep the session undecided so the
         // user can retry instead of being bounced to the login screen.
         this.initError =
-          err instanceof ApiError && err.message
-            ? err.message
-            : '無法連線到伺服器，請確認網路與後端服務狀態';
+          err instanceof ApiError && err.message ? err.message : t('errors.network');
       }
     } finally {
       this.loading = false;

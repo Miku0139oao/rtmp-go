@@ -1,4 +1,5 @@
 import { api, ApiError } from '../api';
+import { t } from '../i18n/index.svelte';
 import type { Relay, Stream } from '../types';
 
 class StreamsStore {
@@ -29,7 +30,7 @@ class StreamsStore {
     } catch (err) {
       if (gen !== this.generation || snapAtStart !== this.snapshotVersion) return;
       if (err instanceof ApiError && err.status === 401) return;
-      this.error = err instanceof Error ? err.message : '無法載入串流狀態';
+      this.error = err instanceof Error ? err.message : t('errors.loadStreamsFailed');
     } finally {
       if (gen === this.generation) {
         this.loading = false;

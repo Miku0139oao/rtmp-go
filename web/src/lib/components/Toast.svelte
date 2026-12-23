@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from '../i18n/index.svelte';
   import { toast } from '../stores/toast.svelte';
   import Icon, { type IconName } from './Icon.svelte';
 
@@ -48,7 +49,7 @@
       <button
         type="button"
         onclick={() => toast.dismiss(item.id)}
-        aria-label="關閉通知"
+        aria-label={t('common.closeNotification')}
         class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:h-8 max-sm:w-8"
       >
         <Icon name="close" size={14} />

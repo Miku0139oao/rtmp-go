@@ -4,6 +4,7 @@
   import Logo from './lib/components/Logo.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import Toast from './lib/components/Toast.svelte';
+  import { i18n, t } from './lib/i18n/index.svelte';
   import { authStore } from './lib/stores/auth.svelte';
   import { router } from './lib/stores/router.svelte';
   import { statsStore } from './lib/stores/stats.svelte';
@@ -80,19 +81,29 @@
   const currentPageTitle = $derived.by(() => {
     switch (router.path) {
       case '/':
-        return '總覽 Dashboard';
+        return t('nav.overview');
       case '/streams':
-        return '活躍串流';
+        return t('nav.streams');
       case '/stream-keys':
-        return '轉推目標';
+        return t('nav.streamKeys');
       case '/security':
-        return '帳號安全';
+        return t('nav.security');
       case '/access-log':
-        return '存取日誌';
+        return t('nav.accessLog');
       case '/users':
-        return '帳號管理';
+        return t('nav.users');
       default:
-        return '找不到頁面';
+        return t('app.notFoundPageTitle');
+    }
+  });
+
+  $effect(() => {
+    void i18n.locale;
+    if (typeof document === 'undefined') return;
+    if (authStore.isAuthenticated && router.path !== '/login') {
+      document.title = `${currentPageTitle} · ${t('app.titleSuffix')}`;
+    } else {
+      document.title = t('app.titleSuffix');
     }
   });
 
@@ -100,25 +111,25 @@
     switch (statsStore.status) {
       case 'connected':
         return {
-          label: '即時',
+          label: t('app.wsMobile.connected'),
           badge: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300',
           dot: 'bg-emerald-400'
         };
       case 'connecting':
         return {
-          label: '連線中',
+          label: t('app.wsMobile.connecting'),
           badge: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
           dot: 'bg-amber-400'
         };
       case 'reconnecting':
         return {
-          label: '重連中',
+          label: t('app.wsMobile.reconnecting'),
           badge: 'border-amber-500/30 bg-amber-500/10 text-amber-300',
           dot: 'bg-amber-400'
         };
       default:
         return {
-          label: '已中斷',
+          label: t('app.wsMobile.disconnected'),
           badge: 'border-rose-500/30 bg-rose-500/10 text-rose-300',
           dot: 'bg-rose-400'
         };
@@ -134,7 +145,7 @@
       <Logo size={42} />
       <div class="flex items-center gap-2 text-sm text-zinc-300">
         <Icon name="spinner" size={16} class="text-emerald-400" />
-        <span>正在確認登入狀態…</span>
+        <span>{t('app.checkingSession')}</span>
       </div>
     </div>
   </div>
@@ -146,7 +157,7 @@
       >
         <Icon name="alert" size={24} />
       </div>
-      <h1 class="text-lg font-semibold text-zinc-50">無法連線到伺服器</h1>
+      <h1 class="text-lg font-semibold text-zinc-50">{t('app.cannotConnect')}</h1>
       <p class="mt-2 text-sm leading-relaxed text-zinc-400">{authStore.initError}</p>
       <button
         type="button"
@@ -154,7 +165,7 @@
         class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
       >
         <Icon name="refresh" size={16} />
-        <span>重試</span>
+        <span>{t('common.retry')}</span>
       </button>
     </div>
   </div>
@@ -173,7 +184,7 @@
           <button
             type="button"
             onclick={() => (mobileNavOpen = true)}
-            aria-label="開啟導覽選單"
+            aria-label={t('app.openMenu')}
             class="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-white/10 bg-zinc-900/80 text-zinc-200 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
           >
             <Icon name="menu" size={19} />
@@ -200,24 +211,19 @@
           role="status"
           class="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 sm:px-6 lg:px-8"
         >
-          <div class="flex items-center gap-2">
-            <Icon name="wifi-off" size={15} class="text-amber-400" />
-            <span>
-              即時監控 WebSocket 已中斷，
-              {#if statsStore.status === 'reconnecting'}
-                將於 {statsStore.nextRetrySeconds} 秒後自動重連（第 {statsStore.reconnectAttempt} 次）。
-              {:else}
-                目前未連線至後端即時推送。
-              {/if}
+          <div class="flex min-w-0 items-center gap-2">
+            <Icon name="wifi-off" size={15} class="shrink-0 text-amber-400" />
+            <span class="min-w-0 break-words">
+              {t('app.wsBannerPrefix')}{#if statsStore.status === 'reconnecting'}{t('app.wsBannerReconnecting', { seconds: statsStore.nextRetrySeconds, attempt: statsStore.reconnectAttempt })}{:else}{t('app.wsBannerDisconnected')}{/if}
             </span>
           </div>
           <button
             type="button"
             onclick={() => statsStore.retryNow()}
-            class="inline-flex min-h-[30px] cursor-pointer items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            class="inline-flex min-h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
           >
             <Icon name="refresh" size={12} />
-            <span>立即重連</span>
+            <span>{t('app.wsReconnectNow')}</span>
           </button>
         </div>
       {/if}
@@ -240,9 +246,9 @@
             <div class="font-mono-num mb-3 text-4xl font-semibold tracking-tight text-zinc-200">
               404
             </div>
-            <h1 class="text-lg font-semibold text-zinc-50">找不到此頁面</h1>
+            <h1 class="text-lg font-semibold text-zinc-50">{t('app.notFoundTitle')}</h1>
             <p class="mt-2 text-sm text-zinc-400">
-              路徑 <code class="font-mono-num rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-200">{router.path}</code> 不存在，請返回控制台總覽。
+              {t('app.notFoundDescPrefix')}<code class="font-mono-num rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-200">{router.path}</code>{t('app.notFoundDescSuffix')}
             </p>
             <button
               type="button"
@@ -250,7 +256,7 @@
               class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
               <Icon name="dashboard" size={16} />
-              <span>返回總覽</span>
+              <span>{t('app.backToOverview')}</span>
             </button>
           </div>
         {/if}

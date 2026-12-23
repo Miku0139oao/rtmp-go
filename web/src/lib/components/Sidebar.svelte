@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { t, type MessageKey } from '../i18n/index.svelte';
   import { authStore } from '../stores/auth.svelte';
   import { router } from '../stores/router.svelte';
   import { statsStore } from '../stores/stats.svelte';
   import Icon, { type IconName } from './Icon.svelte';
+  import LanguageSwitcher from './LanguageSwitcher.svelte';
   import Logo from './Logo.svelte';
 
   let {
@@ -15,18 +17,18 @@
 
   interface NavItem {
     path: string;
-    label: string;
+    labelKey: MessageKey;
     icon: IconName;
     adminOnly?: boolean;
   }
 
   const navItems: NavItem[] = [
-    { path: '/', label: '總覽 Dashboard', icon: 'dashboard' },
-    { path: '/streams', label: '活躍串流', icon: 'streams' },
-    { path: '/stream-keys', label: '轉推目標', icon: 'keys' },
-    { path: '/security', label: '帳號安全', icon: 'shield' },
-    { path: '/access-log', label: '存取日誌', icon: 'log', adminOnly: true },
-    { path: '/users', label: '帳號管理', icon: 'users', adminOnly: true }
+    { path: '/', labelKey: 'nav.overview', icon: 'dashboard' },
+    { path: '/streams', labelKey: 'nav.streams', icon: 'streams' },
+    { path: '/stream-keys', labelKey: 'nav.streamKeys', icon: 'keys' },
+    { path: '/security', labelKey: 'nav.security', icon: 'shield' },
+    { path: '/access-log', labelKey: 'nav.accessLog', icon: 'log', adminOnly: true },
+    { path: '/users', labelKey: 'nav.users', icon: 'users', adminOnly: true }
   ];
 
   const visibleNav = $derived(navItems.filter((item) => !item.adminOnly || authStore.isAdmin));
@@ -35,28 +37,28 @@
     switch (statsStore.status) {
       case 'connected':
         return {
-          label: '即時連線正常',
+          label: t('app.wsSidebar.connected'),
           dot: 'bg-emerald-400',
           box: 'border-emerald-500/25 bg-emerald-500/8 text-emerald-300',
           icon: 'wifi' as IconName
         };
       case 'connecting':
         return {
-          label: '連線建立中…',
+          label: t('app.wsSidebar.connecting'),
           dot: 'bg-amber-400',
           box: 'border-amber-500/25 bg-amber-500/8 text-amber-300',
           icon: 'wifi' as IconName
         };
       case 'reconnecting':
         return {
-          label: `重連中（${statsStore.nextRetrySeconds}s）`,
+          label: t('app.wsSidebar.reconnecting', { seconds: statsStore.nextRetrySeconds }),
           dot: 'bg-amber-400',
           box: 'border-amber-500/25 bg-amber-500/8 text-amber-300',
           icon: 'wifi-off' as IconName
         };
       default:
         return {
-          label: '即時連線已中斷',
+          label: t('app.wsSidebar.disconnected'),
           dot: 'bg-rose-400',
           box: 'border-rose-500/25 bg-rose-500/8 text-rose-300',
           icon: 'wifi-off' as IconName
@@ -107,14 +109,14 @@
           <div class="truncate text-sm font-semibold tracking-tight text-zinc-50">
             RTMP Relay
           </div>
-          <div class="truncate text-[11px] text-zinc-400">多平台直播轉推控制台</div>
+          <div class="truncate text-[11px] text-zinc-400">{t('app.brandSubtitle')}</div>
         </div>
       </a>
       {#if isMobile}
         <button
           type="button"
           onclick={() => onclosemobile?.()}
-          aria-label="關閉選單"
+          aria-label={t('app.closeMenu')}
           class="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/8 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
         >
           <Icon name="close" size={18} />
@@ -123,7 +125,7 @@
     </div>
 
     <!-- Navigation -->
-    <nav aria-label="主導覽" class="flex-1 space-y-1 overflow-y-auto px-3 py-4">
+    <nav aria-label={t('app.mainNav')} class="flex-1 space-y-1 overflow-y-auto px-3 py-4">
       {#each visibleNav as item (item.path)}
         {const active = $derived(isActive(item.path))}
         <a
@@ -141,7 +143,7 @@
             size={18}
             class={active ? 'text-emerald-400' : 'text-zinc-400'}
           />
-          <span class="truncate">{item.label}</span>
+          <span class="truncate">{t(item.labelKey)}</span>
         </a>
       {/each}
     </nav>
@@ -163,8 +165,8 @@
           <button
             type="button"
             onclick={() => statsStore.retryNow()}
-            aria-label="立即重連 WebSocket"
-            title="立即重連"
+            aria-label={t('app.wsReconnectAria')}
+            title={t('app.wsReconnectNow')}
             class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-current hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
           >
             <Icon name="refresh" size={13} />
@@ -173,6 +175,9 @@
           <Icon name={wsMeta.icon} size={14} class="opacity-80" />
         {/if}
       </div>
+
+      <!-- Language Switcher -->
+      <LanguageSwitcher fullWidth />
 
       <!-- Current User Chip -->
       {#if authStore.user}
@@ -194,7 +199,7 @@
                     : 'bg-zinc-800 text-zinc-300'
                 }`}
               >
-                {authStore.user.role === 'admin' ? '管理員' : '使用者'}
+                {authStore.user.role === 'admin' ? t('common.role.admin') : t('common.role.user')}
               </span>
             </div>
           </div>
@@ -202,8 +207,8 @@
           <button
             type="button"
             onclick={handleLogout}
-            aria-label="登出"
-            title="登出"
+            aria-label={t('app.logout')}
+            title={t('app.logout')}
             class="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/8 hover:text-rose-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:h-10 max-sm:w-10"
           >
             <Icon name="logout" size={17} />
@@ -229,7 +234,7 @@
     onclick={() => onclosemobile?.()}
   ></div>
   <aside
-    aria-label="行動裝置導覽選單"
+    aria-label={t('app.mobileNav')}
     class="fixed inset-y-0 left-0 z-50 w-72 max-w-[85vw] border-r border-white/10 shadow-2xl lg:hidden"
   >
     {@render sidebarContent(true)}

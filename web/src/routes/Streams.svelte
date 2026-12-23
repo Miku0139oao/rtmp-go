@@ -16,6 +16,7 @@
     maskSecret,
     relayErrorHint
   } from '../lib/format';
+  import { t, tPlural } from '../lib/i18n/index.svelte';
   import { authStore } from '../lib/stores/auth.svelte';
   import { relaysStore } from '../lib/stores/relays.svelte';
   import { router } from '../lib/stores/router.svelte';
@@ -84,10 +85,10 @@
       if (previewStream?.id === target.id) {
         previewStream = null;
       }
-      toast.success(`已踢出推流「${target.title || maskSecret(target.stream_key)}」`);
+      toast.success(t('streams.toastKicked', { name: target.title || maskSecret(target.stream_key) }));
       kickTarget = null;
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '踢出推流失敗');
+      toast.error(err instanceof Error ? err.message : t('streams.toastKickFailed'));
     } finally {
       kicking = false;
     }
@@ -104,11 +105,11 @@
   function streamKeyLabel(keyId: number): string {
     const live = streamsStore.items.find((s) => s.stream_key_id === keyId);
     if (live) return live.title || maskSecret(live.stream_key);
-    return `金鑰 #${keyId}`;
+    return t('common.keyFallbackLabel', { id: keyId });
   }
 
   function boundKeysTitle(ids: number[]): string {
-    return ids.map((id) => streamKeyLabel(id)).join('、');
+    return ids.map((id) => streamKeyLabel(id)).join(t('common.listSeparator'));
   }
 
   function otherLiveBoundKeyIds(stream: Stream, relay: Relay): number[] {
@@ -137,16 +138,28 @@
       if (affectsOtherLive) {
         toast.success(
           updated.is_enabled
-            ? `已啟用轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
-            : `已停用轉推「${relay.name}」（套用至 ${affectedLiveCount} 把直播中的金鑰）`
+            ? tPlural(
+                affectedLiveCount,
+                'streams.toastRelayEnabledShared_one',
+                'streams.toastRelayEnabledShared_other',
+                { name: relay.name }
+              )
+            : tPlural(
+                affectedLiveCount,
+                'streams.toastRelayDisabledShared_one',
+                'streams.toastRelayDisabledShared_other',
+                { name: relay.name }
+              )
         );
       } else {
         toast.success(
-          updated.is_enabled ? `已啟用轉推「${relay.name}」` : `已停用轉推「${relay.name}」`
+          updated.is_enabled
+            ? t('streams.toastRelayEnabled', { name: relay.name })
+            : t('streams.toastRelayDisabled', { name: relay.name })
         );
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '切換轉推狀態失敗');
+      toast.error(err instanceof Error ? err.message : t('streams.toastToggleFailed'));
     } finally {
       if (sharedRelayConfirm?.kind === 'toggle' && sharedRelayConfirm.relay.id === relay.id) {
         sharedRelayConfirm = null;
@@ -174,14 +187,19 @@
       if (res.restarted) {
         toast.success(
           affectsOtherLive
-            ? `已觸發「${relay.name}」強制重連（套用至 ${affectedLiveCount} 把直播中的金鑰）`
-            : `已觸發「${relay.name}」強制重連`
+            ? tPlural(
+                affectedLiveCount,
+                'streams.toastRestartedShared_one',
+                'streams.toastRestartedShared_other',
+                { name: relay.name }
+              )
+            : t('streams.toastRestarted', { name: relay.name })
         );
       } else {
-        toast.warning(`「${relay.name}」目前未在線或已停用，未執行重連`);
+        toast.warning(t('streams.toastRestartSkipped', { name: relay.name }));
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '強制重連失敗');
+      toast.error(err instanceof Error ? err.message : t('streams.toastRestartFailed'));
     } finally {
       if (sharedRelayConfirm?.kind === 'restart' && sharedRelayConfirm.relay.id === relay.id) {
         sharedRelayConfirm = null;
@@ -198,9 +216,9 @@
   <!-- Header -->
   <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
     <div>
-      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">活躍串流</h1>
+      <h1 class="text-2xl font-semibold tracking-tight text-zinc-50">{t('streams.title')}</h1>
       <p class="mt-1 text-sm text-zinc-400">
-        即時預覽畫面、監控轉推健康度，並支援直播中熱切換開關與強制重連。
+        {t('streams.subtitle')}
       </p>
     </div>
 
@@ -212,7 +230,7 @@
         class="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[40px]"
       >
         <Icon name={streamsStore.loading ? 'spinner' : 'refresh'} size={14} />
-        <span>重新整理</span>
+        <span>{t('common.refresh')}</span>
       </button>
     </div>
   </div>
@@ -233,7 +251,7 @@
         class="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
       >
         <Icon name="refresh" size={14} />
-        <span>重試</span>
+        <span>{t('common.retry')}</span>
       </button>
     </div>
   {/if}
@@ -262,9 +280,9 @@
         >
           <Icon name="streams" size={26} />
         </div>
-        <h2 class="text-base font-semibold text-zinc-100">目前沒有進行中的串流</h2>
+        <h2 class="text-base font-semibold text-zinc-100">{t('streams.emptyTitle')}</h2>
         <p class="mt-2 max-w-md text-sm leading-relaxed text-zinc-400">
-          當推流端（如 OBS）開始推流至此伺服器時，畫面與各平台轉推控制器會自動出現在這裡。
+          {t('streams.emptyDesc')}
         </p>
         <button
           type="button"
@@ -272,7 +290,7 @@
           class="mt-6 inline-flex min-h-[42px] cursor-pointer items-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
         >
           <Icon name="keys" size={16} />
-          <span>前往轉推目標</span>
+          <span>{t('streams.goToTargets')}</span>
         </button>
       </div>
     </Card>
@@ -344,7 +362,7 @@
                   class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:flex-1"
                 >
                   <Icon name="play" size={14} />
-                  <span>預覽</span>
+                  <span>{t('streams.preview')}</span>
                 </button>
                 <button
                   type="button"
@@ -352,7 +370,7 @@
                   class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 text-xs font-medium text-rose-200 transition-colors hover:border-rose-400/50 hover:bg-rose-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 max-sm:flex-1"
                 >
                   <Icon name="stop" size={14} />
-                  <span>踢出推流</span>
+                  <span>{t('streams.kick')}</span>
                 </button>
                 <button
                   type="button"
@@ -360,7 +378,7 @@
                   aria-expanded={isExpanded}
                   class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-300 transition-colors hover:border-white/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
                 >
-                  <span>轉推 ({connectedCount}/{stream.relays.length})</span>
+                  <span>{t('streams.relaysCount', { connected: connectedCount, total: stream.relays.length })}</span>
                   <Icon
                     name="chevron-right"
                     size={14}
@@ -373,37 +391,37 @@
             <!-- Metrics Strip -->
             <div class="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
               <div class="rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5">
-                <div class="text-[11px] text-zinc-400">入站碼率</div>
+                <div class="text-[11px] text-zinc-400">{t('streams.metricBitrate')}</div>
                 <div class="font-mono-num mt-0.5 text-sm font-semibold text-sky-300">
                   {formatBitrate(stream.bitrate_kbps)}
                 </div>
               </div>
               <div class="rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5">
-                <div class="text-[11px] text-zinc-400">影格率 FPS</div>
+                <div class="text-[11px] text-zinc-400">{t('streams.metricFps')}</div>
                 <div class="font-mono-num mt-0.5 text-sm font-semibold text-zinc-100">
                   {stream.fps > 0 ? stream.fps.toFixed(1) : '—'}
                 </div>
               </div>
               <div class="rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5">
-                <div class="text-[11px] text-zinc-400">預覽觀看</div>
+                <div class="text-[11px] text-zinc-400">{t('streams.metricViewers')}</div>
                 <div class="font-mono-num mt-0.5 text-sm font-semibold text-zinc-100">
                   {stream.viewers}
                 </div>
               </div>
               <div class="rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5">
-                <div class="text-[11px] text-zinc-400">持續時間</div>
+                <div class="text-[11px] text-zinc-400">{t('streams.metricDuration')}</div>
                 <div class="font-mono-num mt-0.5 text-sm font-semibold text-zinc-100">
                   {formatUptime(uptime)}
                 </div>
               </div>
               <div class="rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5">
-                <div class="text-[11px] text-zinc-400">累計接收</div>
+                <div class="text-[11px] text-zinc-400">{t('streams.metricBytesIn')}</div>
                 <div class="font-mono-num mt-0.5 text-sm font-semibold text-zinc-200">
                   {formatBytes(stream.bytes_in)}
                 </div>
               </div>
               <div class="rounded-xl border border-white/6 bg-zinc-950/50 px-3 py-2.5">
-                <div class="text-[11px] text-zinc-400">推流來源 IP</div>
+                <div class="text-[11px] text-zinc-400">{t('streams.metricSourceIp')}</div>
                 <div
                   class="font-mono-num mt-0.5 truncate text-xs leading-5 text-zinc-300"
                   title={stream.remote_addr}
@@ -421,14 +439,14 @@
                 <div
                   class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-white/10 bg-zinc-950/50 px-4 py-4 text-xs text-zinc-400"
                 >
-                  <span>此串流金鑰尚未設定任何轉推目標。</span>
+                  <span>{t('streams.noRelays')}</span>
                   <button
                     type="button"
                     onclick={() => router.navigate('/stream-keys')}
                     class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/12 bg-zinc-800 px-3 text-xs font-medium text-zinc-100 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
                   >
                     <Icon name="plus" size={13} />
-                    <span>前往新增轉推</span>
+                    <span>{t('streams.goAddRelay')}</span>
                   </button>
                 </div>
               {:else}
@@ -455,19 +473,19 @@
                               </span>
                               {#if isSharedRelay}
                                 <span
-                                  title={`套用至：${boundKeysTitle(relayBoundIds)}`}
+                                  title={t('streams.sharedTooltip', { keys: boundKeysTitle(relayBoundIds) })}
                                   class="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-violet-300"
                                 >
                                   <Icon name="link" size={10} />
-                                  <span>套用至 {relayBoundIds.length} 把金鑰</span>
-                                  <span class="sr-only">，套用至：{boundKeysTitle(relayBoundIds)}</span>
+                                  <span>{tPlural(relayBoundIds.length, 'streams.sharedBadge_one', 'streams.sharedBadge_other')}</span>
+                                  <span class="sr-only">{t('streams.sharedSrOnly', { keys: boundKeysTitle(relayBoundIds) })}</span>
                                 </span>
                               {/if}
                               {#if relay.is_one_time}
                                 <span
                                   class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
                                 >
-                                  一次性
+                                  {t('streams.oneTimeBadge')}
                                 </span>
                               {/if}
                             </div>
@@ -483,13 +501,13 @@
 
                         <div class="grid grid-cols-3 gap-2 rounded-lg border border-white/6 bg-zinc-950/60 px-2.5 py-2 text-[11px]">
                           <div>
-                            <div class="text-zinc-400">出站碼率</div>
+                            <div class="text-zinc-400">{t('streams.relayOutBitrate')}</div>
                             <div class="font-mono-num mt-0.5 font-medium text-purple-300">
                               {formatBitrate(relay.bitrate_kbps)}
                             </div>
                           </div>
                           <div>
-                            <div class="text-zinc-400">丟包</div>
+                            <div class="text-zinc-400">{t('streams.relayDropped')}</div>
                             <div
                               class={`font-mono-num mt-0.5 font-medium ${
                                 relay.dropped_frames > 0 ? 'text-amber-300' : 'text-zinc-200'
@@ -499,7 +517,7 @@
                             </div>
                           </div>
                           <div>
-                            <div class="text-zinc-400">重連</div>
+                            <div class="text-zinc-400">{t('streams.relayReconnects')}</div>
                             <div class="font-mono-num mt-0.5 font-medium text-zinc-200">
                               {relay.reconnect_count}
                             </div>
@@ -507,9 +525,9 @@
                         </div>
 
                         <div class="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-                          <span class="font-mono-num">已傳送 {formatBytes(relay.bytes_sent)}</span>
+                          <span class="font-mono-num">{t('streams.relaySent', { bytes: formatBytes(relay.bytes_sent) })}</span>
                           {#if relay.queue_len > 0}
-                            <span class="font-mono-num text-amber-300">佇列 {relay.queue_len}</span>
+                            <span class="font-mono-num text-amber-300">{t('streams.relayQueue', { count: relay.queue_len })}</span>
                           {/if}
                         </div>
 
@@ -520,9 +538,9 @@
                             <Icon name="info" size={13} class="mt-0.5 shrink-0 text-sky-400" />
                             <span class="min-w-0 flex-1 break-words">
                               {#if canManage}
-                                尚未設定本次串流碼，請至「轉推目標」設定後才會開始轉推。
+                                {t('streams.awaitingSecretOwner')}
                               {:else}
-                                尚未設定本次串流碼，需由目標擁有者設定後才會開始轉推。
+                                {t('streams.awaitingSecretOther')}
                               {/if}
                             </span>
                           </div>
@@ -547,18 +565,18 @@
                         {/if}
                       </div>
 
-                      <div class="flex items-center justify-between gap-2 border-t border-white/6 pt-3">
+                      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
                         {#if canManage}
                           <div class="flex items-center gap-2">
                             <Toggle
                               size="sm"
                               checked={relay.is_enabled}
                               loading={toggling}
-                              label={`即時切換「${relay.name}」轉推`}
+                              label={t('streams.toggleAria', { name: relay.name })}
                               onchange={(next) => requestToggleRelay(stream, relay, next)}
                             />
                             <span class="text-xs text-zinc-300">
-                              {relay.is_enabled ? '轉推開啟' : '已停用'}
+                              {relay.is_enabled ? t('streams.relayOn') : t('common.disabled')}
                             </span>
                           </div>
 
@@ -566,13 +584,13 @@
                             type="button"
                             disabled={restarting || !relay.is_enabled || relay.stream_secret === '' || relay.state === 'awaiting_secret'}
                             title={relay.stream_secret === '' || relay.state === 'awaiting_secret'
-                              ? '尚未設定本次串流碼'
+                              ? t('streams.secretNotSetTooltip')
                               : undefined}
                             onclick={() => requestRestartRelay(stream, relay)}
-                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
+                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
                           >
                             <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
-                            <span>強制重連</span>
+                            <span>{t('streams.forceReconnect')}</span>
                           </button>
                         {:else}
                           <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
@@ -583,11 +601,11 @@
                                   : 'border-white/10 bg-zinc-800/80 text-zinc-400'
                               }`}
                             >
-                              {relay.is_enabled ? '轉推開啟' : '已停用'}
+                              {relay.is_enabled ? t('streams.relayOn') : t('common.disabled')}
                             </span>
                             <span class="inline-flex items-center gap-1 text-zinc-400">
                               <Icon name="lock" size={12} class="shrink-0" />
-                              <span>由其他使用者擁有</span>
+                              <span>{t('streams.ownedByOther')}</span>
                             </span>
                           </div>
                         {/if}
@@ -607,7 +625,9 @@
 <!-- Preview Modal -->
 <Modal
   open={previewStream !== null}
-  title={previewStream ? `即時預覽：${previewStream.title || maskSecret(previewStream.stream_key)}` : '即時預覽'}
+  title={previewStream
+    ? t('streams.previewTitle', { name: previewStream.title || maskSecret(previewStream.stream_key) })
+    : t('streams.previewTitleFallback')}
   description={previewStream ? `${previewStream.app}/${maskSecret(previewStream.stream_key)}` : undefined}
   size="xl"
   onclose={() => (previewStream = null)}
@@ -624,11 +644,14 @@
 <!-- Kick Confirm Dialog -->
 <ConfirmDialog
   open={kickTarget !== null}
-  title="確認踢出推流"
+  title={t('streams.kickTitle')}
   message={kickTarget
-    ? `確定要踢出「${kickTarget.title || maskSecret(kickTarget.stream_key)}」（${kickTarget.app}/${maskSecret(kickTarget.stream_key)}）嗎？這會立即中斷 RTMP 來源連線與所有轉推工作。`
+    ? t('streams.kickMessage', {
+        name: kickTarget.title || maskSecret(kickTarget.stream_key),
+        path: `${kickTarget.app}/${maskSecret(kickTarget.stream_key)}`
+      })
     : ''}
-  confirmLabel="踢出推流"
+  confirmLabel={t('streams.kickConfirm')}
   busy={kicking}
   onconfirm={confirmKick}
   oncancel={() => {
@@ -640,22 +663,31 @@
 <ConfirmDialog
   open={sharedRelayConfirm !== null}
   title={sharedRelayConfirm?.kind === 'restart'
-    ? '確認強制重連此轉推目標'
+    ? t('streams.sharedConfirmRestartTitle')
     : sharedRelayConfirm?.nextEnabled
-      ? '確認啟用此轉推目標'
-      : '確認停用此轉推目標'}
+      ? t('streams.sharedConfirmEnableTitle')
+      : t('streams.sharedConfirmDisableTitle')}
   message={sharedRelayConfirm
     ? sharedRelayConfirm.kind === 'restart'
-      ? `「${sharedRelayConfirm.relay.name}」套用至多把推流金鑰，強制重連會套用到全部正在直播的套用金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}），讓這些串流的該平台輸出一起重新連線，確定要繼續嗎？`
+      ? t('streams.sharedConfirmRestartMsg', {
+          name: sharedRelayConfirm.relay.name,
+          keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
+        })
       : sharedRelayConfirm.nextEnabled
-        ? `「${sharedRelayConfirm.relay.name}」套用至多把推流金鑰，此操作會套用到全部正在直播的套用金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。啟用後將同時啟動這些串流的該平台轉推輸出，確定要繼續嗎？`
-        : `「${sharedRelayConfirm.relay.name}」套用至多把推流金鑰，此操作會套用到全部正在直播的套用金鑰（同時影響：${boundKeysTitle(sharedRelayConfirm.otherLiveIds)}）。停用後將立即停止這些串流的該平台轉推輸出，確定要繼續嗎？`
+        ? t('streams.sharedConfirmEnableMsg', {
+            name: sharedRelayConfirm.relay.name,
+            keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
+          })
+        : t('streams.sharedConfirmDisableMsg', {
+            name: sharedRelayConfirm.relay.name,
+            keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
+          })
     : ''}
   confirmLabel={sharedRelayConfirm?.kind === 'restart'
-    ? '確認重連'
+    ? t('streams.sharedConfirmRestartBtn')
     : sharedRelayConfirm?.nextEnabled
-      ? '啟用轉推'
-      : '停用轉推'}
+      ? t('streams.sharedConfirmEnableBtn')
+      : t('streams.sharedConfirmDisableBtn')}
   tone="warning"
   busy={sharedConfirmBusy}
   onconfirm={() => {

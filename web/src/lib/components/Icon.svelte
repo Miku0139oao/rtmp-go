@@ -37,7 +37,8 @@
     | 'external'
     | 'spinner'
     | 'user'
-    | 'log';
+    | 'log'
+    | 'globe';
 
   let {
     name,
@@ -212,5 +213,9 @@
     <polyline points="14 2 14 8 20 8" />
     <line x1="8" y1="13" x2="16" y2="13" />
     <line x1="8" y1="17" x2="13" y2="17" />
+  {:else if name === 'globe'}
+    <circle cx="12" cy="12" r="10" />
+    <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+    <path d="M2 12h20" />
   {/if}
 </svg>

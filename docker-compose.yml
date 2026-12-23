@@ -1,0 +1,48 @@
+# rtmp-relay — Docker Compose example
+#
+#   1. cp deploy/env.example .env      # edit PUBLIC_DOMAIN, JWT_SECRET, ADMIN_PASSWORD, ...
+#   2. put the Caddy-issued certificate in ./certs/tls.crt and ./certs/tls.key
+#   3. sudo chown -R 10001:10001 data certs   # container runs as uid/gid 10001
+#   4. docker compose up -d --build
+#
+# WebUI/API/HTTP-FLV is published on 127.0.0.1:8080 only — put your existing
+# Caddy/Nginx reverse proxy in front of it for HTTPS. RTMPS ingest :1936 is
+# published on all interfaces.
+services:
+  rtmp-relay:
+    build: .
+    image: rtmp-relay:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Container-internal values (these override anything in .env so the
+      # host-oriented paths from deploy/env.example work inside the container).
+      HTTP_ADDR: 0.0.0.0:8080
+      DB_PATH: /var/lib/rtmp-relay/rtmp-relay.db
+      TLS_CERT_FILE: /certs/tls.crt
+      TLS_KEY_FILE: /certs/tls.key
+    ports:
+      - "1936:1936"             # RTMPS ingest
+      # - "1935:1935"           # plaintext RTMP: only with RTMPS_ENABLED=false or RTMP_ALLOW_PLAINTEXT=true in .env
+      - "127.0.0.1:8080:8080"   # WebUI / API / HTTP-FLV (loopback only)
+    volumes:
+      - ./data:/var/lib/rtmp-relay    # SQLite database (WAL files included)
+      - ./certs:/certs:ro             # TLS certificate + private key for RTMPS
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

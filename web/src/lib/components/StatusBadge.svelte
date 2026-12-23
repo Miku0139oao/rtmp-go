@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { RELAY_STATE_META, type RelayState } from '../types';
+  import { getRelayStateMeta, type RelayState } from '../types';
 
   let {
     state: relayState,
@@ -11,7 +11,7 @@
     class?: string;
   } = $props();
 
-  const meta = $derived(RELAY_STATE_META[relayState] ?? RELAY_STATE_META.offline);
+  const meta = $derived(getRelayStateMeta(relayState));
   const shouldPulse = $derived(
     showPulse && (relayState === 'connected' || relayState === 'connecting' || relayState === 'reconnecting')
   );
