@@ -40,7 +40,7 @@ type PublishAuth struct {
 const streamKeySelect = `
 SELECT sk.id, sk.user_id, u.username, sk.app_name, sk.stream_key, sk.title, sk.is_enabled, sk.record_enabled, sk.created_at,
        (SELECT COUNT(*) FROM stream_key_relays skr WHERE skr.stream_key_id = sk.id),
-       (SELECT COUNT(*) FROM stream_key_relays skr JOIN relay_targets rt ON rt.id = skr.relay_target_id WHERE skr.stream_key_id = sk.id AND rt.is_enabled = 1)
+       (SELECT COUNT(*) FROM stream_key_relays skr JOIN relay_targets rt ON rt.id = skr.relay_target_id WHERE skr.stream_key_id = sk.id AND skr.is_enabled = 1 AND rt.is_enabled = 1)
 FROM stream_keys sk
 JOIN users u ON u.id = sk.user_id`
 

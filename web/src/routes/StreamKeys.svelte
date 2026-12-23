@@ -274,32 +274,41 @@
 
   // Merge live WS relay runtime stats from the current owner stream key
   // (preferring active_stream_key_id, otherwise the first live bound key whose
-  // runtime is not standby). Config fields always come from the REST row so a
-  // slightly older WS tick never reverts edits, while active/preferred key ids
-  // stay fresh from WS updates.
+  // runtime is not standby/disabled; if every live bound key has the target
+  // switched off, merge its disabled runtime). Config fields always come from
+  // the REST row so a slightly older WS tick never reverts edits, while
+  // active/preferred key ids stay fresh from WS updates.
   const displayRelays = $derived.by(() => {
     if (liveStreamByKeyId.size === 0) return relays;
     return relays.map((r) => {
+      if (!r.is_enabled) return r;
       const activeId = r.active_stream_key_id;
       if (typeof activeId === 'number') {
         const activeLive = liveStreamByKeyId.get(activeId);
         const activeRuntime = activeLive?.relays.find((lr) => lr.id === r.id);
-        if (activeRuntime && activeRuntime.state !== 'standby') {
+        if (
+          activeRuntime &&
+          activeRuntime.state !== 'standby' &&
+          activeRuntime.state !== 'disabled'
+        ) {
           return mergeRelayRuntime(r, activeRuntime);
         }
       }
       const sortedIds = [...boundKeyIds(r)].sort((a, b) => a - b);
       let fallbackStandby: Relay | null = null;
+      let fallbackDisabled: Relay | null = null;
       for (const keyId of sortedIds) {
         const live = liveStreamByKeyId.get(keyId);
         if (!live) continue;
         const runtime = live.relays.find((lr) => lr.id === r.id);
         if (!runtime) continue;
-        if (runtime.state !== 'standby') {
+        if (runtime.state !== 'standby' && runtime.state !== 'disabled') {
           return mergeRelayRuntime(r, runtime);
         }
-        if (!fallbackStandby) {
+        if (runtime.state === 'standby' && !fallbackStandby) {
           fallbackStandby = runtime;
+        } else if (runtime.state === 'disabled' && !fallbackDisabled) {
+          fallbackDisabled = runtime;
         }
       }
       if (fallbackStandby) {
@@ -313,6 +322,15 @@
             fallbackStandby.preferred_stream_key_id !== undefined
               ? fallbackStandby.preferred_stream_key_id
               : r.preferred_stream_key_id
+        };
+      }
+      if (fallbackDisabled) {
+        // Every live bound key has this target switched off (persistent binding
+        // or live override): take the authoritative disabled runtime so the
+        // card does not keep stale connected/offline state and counters.
+        return {
+          ...mergeRelayRuntime(r, fallbackDisabled),
+          active_stream_key_id: null
         };
       }
       return r;
@@ -344,6 +362,8 @@
       if (runtime) return runtime.state;
     }
     if (!relay.is_enabled) return 'disabled';
+    const binding = (relay.bindings ?? []).find((b) => b.stream_key_id === keyId);
+    if (binding && !binding.is_enabled) return 'disabled';
     if (relay.is_one_time && relay.stream_secret === '') return 'awaiting_secret';
     if (live || keyLive) return 'connecting';
     return 'offline';
@@ -877,6 +897,39 @@
     }
   }
 
+  async function handleToggleBinding(relay: Relay, key: StreamKey, nextEnabled: boolean) {
+    if (!canManageRelay(relay) || relaysStore.isSettingBinding(relay.id, key.id)) return;
+    try {
+      const updated = await relaysStore.setBindingEnabled(relay.id, key.id, nextEnabled);
+      relaysRequestSeq += 1;
+      relays = relays.map((r) => (r.id === updated.id ? { ...r, ...updated } : r));
+      const keyLabel = formatKeyLabel(key);
+      toast.success(
+        nextEnabled
+          ? t('targets.toastBindingEnabled', { key: keyLabel, relay: relay.name })
+          : t('targets.toastBindingDisabled', { key: keyLabel, relay: relay.name })
+      );
+      await Promise.all([loadRelays(), loadKeys(), streamsStore.fetch()]);
+    } catch (err) {
+      toast.error(
+        err instanceof Error && err.message ? err.message : t('targets.toastBindingToggleFailed')
+      );
+    }
+  }
+
+  async function handleResetLiveOverride(key: StreamKey, relay: Relay) {
+    if (!canManageRelay(relay) || relaysStore.isSettingLiveOverride(key.id, relay.id)) return;
+    try {
+      await relaysStore.setLiveOverride(key.id, relay.id, null);
+      toast.success(t('streams.toastLiveOverrideReset', { name: relay.name }));
+      await Promise.all([loadRelays(), streamsStore.fetch()]);
+    } catch (err) {
+      toast.error(
+        err instanceof Error && err.message ? err.message : t('streams.toastLiveOverrideFailed')
+      );
+    }
+  }
+
   async function handleRestartRelay(relay: Relay) {
     if (!canManageRelay(relay)) return;
     try {
@@ -1259,6 +1312,7 @@
       relays = relays.map((r) => ({
         ...r,
         bound_stream_key_ids: boundKeyIds(r).filter((id) => id !== target.id),
+        bindings: r.bindings?.filter((b) => b.stream_key_id !== target.id),
         preferred_stream_key_id:
           r.preferred_stream_key_id === target.id ? null : r.preferred_stream_key_id,
         active_stream_key_id:
@@ -1468,7 +1522,13 @@
                 </div>
               </div>
 
-              <div class="shrink-0 pt-0.5">
+              <div
+                class="flex shrink-0 items-center gap-1.5 pt-0.5"
+                title={t('targets.globalToggleTooltip')}
+              >
+                <span class="text-[11px] font-medium whitespace-nowrap text-zinc-400">
+                  {t('targets.globalSwitchLabel')}
+                </span>
                 {#if canManage}
                   <Toggle
                     size="sm"
@@ -1607,30 +1667,84 @@
               {:else}
                 <div class="flex flex-wrap gap-2">
                   {#each visibleKeys as k (k.id)}
+                    {const binding = $derived(
+                      (relay.bindings ?? []).find((b) => b.stream_key_id === k.id)
+                    )}
                     {const kLive = $derived(isKeyLive(k))}
                     {const kReconnecting = $derived(kLive ? reconnectingStreamForKey(k.id) : null)}
-                    {const kRuntime = $derived(liveStreamByKeyId.get(k.id)?.relays.find((lr) => lr.id === relay.id))}
+                    {const kRuntime = $derived(
+                      liveStreamByKeyId.get(k.id)?.relays.find((lr) => lr.id === relay.id)
+                    )}
+                    {const bindingOn = $derived(
+                      typeof kRuntime?.binding_enabled === 'boolean'
+                        ? kRuntime.binding_enabled
+                        : binding
+                          ? binding.is_enabled
+                          : true
+                    )}
+                    {const liveOverride = $derived(kLive ? kRuntime?.live_override : undefined)}
+                    {const hasOverride = $derived(typeof liveOverride === 'boolean')}
+                    {const effectiveOn = $derived(
+                      hasOverride ? liveOverride === true : bindingOn
+                    )}
+                    {const kGlobalOff = $derived(!relay.is_enabled)}
+                    {const settingBinding = $derived(relaysStore.isSettingBinding(relay.id, k.id))}
+                    {const overridingLive = $derived(
+                      relaysStore.isSettingLiveOverride(k.id, relay.id)
+                    )}
                     {const kIsStandby = $derived(
                       kLive &&
-                        relay.is_enabled &&
+                        !kGlobalOff &&
+                        effectiveOn &&
                         relay.state !== 'awaiting_secret' &&
                         (kRuntime?.state === 'standby' ||
                           (typeof relay.active_stream_key_id === 'number' &&
                             relay.active_stream_key_id !== k.id))
                     )}
-                    <span
-                      title={kIsStandby ? standbyTooltipForRelay(relay) : undefined}
-                      class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-                        kIsStandby
-                          ? 'border-violet-500/30 bg-violet-500/10 text-violet-100'
-                          : kReconnecting
-                            ? 'border-amber-500/35 bg-amber-500/12 text-amber-100'
-                            : kLive
-                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
-                              : 'border-white/10 bg-zinc-900/90 text-zinc-200'
+                    {const kLabel = $derived(formatKeyLabel(k))}
+                    <div
+                      title={kGlobalOff
+                        ? t('targets.globalToggleTooltip')
+                        : kIsStandby
+                          ? standbyTooltipForRelay(relay)
+                          : undefined}
+                      class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                        kGlobalOff || !effectiveOn
+                          ? 'border-white/8 bg-zinc-900/55 text-zinc-400'
+                          : kIsStandby
+                            ? 'border-violet-500/30 bg-violet-500/10 text-violet-100'
+                            : kReconnecting
+                              ? 'border-amber-500/35 bg-amber-500/12 text-amber-100'
+                              : kLive
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                                : 'border-white/10 bg-zinc-900/90 text-zinc-200'
                       }`}
                     >
-                      {#if kLive}
+                      {#if canManage}
+                        <Toggle
+                          size="sm"
+                          checked={bindingOn}
+                          loading={settingBinding}
+                          label={t('targets.bindingToggleAria', {
+                            key: kLabel,
+                            relay: relay.name,
+                            state: bindingOn ? t('common.enabled') : t('common.disabled')
+                          })}
+                          onchange={(next) => handleToggleBinding(relay, k, next)}
+                        />
+                      {/if}
+
+                      {#if kGlobalOff}
+                        <span class="inline-flex shrink-0 items-center rounded border border-white/10 bg-zinc-800/80 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-zinc-400">
+                          {t('common.disabled')}
+                        </span>
+                      {:else if !effectiveOn}
+                        {#if !hasOverride}
+                          <span class="inline-flex shrink-0 items-center rounded border border-white/10 bg-zinc-800/80 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-zinc-400">
+                            {t('targets.bindingOffBadge')}
+                          </span>
+                        {/if}
+                      {:else if kLive}
                         {#if kIsStandby}
                           <span class="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-violet-300">
                             <span class="h-1.5 w-1.5 rounded-full bg-violet-400" aria-hidden="true"></span>
@@ -1642,17 +1756,45 @@
                             <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
                           </span>
                         {:else}
-                          <span class="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
+                          <span class="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-emerald-300">
                             <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
                             <span>{t('common.live')}</span>
                           </span>
                         {/if}
                       {/if}
-                      <span class="truncate font-medium">{formatKeyLabel(k)}</span>
+
+                      <span class={`truncate font-medium ${kGlobalOff || !effectiveOn ? 'text-zinc-300' : ''}`}>
+                        {kLabel}
+                      </span>
                       <span class="font-mono-num text-[10px] text-zinc-400">
                         {k.app_name}{#if authStore.isAdmin} · {k.username}{/if}
                       </span>
-                    </span>
+
+                      {#if hasOverride}
+                        <span class="inline-flex shrink-0 items-center rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-amber-300">
+                          {liveOverride === true
+                            ? t('streams.liveOverrideOnBadge')
+                            : t('streams.liveOverrideOffBadge')}
+                        </span>
+                        {#if canManage && kLive}
+                          <button
+                            type="button"
+                            disabled={overridingLive}
+                            aria-label={t('targets.resetLiveOverrideAria', {
+                              key: kLabel,
+                              relay: relay.name
+                            })}
+                            onclick={() => handleResetLiveOverride(k, relay)}
+                            class="inline-flex min-h-[22px] cursor-pointer items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] font-medium whitespace-nowrap text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[30px]"
+                          >
+                            {#if overridingLive}
+                              <Icon name="spinner" size={10} />
+                            {/if}
+                            <span>{t('streams.resetToDefault')}</span>
+                          </button>
+                        {/if}
+                      {/if}
+                    </div>
                   {/each}
 
                   {#if hiddenCount > 0}
@@ -1786,8 +1928,17 @@
                 {#if canManage && (hasVisibleLive || relay.state === 'error') && relay.stream_secret !== '' && relay.state !== 'awaiting_secret'}
                   <button
                     type="button"
-                    disabled={restarting || !relay.is_enabled || relay.state === 'standby'}
-                    title={relay.state === 'standby' ? t('streams.standbyRestartTooltip') : undefined}
+                    disabled={restarting ||
+                      !relay.is_enabled ||
+                      relay.state === 'disabled' ||
+                      relay.state === 'standby'}
+                    title={relay.state === 'standby'
+                      ? t('streams.standbyRestartTooltip')
+                      : !relay.is_enabled
+                        ? t('targets.globalToggleTooltip')
+                        : relay.state === 'disabled'
+                          ? t('streams.disabledRestartTooltip')
+                          : undefined}
                     onclick={() => handleRestartRelay(relay)}
                     class="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800 px-3 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px] max-sm:w-full"
                   >
@@ -2159,16 +2310,50 @@
                   {#each appliedRelays as r (r.id)}
                     {const keyRelayState = $derived(relayStateForKey(item.id, r, isLive))}
                     {const stateMeta = $derived(getRelayStateMeta(keyRelayState))}
+                    {const keyLiveRuntime = $derived(
+                      isLive
+                        ? liveStreamByKeyId.get(item.id)?.relays.find((lr) => lr.id === r.id)
+                        : undefined
+                    )}
+                    {const hasLiveOverride = $derived(
+                      typeof keyLiveRuntime?.live_override === 'boolean'
+                    )}
+                    {const chipDisabled = $derived(keyRelayState === 'disabled')}
+                    {const chipTitle = $derived(
+                      hasLiveOverride
+                        ? `${r.name} (${stateMeta.label} · ${
+                            keyLiveRuntime?.live_override === true
+                              ? t('streams.liveOverrideOnBadge')
+                              : t('streams.liveOverrideOffBadge')
+                          })`
+                        : `${r.name} (${stateMeta.label})`
+                    )}
                     <span
-                      class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-900/90 px-2 py-1 text-xs text-zinc-200"
+                      title={chipTitle}
+                      class={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-xs ${
+                        chipDisabled
+                          ? 'border-white/8 bg-zinc-900/50 text-zinc-400'
+                          : 'border-white/10 bg-zinc-900/90 text-zinc-200'
+                      }`}
                     >
-                      <PlatformIcon platform={r.platform} size={13} colored />
+                      <PlatformIcon
+                        platform={r.platform}
+                        size={13}
+                        colored
+                        class={chipDisabled ? 'opacity-55' : ''}
+                      />
                       <span class="truncate">{r.name}</span>
                       <span
                         class={`h-1.5 w-1.5 shrink-0 rounded-full ${stateMeta.dotClass}`}
                         aria-hidden="true"
                       ></span>
-                      <span class="sr-only"> ({stateMeta.label})</span>
+                      {#if chipDisabled}
+                        <span class="shrink-0 text-[10px] font-medium whitespace-nowrap text-zinc-500">
+                          {stateMeta.label}
+                        </span>
+                      {:else}
+                        <span class="sr-only"> ({stateMeta.label})</span>
+                      {/if}
                     </span>
                   {/each}
                 </div>

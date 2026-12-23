@@ -26,34 +26,21 @@
   import { toast } from '../lib/stores/toast.svelte';
   import { getRelayErrorClassBadge, type Relay, type Stream } from '../lib/types';
 
-  type SharedRelayAction =
-    | {
-        kind: 'toggle';
-        stream: Stream;
-        relay: Relay;
-        nextEnabled: boolean;
-        otherLiveIds: number[];
-      }
-    | {
-        kind: 'restart';
-        stream: Stream;
-        relay: Relay;
-        otherLiveIds: number[];
-      };
+  type SharedRelayRestartConfirm = {
+    stream: Stream;
+    relay: Relay;
+    otherLiveIds: number[];
+  };
 
   let nowMs = $state(statsStore.serverNowMs);
   let previewStream = $state<Stream | null>(null);
   let kickTarget = $state<Stream | null>(null);
   let kicking = $state(false);
-  let sharedRelayConfirm = $state<SharedRelayAction | null>(null);
+  let sharedRelayConfirm = $state<SharedRelayRestartConfirm | null>(null);
   let collapsedIds = $state<Record<number, boolean>>({});
 
   const sharedConfirmBusy = $derived(
-    sharedRelayConfirm
-      ? sharedRelayConfirm.kind === 'toggle'
-        ? relaysStore.isToggling(sharedRelayConfirm.relay.id)
-        : relaysStore.isRestarting(sharedRelayConfirm.relay.id)
-      : false
+    sharedRelayConfirm ? relaysStore.isRestarting(sharedRelayConfirm.relay.id) : false
   );
 
   onMount(() => {
@@ -118,58 +105,50 @@
     return ids.map((id) => streamKeyLabel(id)).join(t('common.listSeparator'));
   }
 
-  function otherLiveBoundKeyIds(stream: Stream, relay: Relay): number[] {
-    return boundKeyIds(relay).filter(
-      (id) => id !== stream.stream_key_id && streamsStore.items.some((s) => s.stream_key_id === id)
-    );
+  function relayEffectiveOn(relay: Relay): boolean {
+    if (!relay.is_enabled) return false;
+    const binding = typeof relay.binding_enabled === 'boolean' ? relay.binding_enabled : true;
+    return typeof relay.live_override === 'boolean' ? relay.live_override : binding;
   }
 
-  function requestToggleRelay(stream: Stream, relay: Relay, nextEnabled: boolean) {
-    if (!canManageRelay(relay)) return;
-    const otherLiveIds = otherLiveBoundKeyIds(stream, relay);
-    if (otherLiveIds.length > 0) {
-      sharedRelayConfirm = { kind: 'toggle', stream, relay, nextEnabled, otherLiveIds };
-      return;
+  // Live bound keys whose effective switch (temporary override, else persistent
+  // per-key switch) is on. Keys with the target switched off have no relay
+  // worker or standby entry, so force reconnect neither affects nor counts them.
+  function effectiveLiveBoundKeyIds(relay: Relay): number[] {
+    const bound = new Set(boundKeyIds(relay));
+    const ids: number[] = [];
+    for (const s of streamsStore.items) {
+      if (!bound.has(s.stream_key_id)) continue;
+      const row = s.relays.find((r) => r.id === relay.id);
+      if (row && relayEffectiveOn(row)) ids.push(s.stream_key_id);
     }
-    executeToggleRelay(stream, relay, nextEnabled);
+    return ids;
   }
 
-  async function executeToggleRelay(stream: Stream, relay: Relay, nextEnabled: boolean) {
-    const affectsOtherLive = otherLiveBoundKeyIds(stream, relay).length > 0;
-    const affectedLiveCount = boundKeyIds(relay).filter((id) =>
-      streamsStore.items.some((s) => s.stream_key_id === id)
-    ).length;
+  function otherLiveBoundKeyIds(stream: Stream, relay: Relay): number[] {
+    return effectiveLiveBoundKeyIds(relay).filter((id) => id !== stream.stream_key_id);
+  }
+
+  async function handleLiveOverride(stream: Stream, relay: Relay, next: boolean | null) {
+    if (!canManageRelay(relay)) return;
+    if (next !== null && !relay.is_enabled) return;
+    if (relaysStore.isSettingLiveOverride(stream.stream_key_id, relay.id)) return;
     try {
-      const updated = await relaysStore.toggle(relay.id, nextEnabled);
-      if (affectsOtherLive) {
-        toast.success(
-          updated.is_enabled
-            ? tPlural(
-                affectedLiveCount,
-                'streams.toastRelayEnabledShared_one',
-                'streams.toastRelayEnabledShared_other',
-                { name: relay.name }
-              )
-            : tPlural(
-                affectedLiveCount,
-                'streams.toastRelayDisabledShared_one',
-                'streams.toastRelayDisabledShared_other',
-                { name: relay.name }
-              )
-        );
+      await relaysStore.setLiveOverride(stream.stream_key_id, relay.id, next);
+      if (next === true) {
+        toast.success(t('streams.toastLiveOverrideOn', { name: relay.name }));
+      } else if (next === false) {
+        toast.success(t('streams.toastLiveOverrideOff', { name: relay.name }));
       } else {
-        toast.success(
-          updated.is_enabled
-            ? t('streams.toastRelayEnabled', { name: relay.name })
-            : t('streams.toastRelayDisabled', { name: relay.name })
-        );
+        toast.success(t('streams.toastLiveOverrideReset', { name: relay.name }));
+      }
+      if (boundKeyIds(relay).length > 1) {
+        void streamsStore.fetch();
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('streams.toastToggleFailed'));
-    } finally {
-      if (sharedRelayConfirm?.kind === 'toggle' && sharedRelayConfirm.relay.id === relay.id) {
-        sharedRelayConfirm = null;
-      }
+      toast.error(
+        err instanceof Error && err.message ? err.message : t('streams.toastLiveOverrideFailed')
+      );
     }
   }
 
@@ -177,7 +156,7 @@
     if (!canManageRelay(relay)) return;
     const otherLiveIds = otherLiveBoundKeyIds(stream, relay);
     if (otherLiveIds.length > 0) {
-      sharedRelayConfirm = { kind: 'restart', stream, relay, otherLiveIds };
+      sharedRelayConfirm = { stream, relay, otherLiveIds };
       return;
     }
     executeRestartRelay(stream, relay);
@@ -185,9 +164,7 @@
 
   async function executeRestartRelay(stream: Stream, relay: Relay) {
     const affectsOtherLive = otherLiveBoundKeyIds(stream, relay).length > 0;
-    const affectedLiveCount = boundKeyIds(relay).filter((id) =>
-      streamsStore.items.some((s) => s.stream_key_id === id)
-    ).length;
+    const affectedLiveCount = effectiveLiveBoundKeyIds(relay).length;
     try {
       const res = await relaysStore.restart(relay.id);
       if (res.restarted) {
@@ -207,7 +184,7 @@
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('streams.toastRestartFailed'));
     } finally {
-      if (sharedRelayConfirm?.kind === 'restart' && sharedRelayConfirm.relay.id === relay.id) {
+      if (sharedRelayConfirm?.relay.id === relay.id) {
         sharedRelayConfirm = null;
       }
     }
@@ -560,9 +537,31 @@
               {:else}
                 <div class="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
                   {#each stream.relays as relay (relay.id)}
-                    {const toggling = $derived(relaysStore.isToggling(relay.id))}
+                    {const overriding = $derived(
+                      relaysStore.isSettingLiveOverride(stream.stream_key_id, relay.id)
+                    )}
                     {const restarting = $derived(relaysStore.isRestarting(relay.id))}
                     {const settingCandidate = $derived(relaysStore.isSettingCandidate(relay.id))}
+                    {const bindingOn = $derived(
+                      typeof relay.binding_enabled === 'boolean' ? relay.binding_enabled : true
+                    )}
+                    {const hasOverride = $derived(typeof relay.live_override === 'boolean')}
+                    {const effectiveOn = $derived(
+                      hasOverride ? relay.live_override === true : bindingOn
+                    )}
+                    {const globallyDisabled = $derived(!relay.is_enabled)}
+                    {const streamLabel = $derived(stream.title || maskSecret(stream.stream_key))}
+                    {const overrideStateLabel = $derived(
+                      globallyDisabled
+                        ? t('streams.globallyDisabledLabel')
+                        : hasOverride
+                          ? relay.live_override === true
+                            ? t('streams.liveOverrideOnLabel')
+                            : t('streams.liveOverrideOffLabel')
+                          : bindingOn
+                            ? t('streams.relayOn')
+                            : t('streams.defaultOffLabel')
+                    )}
                     {const relayBoundIds = $derived(boundKeyIds(relay))}
                     {const isSharedRelay = $derived(
                       relayBoundIds.length > 1 ||
@@ -608,6 +607,15 @@
                                   class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-sky-300"
                                 >
                                   {t('streams.oneTimeBadge')}
+                                </span>
+                              {/if}
+                              {#if hasOverride}
+                                <span
+                                  class="inline-flex shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-amber-300"
+                                >
+                                  {relay.live_override === true
+                                    ? t('streams.liveOverrideOnBadge')
+                                    : t('streams.liveOverrideOffBadge')}
                                 </span>
                               {/if}
                             </div>
@@ -773,31 +781,69 @@
 
                       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
                         {#if canManage}
-                          <div class="flex items-center gap-2">
+                          <div
+                            class="flex min-w-0 flex-wrap items-center gap-2"
+                            title={globallyDisabled ? t('streams.globallyDisabledTooltip') : undefined}
+                          >
                             <Toggle
                               size="sm"
-                              checked={relay.is_enabled}
-                              loading={toggling}
-                              label={t('streams.toggleAria', { name: relay.name })}
-                              onchange={(next) => requestToggleRelay(stream, relay, next)}
+                              checked={globallyDisabled ? false : effectiveOn}
+                              disabled={globallyDisabled}
+                              loading={overriding}
+                              label={t('streams.liveOverrideAria', {
+                                key: streamLabel,
+                                name: relay.name,
+                                state: overrideStateLabel
+                              })}
+                              onchange={(next) => handleLiveOverride(stream, relay, next)}
                             />
-                            <span class="text-xs text-zinc-300">
-                              {relay.is_enabled ? t('streams.relayOn') : t('common.disabled')}
+                            <span
+                              class={`text-xs ${
+                                globallyDisabled
+                                  ? 'text-zinc-500'
+                                  : hasOverride
+                                    ? 'font-medium text-amber-300'
+                                    : effectiveOn
+                                      ? 'text-zinc-300'
+                                      : 'text-zinc-400'
+                              }`}
+                            >
+                              {overrideStateLabel}
                             </span>
+                            {#if hasOverride}
+                              <button
+                                type="button"
+                                disabled={overriding}
+                                aria-label={t('streams.resetToDefaultAria', { name: relay.name, key: streamLabel })}
+                                onclick={() => handleLiveOverride(stream, relay, null)}
+                                class="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 text-[11px] font-medium whitespace-nowrap text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[34px]"
+                              >
+                                {#if overriding}
+                                  <Icon name="spinner" size={11} />
+                                {/if}
+                                <span>{t('streams.resetToDefault')}</span>
+                              </button>
+                            {/if}
                           </div>
 
                           <button
                             type="button"
                             disabled={restarting ||
-                              !relay.is_enabled ||
+                              globallyDisabled ||
+                              !effectiveOn ||
+                              relay.state === 'disabled' ||
                               relay.stream_secret === '' ||
                               relay.state === 'awaiting_secret' ||
                               relay.state === 'standby'}
                             title={relay.state === 'standby'
                               ? t('streams.standbyRestartTooltip')
-                              : relay.stream_secret === '' || relay.state === 'awaiting_secret'
-                                ? t('streams.secretNotSetTooltip')
-                                : undefined}
+                              : globallyDisabled
+                                ? t('streams.globallyDisabledTooltip')
+                                : !effectiveOn || relay.state === 'disabled'
+                                  ? t('streams.disabledRestartTooltip')
+                                  : relay.stream_secret === '' || relay.state === 'awaiting_secret'
+                                    ? t('streams.secretNotSetTooltip')
+                                    : undefined}
                             onclick={() => requestRestartRelay(stream, relay)}
                             class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
                           >
@@ -807,13 +853,16 @@
                         {:else}
                           <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                             <span
+                              title={globallyDisabled ? t('streams.globallyDisabledTooltip') : undefined}
                               class={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                                relay.is_enabled
-                                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-                                  : 'border-white/10 bg-zinc-800/80 text-zinc-400'
+                                globallyDisabled || !effectiveOn
+                                  ? 'border-white/10 bg-zinc-800/80 text-zinc-400'
+                                  : hasOverride
+                                    ? 'border-amber-500/35 bg-amber-500/12 text-amber-300'
+                                    : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
                               }`}
                             >
-                              {relay.is_enabled ? t('streams.relayOn') : t('common.disabled')}
+                              {overrideStateLabel}
                             </span>
                             <span class="inline-flex items-center gap-1 text-zinc-400">
                               <Icon name="lock" size={12} class="shrink-0" />
@@ -871,48 +920,22 @@
   }}
 />
 
-<!-- Shared Relay Toggle / Restart Confirm Dialog -->
+<!-- Shared Relay Restart Confirm Dialog -->
 <ConfirmDialog
   open={sharedRelayConfirm !== null}
-  title={sharedRelayConfirm?.kind === 'restart'
-    ? t('streams.sharedConfirmRestartTitle')
-    : sharedRelayConfirm?.nextEnabled
-      ? t('streams.sharedConfirmEnableTitle')
-      : t('streams.sharedConfirmDisableTitle')}
+  title={t('streams.sharedConfirmRestartTitle')}
   message={sharedRelayConfirm
-    ? sharedRelayConfirm.kind === 'restart'
-      ? t('streams.sharedConfirmRestartMsg', {
-          name: sharedRelayConfirm.relay.name,
-          keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
-        })
-      : sharedRelayConfirm.nextEnabled
-        ? t('streams.sharedConfirmEnableMsg', {
-            name: sharedRelayConfirm.relay.name,
-            keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
-          })
-        : t('streams.sharedConfirmDisableMsg', {
-            name: sharedRelayConfirm.relay.name,
-            keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
-          })
+    ? t('streams.sharedConfirmRestartMsg', {
+        name: sharedRelayConfirm.relay.name,
+        keys: boundKeysTitle(sharedRelayConfirm.otherLiveIds)
+      })
     : ''}
-  confirmLabel={sharedRelayConfirm?.kind === 'restart'
-    ? t('streams.sharedConfirmRestartBtn')
-    : sharedRelayConfirm?.nextEnabled
-      ? t('streams.sharedConfirmEnableBtn')
-      : t('streams.sharedConfirmDisableBtn')}
+  confirmLabel={t('streams.sharedConfirmRestartBtn')}
   tone="warning"
   busy={sharedConfirmBusy}
   onconfirm={() => {
     if (!sharedRelayConfirm) return;
-    if (sharedRelayConfirm.kind === 'toggle') {
-      executeToggleRelay(
-        sharedRelayConfirm.stream,
-        sharedRelayConfirm.relay,
-        sharedRelayConfirm.nextEnabled
-      );
-    } else {
-      executeRestartRelay(sharedRelayConfirm.stream, sharedRelayConfirm.relay);
-    }
+    executeRestartRelay(sharedRelayConfirm.stream, sharedRelayConfirm.relay);
   }}
   oncancel={() => {
     if (!sharedConfirmBusy) sharedRelayConfirm = null;

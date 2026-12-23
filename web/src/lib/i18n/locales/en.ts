@@ -300,7 +300,7 @@ export const en: Record<MessageKey, string> = {
   // Active Streams
   'streams.title': 'Active Streams',
   'streams.subtitle':
-    'Preview live video, monitor relay health, toggle targets on the fly, and force reconnects.',
+    'Preview live video and monitor relay health. Switches here temporarily override this broadcast only without changing defaults.',
   'streams.emptyTitle': 'No streams are live',
   'streams.emptyDesc':
     'Once an encoder such as OBS starts publishing to this server, previews and relay controls will appear here automatically.',
@@ -354,8 +354,21 @@ export const en: Record<MessageKey, string> = {
   'streams.switchCandidateSuccess': 'Switched: "{key}" is now pushing the shared target',
   'streams.switchCandidateFailed': 'Failed to switch candidate key.',
   'streams.standbyRestartTooltip': 'A standby key has no active relay connection to reconnect',
-  'streams.toggleAria': 'Toggle relay "{name}"',
+  'streams.liveOverrideAria': 'Temporary relay switch for "{name}" on "{key}" ({state})',
+  'streams.liveOverrideOnBadge': 'Temp on (this live)',
+  'streams.liveOverrideOffBadge': 'Temp off (this live)',
+  'streams.liveOverrideOnLabel': 'This broadcast: On (temp)',
+  'streams.liveOverrideOffLabel': 'This broadcast: Off (temp)',
   'streams.relayOn': 'Relay on',
+  'streams.defaultOffLabel': 'Off (default)',
+  'streams.globallyDisabledLabel': 'Globally disabled',
+  'streams.globallyDisabledTooltip':
+    'Target is globally disabled. Turn on the master switch on the Relay Targets page.',
+  'streams.disabledRestartTooltip':
+    'Relay is turned off for this key; no active connection to reconnect',
+  'streams.resetToDefault': 'Reset to default',
+  'streams.resetToDefaultAria':
+    'Clear temporary override for "{name}" on "{key}" and reset to default',
   'streams.forceReconnect': 'Force reconnect',
   'streams.secretNotSetTooltip': 'Stream secret not set for this broadcast',
   'streams.ownedByOther': 'Owned by another user',
@@ -367,16 +380,10 @@ export const en: Record<MessageKey, string> = {
   'streams.kickConfirm': 'Kick stream',
   'streams.toastKicked': 'Kicked stream "{name}"',
   'streams.toastKickFailed': 'Failed to kick stream.',
-  'streams.toastRelayEnabledShared_one': 'Enabled relay "{name}" (applied to {count} live key)',
-  'streams.toastRelayEnabledShared_other':
-    'Enabled relay "{name}" (applied to {count} live keys)',
-  'streams.toastRelayDisabledShared_one':
-    'Disabled relay "{name}" (applied to {count} live key)',
-  'streams.toastRelayDisabledShared_other':
-    'Disabled relay "{name}" (applied to {count} live keys)',
-  'streams.toastRelayEnabled': 'Enabled relay "{name}"',
-  'streams.toastRelayDisabled': 'Disabled relay "{name}"',
-  'streams.toastToggleFailed': 'Failed to toggle relay.',
+  'streams.toastLiveOverrideOn': 'Temporarily enabled "{name}" for this broadcast',
+  'streams.toastLiveOverrideOff': 'Temporarily disabled "{name}" for this broadcast',
+  'streams.toastLiveOverrideReset': 'Reset "{name}" to default for this broadcast',
+  'streams.toastLiveOverrideFailed': 'Failed to update live relay override.',
   'streams.toastRestartedShared_one':
     'Forced reconnect for "{name}" (applied to {count} live key)',
   'streams.toastRestartedShared_other':
@@ -385,17 +392,9 @@ export const en: Record<MessageKey, string> = {
   'streams.toastRestartSkipped': '"{name}" is offline or disabled; reconnect skipped.',
   'streams.toastRestartFailed': 'Failed to force reconnect.',
   'streams.sharedConfirmRestartTitle': 'Force reconnect shared relay',
-  'streams.sharedConfirmEnableTitle': 'Enable shared relay',
-  'streams.sharedConfirmDisableTitle': 'Disable shared relay',
   'streams.sharedConfirmRestartMsg':
     '"{name}" is applied to multiple stream keys. Force reconnect applies to every live key (also affects: {keys}), reconnecting this platform output across all of them. Continue?',
-  'streams.sharedConfirmEnableMsg':
-    '"{name}" is applied to multiple stream keys. This change applies to every live key (also affects: {keys}) and starts relaying this target on all of them. Continue?',
-  'streams.sharedConfirmDisableMsg':
-    '"{name}" is applied to multiple stream keys. This change applies to every live key (also affects: {keys}) and immediately stops relaying this target on all of them. Continue?',
   'streams.sharedConfirmRestartBtn': 'Reconnect',
-  'streams.sharedConfirmEnableBtn': 'Enable relay',
-  'streams.sharedConfirmDisableBtn': 'Disable relay',
 
   // Relay Targets & Stream Keys page
   'targets.title': 'Relay Targets',
@@ -414,7 +413,14 @@ export const en: Record<MessageKey, string> = {
   'targets.oneTimeBadge': 'One-time',
   'targets.readOnlyByUser': 'Created by {username} · View only',
   'targets.readOnlyByOther': 'Created by another user · View only',
-  'targets.toggleRelayAria': 'Enable or disable relay "{name}"',
+  'targets.globalSwitchLabel': 'Global',
+  'targets.globalToggleTooltip': 'Global master switch: disabling stops relaying for all bound keys',
+  'targets.toggleRelayAria':
+    'Global master switch: enable or disable "{name}" (stops all bound keys when off)',
+  'targets.bindingToggleAria': 'Default relay for "{key}" to "{relay}" ({state})',
+  'targets.bindingOffBadge': 'Off',
+  'targets.resetLiveOverrideAria':
+    'Clear temporary override for "{key}" on "{relay}" and reset to default',
   'targets.awaitingOwnerDesc':
     'One-time stream: set a stream secret before going live. It clears automatically after all applied keys finish streaming.',
   'targets.awaitingOtherDesc': 'Must be set by the target owner',
@@ -497,6 +503,9 @@ export const en: Record<MessageKey, string> = {
   'targets.toastRelayEnabled': 'Enabled relay "{name}"',
   'targets.toastRelayDisabled': 'Disabled relay "{name}"',
   'targets.toastToggleRelayFailed': 'Failed to toggle relay.',
+  'targets.toastBindingEnabled': 'Enabled default relay for "{key}" to "{relay}"',
+  'targets.toastBindingDisabled': 'Disabled default relay for "{key}" to "{relay}"',
+  'targets.toastBindingToggleFailed': 'Failed to toggle default relay for this key.',
   'targets.toastRestarted': 'Forced reconnect for "{name}"',
   'targets.toastRestartSkipped': '"{name}" is offline or disabled; reconnect skipped.',
   'targets.toastRestartFailed': 'Failed to force reconnect.',

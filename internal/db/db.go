@@ -206,6 +206,13 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
 	`
 ALTER TABLE relay_targets ADD COLUMN preferred_stream_key_id INTEGER REFERENCES stream_keys(id) ON DELETE SET NULL;
 `,
+	// v10: per-key persistent relay switch. is_enabled on a binding is the
+	// default whether that stream key relays to the target; the target's own
+	// is_enabled stays the global master switch. Live temporary overrides are
+	// in-memory only and never stored here.
+	`
+ALTER TABLE stream_key_relays ADD COLUMN is_enabled BOOLEAN NOT NULL DEFAULT 1;
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

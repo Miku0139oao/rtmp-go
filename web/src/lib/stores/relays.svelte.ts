@@ -6,6 +6,16 @@ class RelaysStore {
   pendingToggleIds = $state<Record<number, boolean>>({});
   pendingRestartIds = $state<Record<number, boolean>>({});
   pendingCandidateIds = $state<Record<number, boolean>>({});
+  pendingBindingIds = $state<Record<string, boolean>>({});
+  pendingLiveOverrideIds = $state<Record<string, boolean>>({});
+
+  private bindingKey(relayId: number, streamKeyId: number): string {
+    return `${relayId}:${streamKeyId}`;
+  }
+
+  private liveOverrideKey(streamKeyId: number, relayId: number): string {
+    return `${streamKeyId}:${relayId}`;
+  }
 
   isToggling(id: number): boolean {
     return Boolean(this.pendingToggleIds[id]);
@@ -17,6 +27,14 @@ class RelaysStore {
 
   isSettingCandidate(id: number): boolean {
     return Boolean(this.pendingCandidateIds[id]);
+  }
+
+  isSettingBinding(relayId: number, streamKeyId: number): boolean {
+    return Boolean(this.pendingBindingIds[this.bindingKey(relayId, streamKeyId)]);
+  }
+
+  isSettingLiveOverride(streamKeyId: number, relayId: number): boolean {
+    return Boolean(this.pendingLiveOverrideIds[this.liveOverrideKey(streamKeyId, relayId)]);
   }
 
   async toggle(id: number, enabled?: boolean): Promise<Relay> {
@@ -53,6 +71,38 @@ class RelaysStore {
       const next = { ...this.pendingCandidateIds };
       delete next[id];
       this.pendingCandidateIds = next;
+    }
+  }
+
+  async setBindingEnabled(relayId: number, streamKeyId: number, enabled: boolean): Promise<Relay> {
+    const key = this.bindingKey(relayId, streamKeyId);
+    this.pendingBindingIds = { ...this.pendingBindingIds, [key]: true };
+    try {
+      const res = await api.setRelayBindingEnabled(relayId, streamKeyId, enabled);
+      streamsStore.updateRelay(res.relay);
+      return res.relay;
+    } finally {
+      const next = { ...this.pendingBindingIds };
+      delete next[key];
+      this.pendingBindingIds = next;
+    }
+  }
+
+  async setLiveOverride(
+    streamKeyId: number,
+    relayId: number,
+    enabled: boolean | null
+  ): Promise<Relay> {
+    const key = this.liveOverrideKey(streamKeyId, relayId);
+    this.pendingLiveOverrideIds = { ...this.pendingLiveOverrideIds, [key]: true };
+    try {
+      const res = await api.setRelayLiveOverride(streamKeyId, relayId, enabled);
+      streamsStore.updateStreamRelay(streamKeyId, res.relay);
+      return res.relay;
+    } finally {
+      const next = { ...this.pendingLiveOverrideIds };
+      delete next[key];
+      this.pendingLiveOverrideIds = next;
     }
   }
 

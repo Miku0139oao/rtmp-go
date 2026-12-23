@@ -288,10 +288,12 @@ func (rt *Router) routes() {
 	m.Handle("GET /api/v1/relays/{id}/secret", rt.protect(rt.handleRevealRelaySecret))
 	m.Handle("PUT /api/v1/relays/{id}", rt.protect(rt.audited("relay.update", rt.handleUpdateRelay)))
 	m.Handle("PUT /api/v1/relays/{id}/stream-keys", rt.protect(rt.audited("relay.bindings_update", rt.handleSetRelayStreamKeys)))
+	m.Handle("PUT /api/v1/relays/{id}/stream-keys/{keyID}", rt.protect(rt.audited("relay.binding_toggle", rt.handleSetRelayBindingEnabled)))
 	m.Handle("DELETE /api/v1/relays/{id}", rt.protect(rt.audited("relay.delete", rt.handleDeleteRelay)))
 	m.Handle("POST /api/v1/relays/{id}/toggle", rt.protect(rt.audited("relay.toggle", rt.handleToggleRelay)))
 	m.Handle("POST /api/v1/relays/{id}/restart", rt.protect(rt.audited("relay.restart", rt.handleRestartRelay)))
 	m.Handle("PUT /api/v1/relays/{id}/candidate", rt.protect(rt.audited("relay.select_key", rt.handleSetRelayCandidate)))
+	m.Handle("PUT /api/v1/stream-keys/{id}/relays/{relayID}/live", rt.protect(rt.audited("relay.live_toggle", rt.handleSetRelayLiveOverride)))
 
 	m.Handle("GET /api/v1/users", rt.admin(rt.handleListUsers))
 	m.Handle("POST /api/v1/users", rt.admin(rt.audited("user.create", rt.handleCreateUser)))
@@ -544,6 +546,7 @@ func (rt *Router) relayTargetsFor(streamKeyID int64) ([]rtmp.RelayTargetConfig, 
 			Enabled:              t.IsEnabled,
 			IsOneTime:            t.IsOneTime,
 			CandidateStreamKeyID: candidateKey,
+			BindingDisabled:      t.BindingDisabled,
 		})
 	}
 	return cfgs, true

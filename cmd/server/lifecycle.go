@@ -144,6 +144,7 @@ func (lc *relayLifecycle) onPublishStart(s *rtmp.Stream) {
 					Enabled:              t.IsEnabled,
 					IsOneTime:            t.IsOneTime,
 					CandidateStreamKeyID: candidateKey,
+					BindingDisabled:      t.BindingDisabled,
 				})
 			}
 			// A new broadcast takes over cleanup for this key. Carry over entries

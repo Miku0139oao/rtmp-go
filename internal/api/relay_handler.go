@@ -1035,6 +1035,168 @@ func (rt *Router) handleSetRelayCandidate(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
 }
 
+// handleSetRelayBindingEnabled serves
+// PUT /api/v1/relays/{id}/stream-keys/{keyID}: it flips the persistent per-key
+// relay switch of an existing binding without touching the target's global
+// switch or any other bound key. The change hot-applies to every live bound
+// key in one election pass (switching the owner off promotes a standby key).
+func (rt *Router) handleSetRelayBindingEnabled(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	id, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid relay id")
+		return
+	}
+	keyID, err := strconv.ParseInt(r.PathValue("keyID"), 10, 64)
+	if err != nil || keyID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, "enabled is required")
+		return
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	if _, status, msg := rt.loadRelayOwned(r.Context(), caller, id); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	// Non-admin target owners may only switch bindings of their own stream
+	// keys; bindings on other users' keys are managed by admins (mirrors the
+	// binding-edit policy of handleSetRelayStreamKeys).
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	boundIDs, err := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	unlock := rt.lockStreamKeys(append(boundIDs, keyID))
+	defer unlock()
+	// Re-read under the stripes: ownership, bindings or the key itself may have
+	// changed while we waited, and a stream key deletion cascades bindings
+	// without relayMu.
+	if _, status, msg := rt.loadRelayOwned(r.Context(), caller, id); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	boundIDs, err = rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if err := rt.db.SetRelayBindingEnabled(r.Context(), id, keyID, *req.Enabled); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "relay is not bound to this stream key")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to update relay binding")
+		return
+	}
+	// Hot-apply to all bound live keys in one election pass.
+	rt.syncRelaysForKeys(boundIDs)
+	t, err := rt.db.GetRelayTarget(context.WithoutCancel(r.Context()), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	auditSetTarget(r, t.ID, t.Name)
+	auditSetDetail(r, map[string]any{"bound_key_id": keyID, "enabled": *req.Enabled})
+	view := rt.relayViewForTarget(context.WithoutCancel(r.Context()), t)
+	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
+}
+
+// handleSetRelayLiveOverride serves
+// PUT /api/v1/stream-keys/{id}/relays/{relayID}/live: it sets (enabled
+// true/false) or clears (enabled null, omitted or empty body) the temporary
+// per-broadcast relay switch of the key's live session. It never changes the
+// persistent binding switch or the target's global switch, and disappears when
+// the broadcast ends. The target's global master switch still wins while off.
+func (rt *Router) handleSetRelayLiveOverride(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	keyID, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	relayID, ok := parseRelayIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid relay id")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	t, status, msg := rt.loadRelayOwned(r.Context(), caller, relayID)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	// The temporary switch belongs to the broadcast: non-admins must own the
+	// stream key as well as the target, so a target owner cannot mute or force
+	// on another user's live session.
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	// Serialise with the ingest lifecycle of this key: its relay session is
+	// created and torn down under the key's stripe.
+	unlock := rt.lockStreamKey(keyID)
+	defer unlock()
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	boundIDs, err := rt.db.ListStreamKeyIDsByRelayTarget(r.Context(), relayID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	bound := false
+	for _, id := range boundIDs {
+		if id == keyID {
+			bound = true
+			break
+		}
+	}
+	if !bound {
+		writeErr(w, http.StatusNotFound, "relay is not bound to this stream key")
+		return
+	}
+	if !rt.relays.SetLiveOverride(keyID, relayID, req.Enabled) {
+		writeErr(w, http.StatusConflict, "stream is not live")
+		return
+	}
+	auditSetTarget(r, t.ID, t.Name)
+	var detailEnabled any
+	if req.Enabled != nil {
+		detailEnabled = *req.Enabled
+	}
+	auditSetDetail(r, map[string]any{"bound_key_id": keyID, "enabled": detailEnabled})
+	view := rt.relayViewForKey(context.WithoutCancel(r.Context()), keyID, t)
+	writeJSON(w, http.StatusOK, map[string]any{"relay": view})
+}
+
 func (rt *Router) handleRestartRelay(w http.ResponseWriter, r *http.Request) {
 	caller := auth.UserFromContext(r.Context())
 	id, ok := parseIDParam(r)

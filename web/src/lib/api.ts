@@ -241,6 +241,26 @@ export const api = {
       body: { stream_key_ids: streamKeyIds }
     });
   },
+  setRelayBindingEnabled(
+    relayId: number,
+    streamKeyId: number,
+    enabled: boolean
+  ): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/relays/${relayId}/stream-keys/${streamKeyId}`, {
+      method: 'PUT',
+      body: { enabled }
+    });
+  },
+  setRelayLiveOverride(
+    streamKeyId: number,
+    relayId: number,
+    enabled: boolean | null
+  ): Promise<{ relay: Relay }> {
+    return request<{ relay: Relay }>(`/stream-keys/${streamKeyId}/relays/${relayId}/live`, {
+      method: 'PUT',
+      body: { enabled }
+    });
+  },
   listRelays(streamKeyId: number): Promise<{ relays: Relay[] }> {
     return request<{ relays: Relay[] }>(`/stream-keys/${streamKeyId}/relays`);
   },

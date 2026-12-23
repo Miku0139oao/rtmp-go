@@ -84,6 +84,11 @@ type RelayTargetConfig struct {
 	// (preferred_stream_key_id) when one is set: it owns the target whenever it
 	// is live and eligible. Zero means automatic (first live wins).
 	CandidateStreamKeyID int64
+	// BindingDisabled is the persistent per-key switch
+	// (stream_key_relays.is_enabled = 0): this stream key does not relay to the
+	// target by default. A live temporary override (SetLiveOverride) supersedes
+	// it for one broadcast; the target's Enabled master switch always wins.
+	BindingDisabled bool
 }
 
 // RelayRuntime is a point-in-time status snapshot of one relay worker.
@@ -161,6 +166,13 @@ type RelayManager struct {
 	// session stopped, so a replacement broadcast of that key starting shortly
 	// afterwards regains ownership instead of being treated as a newcomer.
 	recent map[int64]recentRelayOwner
+	// pendingOverrides parks a session's temporary per-broadcast switches when
+	// its publisher was replaced and the old session was torn down before the
+	// replacement's StartStream ran (the common production order: the hub
+	// already holds the new stream when the old connection finalizes). The
+	// replacement session consumes them within reclaimWindow; any other
+	// session start or a real broadcast end discards them.
+	pendingOverrides map[int64]pendingRelayOverrides
 	// reclaimWindow bounds how long a recent entry can reclaim ownership
 	// (relayOwnerReclaimWindow; tests may shorten it).
 	reclaimWindow time.Duration
@@ -177,19 +189,28 @@ type recentRelayOwner struct {
 	at    time.Time
 }
 
+// pendingRelayOverrides holds the live overrides of a session that was
+// detached because a replacement publish for the same key had already
+// registered in the hub, waiting for the replacement's StartStream.
+type pendingRelayOverrides struct {
+	overrides map[int64]bool
+	at        time.Time
+}
+
 // NewRelayManager creates a RelayManager bound to hub.
 func NewRelayManager(hub *Hub, opts RelayManagerOptions) *RelayManager {
 	if hub == nil {
 		hub = NewHub()
 	}
 	return &RelayManager{
-		hub:           hub,
-		opts:          opts.withDefaults(),
-		sessions:      make(map[int64]*relaySession),
-		owners:        make(map[int64]*relaySession),
-		recent:        make(map[int64]recentRelayOwner),
-		reclaimWindow: relayOwnerReclaimWindow,
-		lastWorker:    make(map[int64]*relayWorker),
+		hub:              hub,
+		opts:             opts.withDefaults(),
+		sessions:         make(map[int64]*relaySession),
+		owners:           make(map[int64]*relaySession),
+		recent:           make(map[int64]recentRelayOwner),
+		pendingOverrides: make(map[int64]pendingRelayOverrides),
+		reclaimWindow:    relayOwnerReclaimWindow,
+		lastWorker:       make(map[int64]*relayWorker),
 	}
 }
 
@@ -216,6 +237,7 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 		workers:     make(map[int64]*relayWorker),
 		targets:     make(map[int64]RelayTargetConfig),
 		standby:     make(map[int64]RelayTargetConfig),
+		overrides:   make(map[int64]bool),
 		stopCh:      make(chan struct{}),
 	}
 
@@ -251,6 +273,24 @@ func (m *RelayManager) StartStream(stream *Stream, loadTargets func() []RelayTar
 			affected[id] = struct{}{}
 			if m.owners[id] == old {
 				m.owners[id] = sess
+			}
+		}
+		// Temporary per-broadcast switches survive a replacement publish of the
+		// same key (for example an OBS reconnect) just like ownership does.
+		old.mu.Lock()
+		for id, v := range old.overrides {
+			sess.overrides[id] = v
+		}
+		old.mu.Unlock()
+		delete(m.pendingOverrides, keyID)
+	} else if pending, ok := m.pendingOverrides[keyID]; ok {
+		// The old session was already torn down for a replacement publish and
+		// parked its overrides; pick them up unless the reclaim window passed
+		// (then this is a new broadcast and the persistent switches apply).
+		delete(m.pendingOverrides, keyID)
+		if time.Since(pending.at) <= m.reclaimWindow {
+			for id, v := range pending.overrides {
+				sess.overrides[id] = v
 			}
 		}
 	}
@@ -347,6 +387,76 @@ func (m *RelayManager) ActiveStreamKey(targetID int64) int64 {
 	return 0
 }
 
+// SetLiveOverride sets (or clears, when enabled is nil) the temporary
+// per-broadcast relay switch of streamKeyID's live session for targetID. The
+// override supersedes the session's persistent per-key binding switch
+// (BindingDisabled) in both directions for this broadcast only; the target's
+// Enabled master switch is never overridden. Overrides are in-memory and
+// disappear when the broadcast ends (or are carried over to a replacement
+// publish of the same key). It returns false when streamKeyID has no live relay
+// session or is not bound to targetID.
+func (m *RelayManager) SetLiveOverride(streamKeyID, targetID int64, enabled *bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return false
+	}
+	sess.mu.Lock()
+	_, bound := sess.targets[targetID]
+	if !bound || sess.stopped {
+		sess.mu.Unlock()
+		return false
+	}
+	if enabled == nil {
+		delete(sess.overrides, targetID)
+	} else {
+		sess.overrides[targetID] = *enabled
+	}
+	sess.mu.Unlock()
+	m.reconcileTargetLocked(targetID)
+	return true
+}
+
+// LiveOverrides returns a copy of the temporary per-broadcast relay switches
+// of streamKeyID's live session (target id -> forced enabled). It returns nil
+// when the stream key has no live relay session.
+func (m *RelayManager) LiveOverrides(streamKeyID int64) map[int64]bool {
+	// Read the map while still holding m.mu so the lookup cannot straddle a
+	// StartStream replacement that swaps the session and clears the old map.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if len(sess.overrides) == 0 {
+		return nil
+	}
+	out := make(map[int64]bool, len(sess.overrides))
+	for id, v := range sess.overrides {
+		out[id] = v
+	}
+	return out
+}
+
+// LiveOverride returns the temporary per-broadcast switch of streamKeyID's
+// live session for targetID and whether one is set.
+func (m *RelayManager) LiveOverride(streamKeyID, targetID int64) (bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return false, false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	v, ok := sess.overrides[targetID]
+	return v, ok
+}
+
 // StopStream stops the relay session belonging to stream (if it is still
 // current) and re-elects owners for every target it was bound to, so a standby
 // live key on a shared target takes over automatically.
@@ -378,6 +488,33 @@ func (m *RelayManager) detachSessionLocked(s *relaySession) {
 			m.recent[id] = recentRelayOwner{keyID: s.streamKeyID, at: now}
 		}
 	}
+	// When the hub already holds a different stream for the same app/key this
+	// session is being torn down as part of a replacement publish, not at the
+	// end of the broadcast: park its temporary switches for the replacement's
+	// StartStream (which runs after this onPublishEnd in that ordering). A real
+	// broadcast end discards them together with the session.
+	replaced := false
+	if s.stream != nil {
+		info := s.stream.Info()
+		if cur := m.hub.Get(info.App, info.StreamKey); cur != nil && cur != s.stream {
+			replaced = true
+		}
+	}
+	if replaced {
+		s.mu.Lock()
+		if len(s.overrides) > 0 {
+			cp := make(map[int64]bool, len(s.overrides))
+			for id, v := range s.overrides {
+				cp[id] = v
+			}
+			m.pendingOverrides[s.streamKeyID] = pendingRelayOverrides{overrides: cp, at: now}
+		} else {
+			delete(m.pendingOverrides, s.streamKeyID)
+		}
+		s.mu.Unlock()
+	} else {
+		delete(m.pendingOverrides, s.streamKeyID)
+	}
 	s.stop()
 	for _, id := range affected {
 		m.reconcileTargetLocked(id)
@@ -394,6 +531,7 @@ func (m *RelayManager) StopAll() {
 	m.sessions = make(map[int64]*relaySession)
 	m.owners = make(map[int64]*relaySession)
 	m.recent = make(map[int64]recentRelayOwner)
+	m.pendingOverrides = make(map[int64]pendingRelayOverrides)
 	m.mu.Unlock()
 	for _, s := range sessions {
 		s.stop()
@@ -464,7 +602,12 @@ type relaySession struct {
 	// not elected to publish to because another live key owns them.
 	targets map[int64]RelayTargetConfig
 	standby map[int64]RelayTargetConfig
-	stopped bool
+	// overrides holds the temporary per-broadcast relay switches for this live
+	// session (target id -> forced enabled). They are in-memory only, supersede
+	// the persistent per-key binding switch for this broadcast and disappear
+	// when the session ends.
+	overrides map[int64]bool
+	stopped   bool
 }
 
 func (s *relaySession) dispatch() {
@@ -510,6 +653,7 @@ func (s *relaySession) stop() {
 	for id := range s.standby {
 		delete(s.standby, id)
 	}
+	clear(s.overrides)
 	s.mu.Unlock()
 	for _, w := range workers {
 		w.stop()
@@ -534,6 +678,12 @@ func (s *relaySession) setTargets(targets []RelayTargetConfig) []int64 {
 	for id := range s.targets {
 		if _, ok := next[id]; !ok {
 			affected = append(affected, id)
+		}
+	}
+	// A temporary switch only applies to a target the key is bound to.
+	for id := range s.overrides {
+		if _, ok := next[id]; !ok {
+			delete(s.overrides, id)
 		}
 	}
 	s.targets = next
@@ -587,14 +737,29 @@ func (s *relaySession) applyTargetLocked(cfg RelayTargetConfig, active bool) {
 	s.startWorkerLocked(cfg)
 }
 
+// effectiveTargetLocked returns the session's desired config for targetID with
+// its live temporary switch applied to BindingDisabled. The caller holds
+// s.mu.
+func (s *relaySession) effectiveTargetLocked(targetID int64) (RelayTargetConfig, bool) {
+	cfg, ok := s.targets[targetID]
+	if !ok {
+		return cfg, false
+	}
+	if v, has := s.overrides[targetID]; has {
+		cfg.BindingDisabled = !v
+	}
+	return cfg, true
+}
+
 // removeTargetLocked stops the session's worker for a target that is no longer
-// bound to its stream key and clears any standby state.
+// bound to its stream key and clears any standby state and live override.
 func (s *relaySession) removeTargetLocked(targetID int64) {
 	if w, ok := s.workers[targetID]; ok {
 		w.stop()
 		delete(s.workers, targetID)
 	}
 	delete(s.standby, targetID)
+	delete(s.overrides, targetID)
 }
 
 func (s *relaySession) startWorkerLocked(cfg RelayTargetConfig) {
@@ -615,10 +780,12 @@ func (s *relaySession) startWorkerLocked(cfg RelayTargetConfig) {
 }
 
 // relayTargetEligible reports whether a live session may publish to a target:
-// the target is enabled and has a stream secret. An enabled one-time target
-// waiting for its next secret is not eligible (no worker, no standby entry).
+// the target's global master switch is enabled, its stream secret is present
+// and the session's effective per-key switch (live override applied to the
+// persistent BindingDisabled) is on. An enabled one-time target waiting for its
+// next secret is not eligible (no worker, no standby entry).
 func relayTargetEligible(cfg RelayTargetConfig) bool {
-	return cfg.Enabled && cfg.StreamSecret != ""
+	return cfg.Enabled && !cfg.BindingDisabled && cfg.StreamSecret != ""
 }
 
 // relaySessionOlder orders two live sessions for the default "first live wins"
@@ -664,7 +831,7 @@ func (m *RelayManager) reconcileTargetLocked(targetID int64) {
 	candidateKey := int64(0)
 	for _, sess := range m.sessions {
 		sess.mu.Lock()
-		cfg, ok := sess.targets[targetID]
+		cfg, ok := sess.effectiveTargetLocked(targetID)
 		sess.mu.Unlock()
 		if !ok {
 			continue
@@ -729,7 +896,7 @@ func (m *RelayManager) reconcileTargetLocked(targetID int64) {
 	}
 	for _, sess := range m.sessions {
 		sess.mu.Lock()
-		cfg, ok := sess.targets[targetID]
+		cfg, ok := sess.effectiveTargetLocked(targetID)
 		if !ok {
 			sess.removeTargetLocked(targetID)
 		} else {
