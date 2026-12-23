@@ -121,6 +121,13 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 }
 
+// Closed reports whether Close has been called.
+func (s *Server) Closed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 // Close stops all listeners and force-closes every active connection.
 func (s *Server) Close() {
 	s.mu.Lock()

@@ -53,3 +53,68 @@ func TestTimestampRebaserClampsAboveMax(t *testing.T) {
 		t.Fatalf("later timestamp = %#x, want 0xFFFFFFFF", got)
 	}
 }
+
+func TestTimestampRebaserDiscontinuity(t *testing.T) {
+	var r TimestampRebaser
+	// Discontinuity before any mapping is a no-op.
+	r.Discontinuity()
+	if got := r.Map(5000); got != 0 {
+		t.Fatalf("first mapped timestamp = %d, want 0", got)
+	}
+	if got := r.Map(6000); got != 1000 {
+		t.Fatalf("second timestamp = %d, want 1000", got)
+	}
+	// The publisher reconnects and restarts its clock at 0: output continues
+	// from the last mapped value instead of jumping backwards.
+	r.Discontinuity()
+	if got := r.Map(0); got != 1000 {
+		t.Fatalf("first timestamp after discontinuity = %d, want 1000", got)
+	}
+	if got := r.Map(40); got != 1040 {
+		t.Fatalf("timestamp after discontinuity = %d, want 1040", got)
+	}
+	// Normal wrap handling resumes in the new epoch.
+	if got := r.Map(80); got != 1080 {
+		t.Fatalf("third timestamp after discontinuity = %d, want 1080", got)
+	}
+	// A discontinuity where the new publisher starts at a larger raw value
+	// also continues monotonically from the last output.
+	r.Discontinuity()
+	if got := r.Map(9000); got != 1080 {
+		t.Fatalf("first timestamp after second discontinuity = %d, want 1080", got)
+	}
+	if got := r.Map(9050); got != 1130 {
+		t.Fatalf("timestamp after second discontinuity = %d, want 1130", got)
+	}
+	// A later packet whose raw timestamp is smaller than the anchor of the new
+	// epoch (for example audio starting at 0 after a video keyframe at 40ms)
+	// must not move the output below the last emitted timestamp.
+	r.Discontinuity()
+	if got := r.Map(40); got != 1130 {
+		t.Fatalf("first timestamp after third discontinuity = %d, want 1130", got)
+	}
+	if got := r.Map(0); got != 1130 {
+		t.Fatalf("regressed timestamp after discontinuity = %d, want 1130 (clamped)", got)
+	}
+	if got := r.Map(40); got != 1130 {
+		t.Fatalf("timestamp at anchor = %d, want 1130", got)
+	}
+	if got := r.Map(80); got != 1170 {
+		t.Fatalf("timestamp after anchor = %d, want 1170", got)
+	}
+	// A large anchor offset followed by a zero-based packet is clamped the same
+	// way until the new epoch catches up with the previous output timeline.
+	r.Discontinuity()
+	if got := r.Map(500); got != 1170 {
+		t.Fatalf("first timestamp after fourth discontinuity = %d, want 1170", got)
+	}
+	if got := r.Map(0); got != 1170 {
+		t.Fatalf("zero-based packet after large anchor = %d, want 1170", got)
+	}
+	if got := r.Map(100); got != 1170 {
+		t.Fatalf("packet still behind the floor = %d, want 1170", got)
+	}
+	if got := r.Map(600); got != 1270 {
+		t.Fatalf("packet past the floor = %d, want 1270", got)
+	}
+}

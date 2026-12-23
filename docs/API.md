@@ -293,7 +293,8 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
   "bitrate_kbps": 6012.4, "fps": 59.9, "viewers": 1,
   "video_codec": "H.264", "audio_codec": "AAC", "width": 1920, "height": 1080,
   "bytes_in": 12345678,
-  "relays": [Relay]
+  "relays": [Relay],
+  "state": "live"
 }
 ```
 
@@ -303,6 +304,22 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
 `relays` lists **all** shared relay targets bound to the stream's key, with
 runtime state merged in and `bound_stream_key_ids` showing every key the target
 is bound to.
+
+- `state`: `"live"` while a publisher is attached, or `"reconnecting"` when the
+  publisher disconnected unexpectedly and the stream is inside the ingest grace
+  period (`INGEST_GRACE_PERIOD_SEC`, default 10s, `0` disables). While
+  reconnecting the stream stays listed, its subscribers (HTTP-FLV preview) and
+  relay workers stay alive, and no `ingest.disconnected` alert is sent yet. A
+  publisher that reconnects under the same app/key within the window resumes
+  the same stream (same `id`, `remote_addr`/`title`/`username` refreshed from
+  the new connection, relayed timestamps continue monotonically, fresh
+  metadata/sequence headers are forwarded); if the window expires the stream
+  is removed, relays stop, one-time relay secrets are cleared and the alert is
+  emitted. Intentional stops (clean publisher unpublish, admin kick, key
+  disable/rotation, account deactivation, replacement publish, shutdown) never
+  enter the grace state.
+- `grace_until`: RFC3339 deadline of the reconnect window; present only while
+  `state` is `"reconnecting"`.
 
 - `GET /api/v1/streams` → `{ "streams": [Stream] }` (admin: all; user: own only)
 - `DELETE /api/v1/streams/{id}` → `200 { "ok": true }` — kick the publisher (closes RTMP connection and all relays).
@@ -400,10 +417,10 @@ text frame immediately on connect and then every second:
 - `http` = the rolling API latency summary (same shape as `LatencySummary` from
   `GET /api/v1/access-log`); included only on admin connections (re-read on
   every tick, so a demoted user stops receiving it) and omitted otherwise.
-- `streams` uses the same `Stream` shape as `GET /streams` (including `relays`
-  with `state`, `dropped_frames`, `reconnect_count`, `last_error`,
-  `last_error_class`, `retry_exhausted`, `bitrate_kbps`, `bytes_sent`,
-  `queue_len`).
+- `streams` uses the same `Stream` shape as `GET /streams` (including `state`
+  and, while reconnecting, `grace_until`, and `relays` with `state`,
+  `dropped_frames`, `reconnect_count`, `last_error`, `last_error_class`,
+  `retry_exhausted`, `bitrate_kbps`, `bytes_sent`, `queue_len`).
 - For a non-admin connection, only that user's streams are included and the
   totals are computed over those streams. Reconnect with backoff when the socket
   closes; show a "reconnecting" indicator in the UI.
@@ -417,6 +434,11 @@ text frame immediately on connect and then every second:
   - `401` not logged in, `404` stream not live.
   - `stream_key` may contain URL-safe characters; always `encodeURIComponent`
     each path segment. Cookie is sent automatically for same-origin requests.
+  - When the publisher reconnects inside the ingest grace period, an in-progress
+    FLV response ends cleanly at the publisher epoch change so the player
+    reconnects and receives a fresh FLV header matching the resumed publisher's
+    tracks (for example audio turned on/off). Relayed RTMP targets instead keep
+    their connection and continue monotonically from the last sent timestamp.
 
 ## Webhooks / Alerting (admin only; non-admin → `403`)
 
@@ -437,7 +459,9 @@ in-flight request is canceled and queued events are dropped.
 Event names:
 
 - `ingest.disconnected` — a publisher disconnected unexpectedly (network drop,
-  encoder crash). Not emitted for a clean publisher-initiated unpublish
+  encoder crash) and did not reconnect within the ingest grace period
+  (`INGEST_GRACE_PERIOD_SEC`, default 10s; with `0` the alert is emitted
+  immediately on disconnect). Not emitted for a clean publisher-initiated unpublish
   (`FCUnpublish`/`closeStream`/`deleteStream`), an admin kick, stream-key
   rotation/disable/delete, account deactivation/deletion, post-connect
   authorization revocation, a replacement publish, or a server shutdown.

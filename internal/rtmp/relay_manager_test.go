@@ -1,6 +1,7 @@
 package rtmp
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"sync"
@@ -302,8 +303,8 @@ func TestRelayManagerMockPlatforms(t *testing.T) {
 	// Both mock platforms receive the relayed publish.
 	streamA1 := recvStream(t, platA.starts, 3*time.Second, "platform A first publish")
 	streamB := recvStream(t, platB.starts, 3*time.Second, "platform B first publish")
-	if streamA1.Info.StreamKey != "keyA" || streamB.Info.StreamKey != "keyB" {
-		t.Fatalf("unexpected mock stream names: %q / %q", streamA1.Info.StreamKey, streamB.Info.StreamKey)
+	if streamA1.Info().StreamKey != "keyA" || streamB.Info().StreamKey != "keyB" {
+		t.Fatalf("unexpected mock stream names: %q / %q", streamA1.Info().StreamKey, streamB.Info().StreamKey)
 	}
 	subA1, err := platA.hub.Subscribe(streamA1, "test", 1024)
 	if err != nil {
@@ -620,5 +621,59 @@ func TestRelayManagerSkipsEnabledTargetWithoutSecret(t *testing.T) {
 	}
 	if n := mgr.ActiveSessionCount(); n != 1 {
 		t.Fatalf("active sessions = %d, want 1", n)
+	}
+}
+
+func TestRelayWorkerResetsHeadersAndQueueOnEpochChange(t *testing.T) {
+	opts := RelayManagerOptions{QueueSize: 8}.withDefaults()
+	w := newRelayWorker(&relaySession{}, RelayTargetConfig{ID: 1}, nil, opts)
+
+	meta0, _ := EncodeAMF0("onMetaData", ECMAArray{"width": float64(640), "height": float64(360)})
+	vseq0 := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}
+	aseq0 := []byte{0xAF, 0x00, 0x12, 0x10}
+	key0 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0xAA}
+	// Epoch 0: metadata, sequence headers and a keyframe are cached and queued.
+	w.enqueue(Packet{TypeID: msgDataAMF0, Payload: meta0})
+	w.enqueue(Packet{TypeID: msgVideo, Payload: vseq0, IsSeqHeader: true})
+	w.enqueue(Packet{TypeID: msgAudio, Payload: aseq0, IsSeqHeader: true})
+	w.enqueue(Packet{TypeID: msgVideo, Payload: key0, IsKeyFrame: true})
+	if got := w.status(); got.QueueLen != 4 || got.DroppedFrames != 0 {
+		t.Fatalf("epoch 0 queue = %d dropped = %d, want 4/0", got.QueueLen, got.DroppedFrames)
+	}
+
+	// The publisher resumed during grace (epoch 1) with a different track
+	// layout and no audio. Old cached headers and queued frames must be dropped.
+	meta1, _ := EncodeAMF0("onMetaData", ECMAArray{"width": float64(1920), "height": float64(1080)})
+	vseq1 := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x42, 0x00, 0x1e}
+	key1 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0xBB}
+	delta1 := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0xCC}
+	w.enqueue(Packet{TypeID: msgDataAMF0, Epoch: 1, Payload: meta1})
+	w.enqueue(Packet{TypeID: msgVideo, Epoch: 1, Payload: vseq1, IsSeqHeader: true})
+	w.enqueue(Packet{TypeID: msgVideo, Epoch: 1, Payload: delta1}) // before keyframe: dropped
+	w.enqueue(Packet{TypeID: msgVideo, Epoch: 1, Payload: key1, IsKeyFrame: true})
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.meta == nil || !bytes.Equal(w.meta.Payload, meta1) || w.meta.Epoch != 1 {
+		t.Fatalf("cached metadata after epoch change = %+v, want epoch-1 metadata", w.meta)
+	}
+	if w.videoSeq == nil || !bytes.Equal(w.videoSeq.Payload, vseq1) || w.videoSeq.Epoch != 1 {
+		t.Fatalf("cached video sequence header after epoch change = %+v, want epoch-1 header", w.videoSeq)
+	}
+	if w.audioSeq != nil {
+		t.Fatal("epoch-0 audio sequence header survived the epoch change")
+	}
+	if len(w.queue) != 3 {
+		t.Fatalf("queue after epoch change = %d packets, want 3 (metadata, video seq, keyframe)", len(w.queue))
+	}
+	for i, pkt := range w.queue {
+		if pkt.Epoch != 1 {
+			t.Fatalf("queue[%d] epoch = %d, want 1 (old-epoch packets must be discarded)", i, pkt.Epoch)
+		}
+	}
+	// 4 discarded old-epoch packets (the pre-keyframe video delta is dropped
+	// without being counted, like the initial awaitingKey drops).
+	if got := w.dropped.Load(); got != 4 {
+		t.Fatalf("dropped frames = %d, want 4", got)
 	}
 }

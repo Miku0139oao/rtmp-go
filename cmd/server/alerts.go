@@ -16,10 +16,10 @@ func streamDisplayName(s *rtmp.Stream) string {
 	if s == nil {
 		return "unknown stream"
 	}
-	if t := strings.TrimSpace(s.Info.Title); t != "" {
+	if t := strings.TrimSpace(s.Info().Title); t != "" {
 		return t
 	}
-	return fmt.Sprintf("stream key #%d", s.Info.StreamKeyID)
+	return fmt.Sprintf("stream key #%d", s.Info().StreamKeyID)
 }
 
 func formatDurationSeconds(d time.Duration) string {
@@ -32,23 +32,29 @@ func formatDurationSeconds(d time.Duration) string {
 // ingestDisconnectedEvent builds the ingest.disconnected alert for a stream
 // whose publisher went away unexpectedly.
 func ingestDisconnectedEvent(s *rtmp.Stream, now time.Time) alert.Event {
-	dur := now.Sub(s.StartedAt())
+	// Duration covers the broadcast up to the disconnect, not the grace window
+	// that elapsed before the alert was emitted.
+	end := now
+	if d := s.DisconnectedAt(); !d.IsZero() {
+		end = d
+	}
+	dur := end.Sub(s.StartedAt())
 	name := streamDisplayName(s)
 	return alert.Event{
 		Type:     alert.EventIngestDisconnected,
 		Severity: alert.SeverityWarning,
 		Title:    "Publisher disconnected: " + name,
 		Message: fmt.Sprintf("Publisher for stream %q (app %q, user %q) disconnected unexpectedly after %s.",
-			name, s.Info.App, s.Info.Username, formatDurationSeconds(dur)),
+			name, s.Info().App, s.Info().Username, formatDurationSeconds(dur)),
 		Data: map[string]any{
-			"stream_key_id":    s.Info.StreamKeyID,
-			"stream_key_title": s.Info.Title,
-			"app":              s.Info.App,
-			"username":         s.Info.Username,
+			"stream_key_id":    s.Info().StreamKeyID,
+			"stream_key_title": s.Info().Title,
+			"app":              s.Info().App,
+			"username":         s.Info().Username,
 			"duration_seconds": int64(dur / time.Second),
-			"remote_addr":      s.Info.RemoteAddr,
+			"remote_addr":      s.Info().RemoteAddr,
 		},
-		DedupeKey:  fmt.Sprintf("%d", s.Info.StreamKeyID),
+		DedupeKey:  fmt.Sprintf("%d", s.Info().StreamKeyID),
 		OccurredAt: now.UTC(),
 	}
 }
@@ -63,16 +69,16 @@ func ingestStalledEvent(s *rtmp.Stream, idle time.Duration, now time.Time) alert
 		Severity: alert.SeverityWarning,
 		Title:    "Ingest stalled: " + name,
 		Message: fmt.Sprintf("Stream %q (app %q, user %q) is still connected but has not sent audio/video packets for %s.",
-			name, s.Info.App, s.Info.Username, formatDurationSeconds(idle)),
+			name, s.Info().App, s.Info().Username, formatDurationSeconds(idle)),
 		Data: map[string]any{
-			"stream_key_id":          s.Info.StreamKeyID,
-			"stream_key_title":       s.Info.Title,
-			"app":                    s.Info.App,
-			"username":               s.Info.Username,
+			"stream_key_id":          s.Info().StreamKeyID,
+			"stream_key_title":       s.Info().Title,
+			"app":                    s.Info().App,
+			"username":               s.Info().Username,
 			"stalled_seconds":        seconds,
 			"last_media_seconds_ago": seconds,
 		},
-		DedupeKey:  fmt.Sprintf("%d", s.Info.StreamKeyID),
+		DedupeKey:  fmt.Sprintf("%d", s.Info().StreamKeyID),
 		OccurredAt: now.UTC(),
 	}
 }
@@ -196,6 +202,13 @@ func (m *stallMonitor) check() {
 	seen := make(map[uint64]struct{}, len(active))
 	for _, s := range active {
 		seen[s.ID] = struct{}{}
+		if s.State() != rtmp.StreamStateLive {
+			// A stream in the ingest grace period has no publisher by design;
+			// reset the stall state so a resumed publisher is evaluated fresh
+			// (its media clock restarts at the resume time).
+			delete(m.stalled, s.ID)
+			continue
+		}
 		last := s.LastMediaAt()
 		if last.IsZero() {
 			last = s.StartedAt()

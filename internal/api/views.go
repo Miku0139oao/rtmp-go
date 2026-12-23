@@ -64,6 +64,11 @@ type StreamView struct {
 	Height        int         `json:"height"`
 	BytesIn       uint64      `json:"bytes_in"`
 	Relays        []RelayView `json:"relays"`
+	// State is "live" or "reconnecting" (the publisher dropped unexpectedly and
+	// the session is kept alive for the ingest grace period). GraceUntil is
+	// when the reconnect window closes; omitted unless State is reconnecting.
+	State      string     `json:"state"`
+	GraceUntil *time.Time `json:"grace_until,omitempty"`
 }
 
 // MaskSecret masks a secret, exposing only its last 4 characters. An empty

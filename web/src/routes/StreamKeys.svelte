@@ -12,6 +12,7 @@
   import Toggle from '../lib/components/Toggle.svelte';
   import {
     buildServerUrls,
+    computeGraceRemainingSeconds,
     formatBitrate,
     formatBytes,
     generateStreamKey,
@@ -23,6 +24,7 @@
   import { t, tPlural } from '../lib/i18n/index.svelte';
   import { authStore } from '../lib/stores/auth.svelte';
   import { relaysStore } from '../lib/stores/relays.svelte';
+  import { statsStore } from '../lib/stores/stats.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
   import { toast } from '../lib/stores/toast.svelte';
   import {
@@ -154,8 +156,22 @@
     return authStore.isAdmin || relay.user_id === (authStore.user?.id ?? -1);
   }
 
+  let nowMs = $state(statsStore.serverNowMs);
+
   function isKeyLive(item: StreamKey): boolean {
     return item.is_enabled && (liveStreamByKeyId.has(item.id) || item.is_live);
+  }
+
+  function reconnectingStreamForKey(keyId: number) {
+    const stream = liveStreamByKeyId.get(keyId);
+    return stream?.state === 'reconnecting' ? stream : null;
+  }
+
+  function formatReconnectingBadge(graceUntil: string | undefined): string {
+    const remaining = computeGraceRemainingSeconds(graceUntil, nowMs);
+    return remaining !== null
+      ? t('streams.stateReconnectingCountdown', { seconds: remaining })
+      : t('streams.stateReconnecting');
   }
 
   function formatKeyLabel(item: StreamKey): string {
@@ -544,11 +560,19 @@
         loadServerInfo();
       }
     }, 15_000);
+    const nowTimer = setInterval(() => {
+      nowMs = statsStore.serverNowMs;
+    }, 1000);
     return () => {
       clearInterval(serverInfoTimer);
+      clearInterval(nowTimer);
       clearAllRevealedSecrets();
       clearAllKeySecretTimers();
     };
+  });
+
+  $effect(() => {
+    nowMs = statsStore.serverNowMs;
   });
 
   // When any live stream ends or restarts with a new stream id, reload relays
@@ -1484,18 +1508,28 @@
                 <div class="flex flex-wrap gap-2">
                   {#each visibleKeys as k (k.id)}
                     {const kLive = $derived(isKeyLive(k))}
+                    {const kReconnecting = $derived(kLive ? reconnectingStreamForKey(k.id) : null)}
                     <span
                       class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-                        kLive
-                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
-                          : 'border-white/10 bg-zinc-900/90 text-zinc-200'
+                        kReconnecting
+                          ? 'border-amber-500/35 bg-amber-500/12 text-amber-100'
+                          : kLive
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                            : 'border-white/10 bg-zinc-900/90 text-zinc-200'
                       }`}
                     >
                       {#if kLive}
-                        <span class="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
-                          <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
-                          <span>{t('common.live')}</span>
-                        </span>
+                        {#if kReconnecting}
+                          <span class="tabular-nums inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                            <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+                            <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
+                          </span>
+                        {:else}
+                          <span class="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
+                            <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                            <span>{t('common.live')}</span>
+                          </span>
+                        {/if}
                       {/if}
                       <span class="truncate font-medium">{formatKeyLabel(k)}</span>
                       <span class="font-mono-num text-[10px] text-zinc-400">
@@ -1773,6 +1807,7 @@
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {#each keys as item (item.id)}
           {const isLive = $derived(isKeyLive(item))}
+          {const reconnectingStream = $derived(isLive ? reconnectingStreamForKey(item.id) : null)}
           {const revealed = $derived(Boolean(revealedKeyIds[item.id]))}
           {const toggling = $derived(Boolean(keyTogglePendingIds[item.id]))}
           {const obsServer = $derived(getPreferredObsServer(item.app_name))}
@@ -1787,10 +1822,17 @@
                     {formatKeyLabel(item)}
                   </h3>
                   {#if isLive}
-                    <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-emerald-300">
-                      <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
-                      <span>{t('common.live')}</span>
-                    </span>
+                    {#if reconnectingStream}
+                      <span class="tabular-nums inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                        <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+                        <span>{formatReconnectingBadge(reconnectingStream.grace_until)}</span>
+                      </span>
+                    {:else}
+                      <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-emerald-300">
+                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                        <span>{t('common.live')}</span>
+                      </span>
+                    {/if}
                   {/if}
                 </div>
                 <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
@@ -2160,6 +2202,7 @@
             {#each keys as k (k.id)}
               {const checked = $derived(relayCreateKeyIds.includes(k.id))}
               {const kLive = $derived(isKeyLive(k))}
+              {const kReconnecting = $derived(kLive ? reconnectingStreamForKey(k.id) : null)}
               <label
                 class={`flex cursor-pointer items-center gap-3 rounded-xl border px-3 py-2.5 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-emerald-400/70 ${
                   checked
@@ -2179,10 +2222,17 @@
                       {formatKeyLabel(k)}
                     </span>
                     {#if kLive}
-                      <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0 text-[10px] font-semibold text-emerald-300">
-                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
-                        <span>{t('common.live')}</span>
-                      </span>
+                      {#if kReconnecting}
+                        <span class="tabular-nums inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-0 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                          <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+                          <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
+                        </span>
+                      {:else}
+                        <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0 text-[10px] font-semibold text-emerald-300">
+                          <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                          <span>{t('common.live')}</span>
+                        </span>
+                      {/if}
                     {/if}
                   </div>
                   <div class="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-zinc-400">
@@ -2316,6 +2366,7 @@
           {#each bindingCandidateKeys as k (k.id)}
             {const checked = $derived(bindingSelectedKeyIds.includes(k.id))}
             {const kLive = $derived(isKeyLive(k))}
+            {const kReconnecting = $derived(kLive ? reconnectingStreamForKey(k.id) : null)}
             <label
               class={`flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-3 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-emerald-400/70 ${
                 checked
@@ -2336,10 +2387,17 @@
                     {formatKeyLabel(k)}
                   </span>
                   {#if kLive}
-                    <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                      <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
-                      <span>{t('common.live')}</span>
-                    </span>
+                    {#if kReconnecting}
+                      <span class="tabular-nums inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                        <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+                        <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
+                      </span>
+                    {:else}
+                      <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                        <span>{t('common.live')}</span>
+                      </span>
+                    {/if}
                   {/if}
                 </div>
                 <div class="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-zinc-400">

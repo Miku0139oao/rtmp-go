@@ -110,6 +110,8 @@ func main() {
 	defer alerts.Close()
 
 	hub := rtmp.NewHub()
+	gracePeriod := time.Duration(cfg.IngestGracePeriodSec) * time.Second
+	hub.SetGracePeriod(gracePeriod)
 	maxRetries := cfg.RelayMaxRetries
 	if maxRetries == 0 {
 		maxRetries = -1 // unlimited
@@ -130,6 +132,12 @@ func main() {
 	lifecycle := newRelayLifecycle(hub, database, relays, keyLocker)
 	lifecycle.alertNotify = alerts.Notify
 	ingest := rtmp.NewServer(hub)
+	// Grace streams expired without a reconnect are finalized through the same
+	// lifecycle hook (stops relays, clears one-time secrets, emits alerts).
+	hub.SetOnGraceExpired(lifecycle.onPublishEnd)
+	if gracePeriod > 0 {
+		log.Printf("ingest grace period: %s (unexpected publisher drops keep streams and relays alive waiting for a reconnect)", gracePeriod)
+	}
 	ingest.Authorize = func(ctx context.Context, app, key string) (*rtmp.PublishCredentials, error) {
 		p, err := database.LookupPublish(ctx, app, key)
 		if err != nil {
@@ -324,9 +332,15 @@ func main() {
 	log.Printf("shutting down...")
 
 	router.Close()
-	ingest.Close()
-	relays.StopAll()
+	// Mark and kick active publishers before closing the ingest server so
+	// shutdown disconnects never start a grace period (and one-time secrets
+	// are not consumed by a restart).
 	hub.KickAll()
+	ingest.Close()
+	// Finalize any publisher that registered while the shutdown kick was
+	// running (Close prevents new publishes from starting relay sessions).
+	hub.KickAll()
+	relays.StopAll()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {

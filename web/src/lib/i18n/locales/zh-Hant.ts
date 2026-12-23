@@ -237,6 +237,7 @@ export const zhHant = {
   'dashboard.kpiAria': '關鍵指標',
   'dashboard.kpiActiveStreams': '活躍推流數',
   'dashboard.kpiViewers': '觀看人數 {count}',
+  'dashboard.kpiReconnecting': '等待重連 {count}',
   'dashboard.kpiActiveRelays': '運行中轉推',
   'dashboard.kpiConfigured': '已設 {count}',
   'dashboard.kpiAbnormal': '異常 {count}',
@@ -284,6 +285,10 @@ export const zhHant = {
   'streams.emptyDesc':
     '當推流端（如 OBS）開始推流至此伺服器時，畫面與各平台轉推控制器會自動出現在這裡。',
   'streams.goToTargets': '前往轉推目標',
+  'streams.stateReconnecting': '等待重連',
+  'streams.stateReconnectingCountdown': '等待重連（{seconds}s）',
+  'streams.reconnectingHintCountdown': '推流端已斷線，保留轉推連線等待重連（剩餘 {seconds} 秒）',
+  'streams.reconnectingHint': '推流端已斷線，保留轉推連線等待重連',
   'streams.preview': '預覽',
   'streams.kick': '踢出推流',
   'streams.relaysCount': '轉推 ({connected}/{total})',

@@ -63,8 +63,13 @@ class StatsStore {
   samples = $state<BandwidthSample[]>([]);
   http = $state<LatencySummary | null>(null);
   lastMessageAt = $state<number | null>(null);
+  clockOffsetMs = $state(0);
   reconnectAttempt = $state(0);
   nextRetrySeconds = $state(0);
+
+  get serverNowMs(): number {
+    return Date.now() + this.clockOffsetMs;
+  }
 
   connectedRelayCount = $derived.by(() => {
     let count = 0;
@@ -153,6 +158,7 @@ class StatsStore {
     this.samples = [];
     this.http = null;
     this.lastMessageAt = null;
+    this.clockOffsetMs = 0;
   }
 
   retryNow(): void {
@@ -211,14 +217,19 @@ class StatsStore {
       }
       if (msg.type !== 'stats') return;
 
-      const ts = msg.timestamp ? Date.parse(msg.timestamp) : Date.now();
-      const sampleTime = Number.isNaN(ts) ? Date.now() : ts;
+      const receivedAt = Date.now();
+      const parsedTs = msg.timestamp ? Date.parse(msg.timestamp) : Number.NaN;
+      const hasServerTimestamp = !Number.isNaN(parsedTs);
+      const sampleTime = hasServerTimestamp ? parsedTs : receivedAt;
       const inboundBps = typeof msg.inbound_bps === 'number' && Number.isFinite(msg.inbound_bps) ? msg.inbound_bps : 0;
       const outboundBps = typeof msg.outbound_bps === 'number' && Number.isFinite(msg.outbound_bps) ? msg.outbound_bps : 0;
 
       this.inboundBps = Math.max(0, inboundBps);
       this.outboundBps = Math.max(0, outboundBps);
       this.lastMessageAt = sampleTime;
+      if (hasServerTimestamp) {
+        this.clockOffsetMs = sampleTime - receivedAt;
+      }
 
       const cutoff = sampleTime - MAX_WINDOW_MS;
       const nextPoint: BandwidthSample = {

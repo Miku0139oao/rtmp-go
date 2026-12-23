@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2062,4 +2063,134 @@ func TestLiveOneTimeTrackerNotifiedForMidBroadcastBindings(t *testing.T) {
 	if calls = tracker.snapshot(); len(calls) != 4 {
 		t.Fatalf("tracker calls after regular target = %+v, want still 4", calls)
 	}
+}
+
+func TestStreamViewReconnectingGraceState(t *testing.T) {
+	e := newTestEnv(t)
+	e.hub.SetGracePeriod(5 * time.Second)
+	stream, _ := e.hub.Register(rtmp.PublishInfo{
+		StreamKeyID: 1, UserID: e.admin.ID, Username: "admin", App: "live", StreamKey: "grace_key", Title: "Grace",
+	}, func() {})
+	t.Cleanup(func() {
+		stream.MarkIntentionalStop()
+		e.hub.KickStreamKey(1)
+	})
+
+	first := func() map[string]any {
+		t.Helper()
+		status, m, _ := e.do("GET", "/api/v1/streams", e.adminTok, nil)
+		if status != http.StatusOK {
+			t.Fatalf("GET streams: status %d body %v", status, m)
+		}
+		list, _ := m["streams"].([]any)
+		if len(list) != 1 {
+			t.Fatalf("streams = %v, want 1", m["streams"])
+		}
+		return list[0].(map[string]any)
+	}
+
+	live := first()
+	if live["state"] != "live" {
+		t.Fatalf("live state = %v, want live", live["state"])
+	}
+	if _, ok := live["grace_until"]; ok {
+		t.Fatalf("live stream has grace_until: %v", live["grace_until"])
+	}
+
+	if !e.hub.BeginGrace(stream) {
+		t.Fatal("BeginGrace returned false")
+	}
+	reconnecting := first()
+	if reconnecting["state"] != "reconnecting" {
+		t.Fatalf("grace state = %v, want reconnecting", reconnecting["state"])
+	}
+	raw, _ := reconnecting["grace_until"].(string)
+	until, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || !until.After(time.Now().Add(-time.Second)) {
+		t.Fatalf("grace_until = %q err=%v, want a future RFC3339 timestamp", raw, err)
+	}
+
+	// A reconnect resumes the same stream and the view returns to live.
+	resumed, replaced := e.hub.Register(stream.Info(), func() {})
+	if resumed != stream || replaced != nil {
+		t.Fatalf("Register during grace = (%p, %p), want resumed", resumed, replaced)
+	}
+	back := first()
+	if back["state"] != "live" {
+		t.Fatalf("state after resume = %v, want live", back["state"])
+	}
+	if _, ok := back["grace_until"]; ok {
+		t.Fatalf("resumed stream still has grace_until: %v", back["grace_until"])
+	}
+}
+
+type graceRecordingTracker struct {
+	mu        sync.Mutex
+	router    *Router
+	finalized []*rtmp.Stream
+	lockHeld  bool
+}
+
+func (g *graceRecordingTracker) TrackLiveOneTimeSecret(keyID, relayID int64, secret string) {}
+
+func (g *graceRecordingTracker) FinalizeKickedStream(s *rtmp.Stream) {
+	locked := make(chan struct{})
+	g.mu.Lock()
+	rt := g.router
+	g.finalized = append(g.finalized, s)
+	g.mu.Unlock()
+	go func() {
+		unlock := rt.lockStreamKey(s.Info().StreamKeyID)
+		close(locked)
+		unlock()
+	}()
+	held := true
+	select {
+	case <-locked:
+		held = false
+	case <-time.After(100 * time.Millisecond):
+	}
+	g.mu.Lock()
+	g.lockHeld = held
+	g.mu.Unlock()
+}
+
+func TestKickGraceStreamFinalizesUnderKeyLock(t *testing.T) {
+	tracker := &graceRecordingTracker{}
+	e := newTestEnvWith(t, func(o *Options) { o.LiveOneTimeTracker = tracker })
+	tracker.mu.Lock()
+	tracker.router = e.router
+	tracker.mu.Unlock()
+	e.hub.SetGracePeriod(5 * time.Second)
+	stream, _ := e.hub.Register(rtmp.PublishInfo{
+		StreamKeyID: 42, UserID: e.admin.ID, Username: "admin", App: "live", StreamKey: "grace_kick", Title: "GK",
+	}, func() {})
+	if !e.hub.BeginGrace(stream) {
+		t.Fatal("BeginGrace returned false")
+	}
+	sid := strconv.FormatUint(stream.ID, 10)
+	status, m, _ := e.do("DELETE", "/api/v1/streams/"+sid, e.adminTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE stream: status %d body %v", status, m)
+	}
+	tracker.mu.Lock()
+	finalized := append([]*rtmp.Stream(nil), tracker.finalized...)
+	held := tracker.lockHeld
+	tracker.mu.Unlock()
+	if len(finalized) != 1 || finalized[0] != stream {
+		t.Fatalf("finalized streams = %v, want the kicked grace stream", finalized)
+	}
+	if !held {
+		t.Fatal("grace finalizer ran without holding the stream key lock")
+	}
+	if e.hub.Get("live", "grace_kick") != nil || stream.State() != rtmp.StreamStateEnded {
+		t.Fatalf("kicked grace stream: inHub=%v state=%s", e.hub.Get("live", "grace_kick") != nil, stream.State())
+	}
+	// A reconnect after the kick registers a fresh stream that is never resumed
+	// into the finalized one.
+	fresh, replaced := e.hub.Register(stream.Info(), func() {})
+	if fresh == stream || replaced != nil {
+		t.Fatalf("Register after kick = (%p, %p), want a fresh stream", fresh, replaced)
+	}
+	e.hub.Unregister(fresh)
 }

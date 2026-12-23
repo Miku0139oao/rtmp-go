@@ -24,6 +24,10 @@ type Config struct {
 	TLSKeyFile         string
 	PublicDomain       string
 	DBPath             string
+	// IngestGracePeriodSec keeps an unexpectedly disconnected publisher's
+	// stream, subscribers and relay workers alive for this many seconds waiting
+	// for a reconnect (0 disables the grace period).
+	IngestGracePeriodSec int
 
 	// RelayAllowPrivateNetworks permits relay targets on loopback/private
 	// addresses (disabled by default as SSRF protection for non-admin users).
@@ -64,6 +68,8 @@ func Load() *Config {
 		TLSKeyFile:         strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
 		PublicDomain:       strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
 		DBPath:             env("DB_PATH", "./data/rtmp-relay.db"),
+
+		IngestGracePeriodSec: envIntInRange("INGEST_GRACE_PERIOD_SEC", 10, 0, 600),
 
 		RelayAllowPrivateNetworks: envBool("RELAY_ALLOW_PRIVATE_NETWORKS", false),
 		RelayMaxRetries:           envIntInRange("RELAY_MAX_RETRIES", 10, 0, 100000),

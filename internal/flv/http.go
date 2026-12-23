@@ -2,11 +2,19 @@ package flv
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
 	"rtmp-relay/internal/rtmp"
 )
+
+// errEpochChanged is returned when a publisher resumes the stream during its
+// ingest grace period while an FLV response is in progress. The FLV header
+// flags were fixed when the response started, so the response is ended cleanly
+// instead; the player reconnects and receives a header matching the resumed
+// publisher's tracks.
+var errEpochChanged = errors.New("flv: publisher epoch changed")
 
 const (
 	// flvWriteTimeout bounds each response write so a viewer that stops reading
@@ -116,7 +124,19 @@ func Serve(w http.ResponseWriter, r *http.Request, hub *rtmp.Hub, app, streamKey
 	_ = rc.Flush()
 
 	var rebaser rtmp.TimestampRebaser
+	var epoch uint64
+	haveEpoch := false
 	writePacket := func(pkt rtmp.Packet) error {
+		// A packet epoch change means a reconnecting publisher resumed the
+		// stream during its grace period. The FLV header flags cannot be
+		// changed mid-response (the resumed publisher may have different
+		// tracks), so end the response; the client reconnects for a fresh
+		// header and timeline.
+		if haveEpoch && pkt.Epoch != epoch {
+			return errEpochChanged
+		}
+		epoch = pkt.Epoch
+		haveEpoch = true
 		ts := uint32(0)
 		if pkt.IsMedia() && !pkt.IsSeqHeader {
 			ts = rebaser.Map(pkt.Timestamp)
