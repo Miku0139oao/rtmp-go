@@ -448,26 +448,190 @@ func (d *DB) BindRelayToStreamKeyEnabled(ctx context.Context, streamKeyID, relay
 }
 
 // SetRelayBindingEnabled flips the persistent per-key switch of an existing
-// binding. It returns ErrNotFound when the pair is not bound.
+// binding. It returns ErrNotFound when the pair is not bound. A scheduled
+// next-broadcast override that now equals the new default is redundant and is
+// removed in the same transaction.
 func (d *DB) SetRelayBindingEnabled(ctx context.Context, relayID, streamKeyID int64, enabled bool) error {
-	res, err := d.sql.ExecContext(ctx,
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
 		`UPDATE stream_key_relays SET is_enabled = ? WHERE relay_target_id = ? AND stream_key_id = ?`,
 		enabled, relayID, streamKeyID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		return nil
+	if n, _ := res.RowsAffected(); n == 0 {
+		// SQLite may report zero changed rows when the stored value already
+		// equals enabled; distinguish that from a missing binding.
+		var exists int
+		err = tx.QueryRowContext(ctx,
+			`SELECT 1 FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`, relayID, streamKeyID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
 	}
-	// SQLite may report zero changed rows when the stored value already equals
-	// enabled; distinguish that from a missing binding.
-	var exists int
-	err = d.sql.QueryRowContext(ctx,
-		`SELECT 1 FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`, relayID, streamKeyID).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM stream_key_relay_plans WHERE relay_target_id = ? AND stream_key_id = ? AND is_enabled = ?`,
+		relayID, streamKeyID, enabled); err != nil {
+		return err
 	}
+	return tx.Commit()
+}
+
+// ListRelayPlanOverrides returns the scheduled next-broadcast overrides of
+// streamKeyID (relay target id -> forced switch state). It returns an empty
+// map when nothing is scheduled.
+func (d *DB) ListRelayPlanOverrides(ctx context.Context, streamKeyID int64) (map[int64]bool, error) {
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT relay_target_id, is_enabled FROM stream_key_relay_plans WHERE stream_key_id = ?`, streamKeyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]bool)
+	for rows.Next() {
+		var relayID int64
+		var enabled bool
+		if err := rows.Scan(&relayID, &enabled); err != nil {
+			return nil, err
+		}
+		out[relayID] = enabled
+	}
+	return out, rows.Err()
+}
+
+// ClearRelayPlanOverrides deletes every scheduled next-broadcast override of
+// streamKeyID. The ingest lifecycle calls it once a broadcast has consumed the
+// plan so it applies to exactly one broadcast.
+func (d *DB) ClearRelayPlanOverrides(ctx context.Context, streamKeyID int64) error {
+	_, err := d.sql.ExecContext(ctx,
+		`DELETE FROM stream_key_relay_plans WHERE stream_key_id = ?`, streamKeyID)
 	return err
+}
+
+// GetRelayPlanOverride returns the scheduled next-broadcast override of one
+// binding and whether one exists. Config import uses it to snapshot plan rows
+// before SetRelayBindingEnabled normalizes them so a rollback can restore them.
+func (d *DB) GetRelayPlanOverride(ctx context.Context, streamKeyID, relayID int64) (enabled bool, exists bool, err error) {
+	err = d.sql.QueryRowContext(ctx,
+		`SELECT is_enabled FROM stream_key_relay_plans WHERE stream_key_id = ? AND relay_target_id = ?`,
+		streamKeyID, relayID).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return enabled, true, nil
+}
+
+// RestoreRelayPlanOverride writes a scheduled override row back (upsert) for a
+// binding. Config import rollback uses it to restore a redundant plan row that
+// SetRelayBindingEnabled removed while the import was being applied.
+func (d *DB) RestoreRelayPlanOverride(ctx context.Context, streamKeyID, relayID int64, enabled bool) error {
+	_, err := d.sql.ExecContext(ctx,
+		`INSERT INTO stream_key_relay_plans (stream_key_id, relay_target_id, is_enabled, created_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(stream_key_id, relay_target_id) DO UPDATE SET is_enabled = excluded.is_enabled`,
+		streamKeyID, relayID, enabled, now())
+	return err
+}
+
+// RelayPlanEntry is one requested per-target choice of the broadcast wizard.
+type RelayPlanEntry struct {
+	RelayID         int64
+	Enabled         bool
+	RememberDefault bool
+}
+
+// AppliedRelayPlanEntry reports the normalized outcome for one RelayPlanEntry.
+type AppliedRelayPlanEntry struct {
+	RelayID        int64
+	Enabled        bool
+	Default        bool // persistent per-key switch after applying
+	DefaultChanged bool
+	// Override is the temporary override that remains in effect for the
+	// current (live) or next (offline) broadcast: nil means follow the default.
+	Override *bool
+}
+
+// ApplyRelayPlan atomically applies a broadcast plan for streamKeyID. For each
+// entry the persistent per-key switch is first updated when RememberDefault is
+// set; the requested Enabled value then becomes a temporary override only when
+// it differs from the resulting default. The return value reports the
+// normalized outcome for both modes. Live apply does not store rows in
+// stream_key_relay_plans (the caller applies the returned overrides to the
+// live relay session and hot-syncs), while persistent switches updated by
+// RememberDefault are committed and redundant plan rows are removed in both
+// modes; offline apply stores the resulting overrides in
+// stream_key_relay_plans for exactly one upcoming broadcast. Entries not
+// listed are left untouched. It returns ErrNotFound when an entry is not bound
+// to the key.
+func (d *DB) ApplyRelayPlan(ctx context.Context, streamKeyID int64, entries []RelayPlanEntry, live bool) ([]AppliedRelayPlanEntry, error) {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	out := make([]AppliedRelayPlanEntry, 0, len(entries))
+	for _, e := range entries {
+		var cur bool
+		err := tx.QueryRowContext(ctx,
+			`SELECT is_enabled FROM stream_key_relays WHERE stream_key_id = ? AND relay_target_id = ?`,
+			streamKeyID, e.RelayID).Scan(&cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		newDefault := cur
+		if e.RememberDefault {
+			newDefault = e.Enabled
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE stream_key_relays SET is_enabled = ? WHERE stream_key_id = ? AND relay_target_id = ?`,
+				newDefault, streamKeyID, e.RelayID); err != nil {
+				return nil, err
+			}
+		}
+		var override *bool
+		if e.Enabled != newDefault {
+			v := e.Enabled
+			override = &v
+		}
+		if live || override == nil {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM stream_key_relay_plans WHERE stream_key_id = ? AND relay_target_id = ?`,
+				streamKeyID, e.RelayID); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO stream_key_relay_plans (stream_key_id, relay_target_id, is_enabled, created_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(stream_key_id, relay_target_id) DO UPDATE SET is_enabled = excluded.is_enabled`,
+				streamKeyID, e.RelayID, *override, now()); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, AppliedRelayPlanEntry{
+			RelayID:        e.RelayID,
+			Enabled:        e.Enabled,
+			Default:        newDefault,
+			DefaultChanged: newDefault != cur,
+			Override:       override,
+		})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListRelayBindingStates returns every binding grouped by relay target id

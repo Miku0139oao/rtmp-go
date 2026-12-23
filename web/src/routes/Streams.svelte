@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import BroadcastWizard from '../lib/components/BroadcastWizard.svelte';
   import Card from '../lib/components/Card.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import FlvPlayer from '../lib/components/FlvPlayer.svelte';
@@ -7,7 +8,6 @@
   import Modal from '../lib/components/Modal.svelte';
   import PlatformBadge from '../lib/components/PlatformBadge.svelte';
   import StatusBadge from '../lib/components/StatusBadge.svelte';
-  import Toggle from '../lib/components/Toggle.svelte';
   import {
     computeGraceRemainingSeconds,
     computeUptimeSeconds,
@@ -38,6 +38,7 @@
   let kicking = $state(false);
   let sharedRelayConfirm = $state<SharedRelayRestartConfirm | null>(null);
   let collapsedIds = $state<Record<number, boolean>>({});
+  let wizardOpen = $state(false);
 
   const sharedConfirmBusy = $derived(
     sharedRelayConfirm ? relaysStore.isRestarting(sharedRelayConfirm.relay.id) : false
@@ -152,6 +153,34 @@
     }
   }
 
+  function selectBroadcastMode(stream: Stream, relay: Relay, mode: 'default' | 'on' | 'off') {
+    if (!canManageRelay(relay) || !relay.is_enabled) return;
+    if (relaysStore.isSettingLiveOverride(stream.stream_key_id, relay.id)) return;
+    const bindingOn = typeof relay.binding_enabled === 'boolean' ? relay.binding_enabled : true;
+    const hasOverride = typeof relay.live_override === 'boolean';
+
+    if (mode === 'default') {
+      if (!hasOverride) return;
+      void handleLiveOverride(stream, relay, null);
+      return;
+    }
+    if (mode === 'on') {
+      if (hasOverride && relay.live_override === true) return;
+      if (!bindingOn) {
+        void handleLiveOverride(stream, relay, true);
+      } else if (hasOverride) {
+        void handleLiveOverride(stream, relay, null);
+      }
+      return;
+    }
+    if (hasOverride && relay.live_override === false) return;
+    if (bindingOn) {
+      void handleLiveOverride(stream, relay, false);
+    } else if (hasOverride) {
+      void handleLiveOverride(stream, relay, null);
+    }
+  }
+
   function requestRestartRelay(stream: Stream, relay: Relay) {
     if (!canManageRelay(relay)) return;
     const otherLiveIds = otherLiveBoundKeyIds(stream, relay);
@@ -219,15 +248,23 @@
       </p>
     </div>
 
-    <div class="flex items-center justify-end gap-2">
+    <div class="flex flex-wrap items-center justify-end gap-2 max-sm:w-full">
       <button
         type="button"
         onclick={() => streamsStore.fetch()}
         disabled={streamsStore.loading}
-        class="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[40px]"
+        class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:flex-1"
       >
         <Icon name={streamsStore.loading ? 'spinner' : 'refresh'} size={14} />
         <span>{t('common.refresh')}</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => (wizardOpen = true)}
+        class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-semibold whitespace-nowrap text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:flex-1"
+      >
+        <Icon name="clipboard-list" size={15} />
+        <span>{t('wizard.openButton')}</span>
       </button>
     </div>
   </div>
@@ -551,16 +588,15 @@
                     )}
                     {const globallyDisabled = $derived(!relay.is_enabled)}
                     {const streamLabel = $derived(stream.title || maskSecret(stream.stream_key))}
-                    {const overrideStateLabel = $derived(
-                      globallyDisabled
-                        ? t('streams.globallyDisabledLabel')
-                        : hasOverride
-                          ? relay.live_override === true
-                            ? t('streams.liveOverrideOnLabel')
-                            : t('streams.liveOverrideOffLabel')
-                          : bindingOn
-                            ? t('streams.relayOn')
-                            : t('streams.defaultOffLabel')
+                    {const activeMode = $derived(
+                      !hasOverride
+                        ? 'default'
+                        : relay.live_override === true
+                          ? 'on'
+                          : 'off'
+                    )}
+                    {const followDefaultLabel = $derived(
+                      bindingOn ? t('streams.followDefaultOn') : t('streams.followDefaultOff')
                     )}
                     {const relayBoundIds = $derived(boundKeyIds(relay))}
                     {const isSharedRelay = $derived(
@@ -609,7 +645,13 @@
                                   {t('streams.oneTimeBadge')}
                                 </span>
                               {/if}
-                              {#if hasOverride}
+                              {#if globallyDisabled}
+                                <span
+                                  class="inline-flex shrink-0 items-center rounded-md border border-white/10 bg-zinc-800/90 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-zinc-400"
+                                >
+                                  {t('streams.globallyDisabledLabel')}
+                                </span>
+                              {:else if hasOverride}
                                 <span
                                   class="inline-flex shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-amber-300"
                                 >
@@ -779,77 +821,108 @@
                         {/if}
                       </div>
 
-                      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-3">
+                      <div class="flex flex-col gap-2.5 border-t border-white/6 pt-3">
                         {#if canManage}
-                          <div
-                            class="flex min-w-0 flex-wrap items-center gap-2"
-                            title={globallyDisabled ? t('streams.globallyDisabledTooltip') : undefined}
-                          >
-                            <Toggle
-                              size="sm"
-                              checked={globallyDisabled ? false : effectiveOn}
-                              disabled={globallyDisabled}
-                              loading={overriding}
-                              label={t('streams.liveOverrideAria', {
+                          <div class="space-y-1.5">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="text-[11px] font-medium text-zinc-400">
+                                {t('streams.broadcastModeLabel')}
+                              </span>
+                              {#if overriding}
+                                <Icon name="spinner" size={12} class="text-amber-300" />
+                              {/if}
+                            </div>
+
+                            <div
+                              role="group"
+                              aria-label={t('streams.broadcastModeGroupAria', {
                                 key: streamLabel,
-                                name: relay.name,
-                                state: overrideStateLabel
+                                name: relay.name
                               })}
-                              onchange={(next) => handleLiveOverride(stream, relay, next)}
-                            />
-                            <span
-                              class={`text-xs ${
-                                globallyDisabled
-                                  ? 'text-zinc-500'
-                                  : hasOverride
-                                    ? 'font-medium text-amber-300'
-                                    : effectiveOn
-                                      ? 'text-zinc-300'
-                                      : 'text-zinc-400'
+                              aria-busy={overriding}
+                              class={`grid grid-cols-[minmax(0,1.45fr)_minmax(0,0.8fr)_minmax(0,0.8fr)] gap-1 rounded-xl border border-white/8 bg-zinc-950/70 p-1 ${
+                                globallyDisabled ? 'opacity-55' : ''
                               }`}
                             >
-                              {overrideStateLabel}
-                            </span>
-                            {#if hasOverride}
                               <button
                                 type="button"
-                                disabled={overriding}
-                                aria-label={t('streams.resetToDefaultAria', { name: relay.name, key: streamLabel })}
-                                onclick={() => handleLiveOverride(stream, relay, null)}
-                                class="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 text-[11px] font-medium whitespace-nowrap text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[34px]"
+                                disabled={globallyDisabled || overriding}
+                                aria-pressed={!globallyDisabled && activeMode === 'default'}
+                                onclick={() => selectBroadcastMode(stream, relay, 'default')}
+                                class={`inline-flex min-h-[32px] cursor-pointer items-center justify-center rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed max-sm:min-h-[38px] ${
+                                  !globallyDisabled && activeMode === 'default'
+                                    ? bindingOn
+                                      ? 'border-emerald-500/40 bg-emerald-500/18 text-emerald-200'
+                                      : 'border-white/20 bg-zinc-800 text-zinc-100'
+                                    : 'border-transparent text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
+                                }`}
                               >
-                                {#if overriding}
-                                  <Icon name="spinner" size={11} />
-                                {/if}
-                                <span>{t('streams.resetToDefault')}</span>
+                                <span class="truncate">{followDefaultLabel}</span>
                               </button>
+
+                              <button
+                                type="button"
+                                disabled={globallyDisabled || overriding}
+                                aria-pressed={!globallyDisabled && activeMode === 'on'}
+                                onclick={() => selectBroadcastMode(stream, relay, 'on')}
+                                class={`inline-flex min-h-[32px] cursor-pointer items-center justify-center rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed max-sm:min-h-[38px] ${
+                                  !globallyDisabled && activeMode === 'on'
+                                    ? 'border-amber-500/45 bg-amber-500/20 text-amber-200'
+                                    : 'border-transparent text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
+                                }`}
+                              >
+                                {t('streams.modeOn')}
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={globallyDisabled || overriding}
+                                aria-pressed={!globallyDisabled && activeMode === 'off'}
+                                onclick={() => selectBroadcastMode(stream, relay, 'off')}
+                                class={`inline-flex min-h-[32px] cursor-pointer items-center justify-center rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed max-sm:min-h-[38px] ${
+                                  !globallyDisabled && activeMode === 'off'
+                                    ? 'border-amber-500/45 bg-amber-500/20 text-amber-200'
+                                    : 'border-transparent text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
+                                }`}
+                              >
+                                {t('streams.modeOff')}
+                              </button>
+                            </div>
+
+                            {#if globallyDisabled}
+                              <p class="flex items-start gap-1 text-[11px] leading-snug text-zinc-400">
+                                <Icon name="info" size={12} class="mt-0.5 shrink-0 text-zinc-500" />
+                                <span>{t('streams.globallyDisabledHint')}</span>
+                              </p>
                             {/if}
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={restarting ||
-                              globallyDisabled ||
-                              !effectiveOn ||
-                              relay.state === 'disabled' ||
-                              relay.stream_secret === '' ||
-                              relay.state === 'awaiting_secret' ||
-                              relay.state === 'standby'}
-                            title={relay.state === 'standby'
-                              ? t('streams.standbyRestartTooltip')
-                              : globallyDisabled
-                                ? t('streams.globallyDisabledTooltip')
-                                : !effectiveOn || relay.state === 'disabled'
-                                  ? t('streams.disabledRestartTooltip')
-                                  : relay.stream_secret === '' || relay.state === 'awaiting_secret'
-                                    ? t('streams.secretNotSetTooltip')
-                                    : undefined}
-                            onclick={() => requestRestartRelay(stream, relay)}
-                            class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px]"
-                          >
-                            <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
-                            <span>{t('streams.forceReconnect')}</span>
-                          </button>
+                          <div class="flex items-center justify-end">
+                            <button
+                              type="button"
+                              disabled={restarting ||
+                                globallyDisabled ||
+                                !effectiveOn ||
+                                relay.state === 'disabled' ||
+                                relay.stream_secret === '' ||
+                                relay.state === 'awaiting_secret' ||
+                                relay.state === 'standby'}
+                              title={relay.state === 'standby'
+                                ? t('streams.standbyRestartTooltip')
+                                : globallyDisabled
+                                  ? t('streams.globallyDisabledTooltip')
+                                  : !effectiveOn || relay.state === 'disabled'
+                                    ? t('streams.disabledRestartTooltip')
+                                    : relay.stream_secret === '' || relay.state === 'awaiting_secret'
+                                      ? t('streams.secretNotSetTooltip')
+                                      : undefined}
+                              onclick={() => requestRestartRelay(stream, relay)}
+                              class="inline-flex min-h-[34px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-zinc-800/90 px-2.5 text-xs font-medium whitespace-nowrap text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-45 max-sm:min-h-[40px] max-sm:w-full"
+                            >
+                              <Icon name={restarting ? 'spinner' : 'refresh'} size={13} />
+                              <span>{t('streams.forceReconnect')}</span>
+                            </button>
+                          </div>
                         {:else}
                           <div class="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                             <span
@@ -862,7 +935,13 @@
                                     : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
                               }`}
                             >
-                              {overrideStateLabel}
+                              {globallyDisabled
+                                ? t('streams.globallyDisabledLabel')
+                                : hasOverride
+                                  ? relay.live_override === true
+                                    ? t('streams.liveOverrideOnBadge')
+                                    : t('streams.liveOverrideOffBadge')
+                                  : followDefaultLabel}
                             </span>
                             <span class="inline-flex items-center gap-1 text-zinc-400">
                               <Icon name="lock" size={12} class="shrink-0" />
@@ -939,5 +1018,14 @@
   }}
   oncancel={() => {
     if (!sharedConfirmBusy) sharedRelayConfirm = null;
+  }}
+/>
+
+<!-- Broadcast Setup Wizard -->
+<BroadcastWizard
+  open={wizardOpen}
+  onclose={() => (wizardOpen = false)}
+  onapplied={() => {
+    void streamsStore.fetch();
   }}
 />

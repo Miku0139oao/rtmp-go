@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { api, ApiError } from '../lib/api';
+  import BroadcastWizard from '../lib/components/BroadcastWizard.svelte';
   import Card from '../lib/components/Card.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import CopyButton from '../lib/components/CopyButton.svelte';
@@ -33,6 +34,7 @@
     getPlatformLabel,
     getRelayErrorClassBadge,
     getRelayStateMeta,
+    type BroadcastPlanResponse,
     type Platform,
     type Relay,
     type RelayState,
@@ -58,12 +60,18 @@
   let revealedKeyIds = $state<Record<number, boolean>>({});
   let keyTogglePendingIds = $state<Record<number, boolean>>({});
 
+  // Per-key relay views for offline keys (carries pending_override & effective state)
+  let perKeyRelays = $state<Record<number, Relay[]>>({});
+  let pendingClearIds = $state<Record<string, boolean>>({});
+  let wizardOpen = $state(false);
+
   // Admin user list for owner selector & display
   let users = $state<User[]>([]);
 
   // Monotonic request counters so slow earlier responses never overwrite newer state
   let relaysRequestSeq = 0;
   let keysRequestSeq = 0;
+  let perKeyRequestSeq = 0;
 
   // Revealed secrets with 30s auto-hide timers
   let revealedSecrets = $state<Record<number, string>>({});
@@ -353,19 +361,30 @@
     return map;
   });
 
-  // Chips on a key card show that key's own relay state: when a key is offline
-  // it is offline even if another bound key is relaying the same shared target.
-  function relayStateForKey(keyId: number, relay: Relay, keyLive: boolean): RelayState {
+  function getPerKeyRelay(keyId: number, relayId: number): Relay | undefined {
     const live = liveStreamByKeyId.get(keyId);
     if (live) {
-      const runtime = live.relays.find((lr) => lr.id === relay.id);
-      if (runtime) return runtime.state;
+      const runtime = live.relays.find((lr) => lr.id === relayId);
+      if (runtime) return runtime;
     }
+    return perKeyRelays[keyId]?.find((lr) => lr.id === relayId);
+  }
+
+  function isClearingPending(keyId: number, relayId: number): boolean {
+    return Boolean(pendingClearIds[`${keyId}:${relayId}`]);
+  }
+
+  // Chips on a key card show that key's own relay state: when a key is offline
+  // it uses the per-key view so pending_override is reflected accurately.
+  function relayStateForKey(keyId: number, relay: Relay, keyLive: boolean): RelayState {
+    const perKey = getPerKeyRelay(keyId, relay.id);
+    if (perKey && keyLive) return perKey.state;
     if (!relay.is_enabled) return 'disabled';
+    if (perKey) return perKey.state;
     const binding = (relay.bindings ?? []).find((b) => b.stream_key_id === keyId);
     if (binding && !binding.is_enabled) return 'disabled';
     if (relay.is_one_time && relay.stream_secret === '') return 'awaiting_secret';
-    if (live || keyLive) return 'connecting';
+    if (liveStreamByKeyId.has(keyId) || keyLive) return 'connecting';
     return 'offline';
   }
 
@@ -514,7 +533,7 @@
       const fullSecret = await relaysStore.revealSecret(relay.id);
       if (!fullSecret) {
         hideSecret(relay.id);
-        await loadRelays();
+        await refreshAll();
         return;
       }
       revealedSecrets = { ...revealedSecrets, [relay.id]: fullSecret };
@@ -614,16 +633,68 @@
     }
   }
 
+  async function loadPerKeyRelays(keyList: StreamKey[], relayList: Relay[]) {
+    const seq = ++perKeyRequestSeq;
+    const boundIdSet = new Set<number>();
+    for (const r of relayList) {
+      for (const id of boundKeyIds(r)) {
+        boundIdSet.add(id);
+      }
+    }
+    const targetKeys = keyList.filter(
+      (k) => boundIdSet.has(k.id) && !liveStreamByKeyId.has(k.id)
+    );
+    if (targetKeys.length === 0) {
+      if (seq === perKeyRequestSeq) {
+        const next: Record<number, Relay[]> = {};
+        for (const k of keyList) {
+          if (boundIdSet.has(k.id) && perKeyRelays[k.id]) {
+            next[k.id] = perKeyRelays[k.id];
+          }
+        }
+        perKeyRelays = next;
+      }
+      return;
+    }
+
+    const entries = await Promise.all(
+      targetKeys.map(async (k) => {
+        try {
+          const res = await api.listRelays(k.id);
+          return [k.id, Array.isArray(res.relays) ? res.relays : []] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    if (seq !== perKeyRequestSeq) return;
+    const next: Record<number, Relay[]> = { ...perKeyRelays };
+    const validIds = new Set(keyList.map((k) => k.id));
+    for (const existingId of Object.keys(next)) {
+      if (!validIds.has(Number(existingId))) {
+        delete next[Number(existingId)];
+      }
+    }
+    for (const entry of entries) {
+      if (!entry) continue;
+      next[entry[0]] = entry[1];
+    }
+    perKeyRelays = next;
+  }
+
   async function refreshAll() {
-    await Promise.all([loadRelays(), loadKeys(), streamsStore.fetch()]);
+    const [nextRelays, nextKeys] = await Promise.all([
+      loadRelays(),
+      loadKeys(),
+      streamsStore.fetch()
+    ]);
+    await loadPerKeyRelays(nextKeys ?? keys, nextRelays ?? relays);
   }
 
   onMount(() => {
     loadServerInfo();
-    loadRelays();
-    loadKeys();
     loadUsersIfAdmin();
-    streamsStore.fetch();
+    void refreshAll();
     // RTMPS may come up later (background certificate retry); poll server-info
     // while no ingest listener is active yet.
     const serverInfoTimer = setInterval(() => {
@@ -674,8 +745,7 @@
             hideSecret(r.id);
           }
         }
-        loadRelays();
-        loadKeys();
+        void refreshAll();
       });
     }
   });
@@ -830,7 +900,7 @@
         hideSecret(editingRelay.id);
         toast.success(t('targets.toastRelayUpdated', { name: trimmedName }));
         relayModalOpen = false;
-        await Promise.all([loadRelays(), loadKeys()]);
+        await refreshAll();
       } else {
         const selectedKeyIds = [...new Set(relayCreateKeyIds)].filter((id) => keyById.has(id));
         const payload: {
@@ -871,7 +941,7 @@
             : t('targets.toastRelayCreated', { name: trimmedName })
         );
         relayModalOpen = false;
-        await Promise.all([loadRelays(), loadKeys(), streamsStore.fetch()]);
+        await refreshAll();
       }
     } catch (err) {
       relayFormError = err instanceof Error ? err.message : t('targets.errSaveRelay');
@@ -891,7 +961,7 @@
           ? t('targets.toastRelayEnabled', { name: relay.name })
           : t('targets.toastRelayDisabled', { name: relay.name })
       );
-      await Promise.all([loadRelays(), loadKeys()]);
+      await refreshAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('targets.toastToggleRelayFailed'));
     }
@@ -909,7 +979,7 @@
           ? t('targets.toastBindingEnabled', { key: keyLabel, relay: relay.name })
           : t('targets.toastBindingDisabled', { key: keyLabel, relay: relay.name })
       );
-      await Promise.all([loadRelays(), loadKeys(), streamsStore.fetch()]);
+      await refreshAll();
     } catch (err) {
       toast.error(
         err instanceof Error && err.message ? err.message : t('targets.toastBindingToggleFailed')
@@ -922,12 +992,44 @@
     try {
       await relaysStore.setLiveOverride(key.id, relay.id, null);
       toast.success(t('streams.toastLiveOverrideReset', { name: relay.name }));
-      await Promise.all([loadRelays(), streamsStore.fetch()]);
+      await refreshAll();
     } catch (err) {
       toast.error(
         err instanceof Error && err.message ? err.message : t('streams.toastLiveOverrideFailed')
       );
     }
+  }
+
+  async function handleClearPendingOverride(key: StreamKey, relay: Relay, bindingOn: boolean) {
+    const busyKey = `${key.id}:${relay.id}`;
+    if (!canManageRelay(relay) || pendingClearIds[busyKey]) return;
+    pendingClearIds = { ...pendingClearIds, [busyKey]: true };
+    try {
+      const res = await relaysStore.setBroadcastPlan(key.id, [
+        { relay_id: relay.id, enabled: bindingOn, remember_default: false }
+      ]);
+      perKeyRelays = { ...perKeyRelays, [res.stream_key_id]: res.relays };
+      toast.success(
+        t('targets.toastPendingCleared', {
+          key: formatKeyLabel(key),
+          relay: relay.name
+        })
+      );
+      await refreshAll();
+    } catch (err) {
+      toast.error(
+        err instanceof Error && err.message ? err.message : t('targets.toastPendingClearFailed')
+      );
+    } finally {
+      const next = { ...pendingClearIds };
+      delete next[busyKey];
+      pendingClearIds = next;
+    }
+  }
+
+  function handleWizardApplied(res: BroadcastPlanResponse) {
+    perKeyRelays = { ...perKeyRelays, [res.stream_key_id]: res.relays };
+    void refreshAll();
   }
 
   async function handleRestartRelay(relay: Relay) {
@@ -959,7 +1061,7 @@
         const keyLabel = k ? formatKeyLabel(k) : t('targets.candidateUnknownKey', { id: keyId });
         toast.success(t('targets.toastCandidateSet', { key: keyLabel }));
       }
-      await loadRelays();
+      await refreshAll();
     } catch (err) {
       toast.error(
         err instanceof Error && err.message ? err.message : t('targets.toastCandidateFailed')
@@ -978,7 +1080,7 @@
       relays = relays.filter((r) => r.id !== target.id);
       toast.success(t('targets.toastRelayDeleted', { name: target.name }));
       deleteRelayTarget = null;
-      await Promise.all([loadRelays(), loadKeys(), streamsStore.fetch()]);
+      await refreshAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('targets.toastDeleteRelayFailed'));
     } finally {
@@ -1007,11 +1109,12 @@
         toast.error(t('targets.errLoadFreshBinding'));
         return;
       }
+      await loadPerKeyRelays(freshKeys, freshRelays);
       const freshRelay = freshRelays.find((r) => r.id === relay.id);
       if (!freshRelay) {
         bindingTargetRelay = null;
         toast.error(t('targets.errBindingTargetGone', { name: relay.name }));
-        await Promise.all([loadKeys(), streamsStore.fetch()]);
+        await refreshAll();
         return;
       }
       bindingTargetRelay = freshRelay;
@@ -1109,7 +1212,7 @@
           )
         );
       }
-      await Promise.all([loadRelays(), loadKeys(), streamsStore.fetch()]);
+      await refreshAll();
     } catch (err) {
       bindingConfirmRemoveLive = false;
       const msg = err instanceof Error ? err.message : t('targets.errUpdateBinding');
@@ -1165,7 +1268,7 @@
       secretModalRelay = null;
       secretModalValue = '';
       secretModalShow = false;
-      await Promise.all([loadRelays(), loadKeys()]);
+      await refreshAll();
     } catch (err) {
       secretModalError = err instanceof Error ? err.message : t('targets.errSetSecret');
     } finally {
@@ -1261,7 +1364,7 @@
         toast.success(t('targets.toastKeyCreated'));
       }
       keyModalOpen = false;
-      await Promise.all([loadKeys(), loadRelays()]);
+      await refreshAll();
     } catch (err) {
       keyFormError = err instanceof Error ? err.message : t('targets.errSaveKey');
     } finally {
@@ -1288,7 +1391,7 @@
           ? t('targets.toastKeyEnabled', { name: formatKeyLabel(item) })
           : t('targets.toastKeyDisabled', { name: formatKeyLabel(item) })
       );
-      await Promise.all([loadRelays(), loadKeys()]);
+      await refreshAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('targets.errToggleKey'));
     } finally {
@@ -1319,8 +1422,11 @@
           r.active_stream_key_id === target.id ? null : r.active_stream_key_id
       }));
       toast.success(t('targets.toastKeyDeleted', { name: formatKeyLabel(target) }));
+      const nextPerKey = { ...perKeyRelays };
+      delete nextPerKey[target.id];
+      perKeyRelays = nextPerKey;
       deleteKeyTarget = null;
-      await Promise.all([loadKeys(), loadRelays(), streamsStore.fetch()]);
+      await refreshAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t('targets.errDeleteKey'));
     } finally {
@@ -1339,32 +1445,48 @@
       </p>
     </div>
 
-    <button
-      type="button"
-      onclick={openCreateRelayModal}
-      class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:w-full"
-    >
-      <Icon name="plus" size={17} />
-      <span>{t('targets.addRelay')}</span>
-    </button>
+    <div class="flex flex-wrap items-center gap-2 max-sm:w-full">
+      <button
+        type="button"
+        onclick={() => (wizardOpen = true)}
+        class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/12 bg-zinc-900 px-4 text-sm font-medium whitespace-nowrap text-zinc-100 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:flex-1"
+      >
+        <Icon name="clipboard-list" size={16} />
+        <span>{t('wizard.openButton')}</span>
+      </button>
+      <button
+        type="button"
+        onclick={openCreateRelayModal}
+        class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold whitespace-nowrap text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:flex-1"
+      >
+        <Icon name="plus" size={17} />
+        <span>{t('targets.addRelay')}</span>
+      </button>
+    </div>
   </div>
 
   <!-- Section 1: Relay Targets (primary, full width) -->
   <section aria-label={t('targets.relaysSectionAria')} class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="text-base font-semibold tracking-tight text-zinc-100">
-        {t('targets.relaysHeading')}
-        <span class="font-mono-num ml-1 text-sm font-normal text-zinc-400">({displayRelays.length})</span>
-      </h2>
-      <button
-        type="button"
-        onclick={refreshAll}
-        disabled={relaysLoading && keysLoading}
-        class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-white/6 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[38px]"
-      >
-        <Icon name={relaysLoading ? 'spinner' : 'refresh'} size={13} />
-        <span>{t('common.update')}</span>
-      </button>
+    <div class="space-y-1.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-base font-semibold tracking-tight text-zinc-100">
+          {t('targets.relaysHeading')}
+          <span class="font-mono-num ml-1 text-sm font-normal text-zinc-400">({displayRelays.length})</span>
+        </h2>
+        <button
+          type="button"
+          onclick={refreshAll}
+          disabled={relaysLoading && keysLoading}
+          class="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-white/6 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[38px]"
+        >
+          <Icon name={relaysLoading ? 'spinner' : 'refresh'} size={13} />
+          <span>{t('common.update')}</span>
+        </button>
+      </div>
+      <p class="flex items-start gap-1.5 text-xs leading-relaxed text-zinc-400">
+        <Icon name="info" size={13} class="mt-0.5 shrink-0 text-zinc-500" />
+        <span>{t('targets.defaultSwitchHint')}</span>
+      </p>
     </div>
 
     {#if relaysError}
@@ -1378,7 +1500,7 @@
         </div>
         <button
           type="button"
-          onclick={loadRelays}
+          onclick={refreshAll}
           class="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
         >
           <Icon name="refresh" size={14} />
@@ -1551,6 +1673,17 @@
               </div>
             </div>
 
+            <!-- Global Master Switch Off Banner -->
+            {#if !relay.is_enabled}
+              <div
+                role="status"
+                class="flex items-start gap-2 rounded-xl border border-white/12 bg-zinc-900/90 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-300"
+              >
+                <Icon name="alert" size={14} class="mt-0.5 shrink-0 text-zinc-400" />
+                <span>{t('targets.globalDisabledBanner')}</span>
+              </div>
+            {/if}
+
             <!-- Awaiting One-Time Secret Banner -->
             {#if relay.state === 'awaiting_secret'}
               <div
@@ -1665,39 +1798,45 @@
               {:else if keysLoading && keys.length === 0}
                 <p class="text-xs text-zinc-500">{t('targets.loadingKeys')}</p>
               {:else}
-                <div class="flex flex-wrap gap-2">
+                <div class="space-y-2">
                   {#each visibleKeys as k (k.id)}
                     {const binding = $derived(
                       (relay.bindings ?? []).find((b) => b.stream_key_id === k.id)
                     )}
                     {const kLive = $derived(isKeyLive(k))}
                     {const kReconnecting = $derived(kLive ? reconnectingStreamForKey(k.id) : null)}
-                    {const kRuntime = $derived(
-                      liveStreamByKeyId.get(k.id)?.relays.find((lr) => lr.id === relay.id)
-                    )}
+                    {const kPerKey = $derived(getPerKeyRelay(k.id, relay.id))}
                     {const bindingOn = $derived(
-                      typeof kRuntime?.binding_enabled === 'boolean'
-                        ? kRuntime.binding_enabled
+                      typeof kPerKey?.binding_enabled === 'boolean'
+                        ? kPerKey.binding_enabled
                         : binding
                           ? binding.is_enabled
                           : true
                     )}
-                    {const liveOverride = $derived(kLive ? kRuntime?.live_override : undefined)}
-                    {const hasOverride = $derived(typeof liveOverride === 'boolean')}
+                    {const liveOverride = $derived(kLive ? kPerKey?.live_override : undefined)}
+                    {const pendingOverride = $derived(!kLive ? kPerKey?.pending_override : undefined)}
+                    {const hasLiveOverride = $derived(typeof liveOverride === 'boolean')}
+                    {const hasPendingOverride = $derived(typeof pendingOverride === 'boolean')}
+                    {const hasAnyOverride = $derived(hasLiveOverride || hasPendingOverride)}
                     {const effectiveOn = $derived(
-                      hasOverride ? liveOverride === true : bindingOn
+                      hasLiveOverride
+                        ? liveOverride === true
+                        : hasPendingOverride
+                          ? pendingOverride === true
+                          : bindingOn
                     )}
                     {const kGlobalOff = $derived(!relay.is_enabled)}
                     {const settingBinding = $derived(relaysStore.isSettingBinding(relay.id, k.id))}
                     {const overridingLive = $derived(
                       relaysStore.isSettingLiveOverride(k.id, relay.id)
                     )}
+                    {const clearingPending = $derived(isClearingPending(k.id, relay.id))}
                     {const kIsStandby = $derived(
                       kLive &&
                         !kGlobalOff &&
                         effectiveOn &&
                         relay.state !== 'awaiting_secret' &&
-                        (kRuntime?.state === 'standby' ||
+                        (kPerKey?.state === 'standby' ||
                           (typeof relay.active_stream_key_id === 'number' &&
                             relay.active_stream_key_id !== k.id))
                     )}
@@ -1708,91 +1847,147 @@
                         : kIsStandby
                           ? standbyTooltipForRelay(relay)
                           : undefined}
-                      class={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
-                        kGlobalOff || !effectiveOn
-                          ? 'border-white/8 bg-zinc-900/55 text-zinc-400'
-                          : kIsStandby
-                            ? 'border-violet-500/30 bg-violet-500/10 text-violet-100'
-                            : kReconnecting
-                              ? 'border-amber-500/35 bg-amber-500/12 text-amber-100'
-                              : kLive
-                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
-                                : 'border-white/10 bg-zinc-900/90 text-zinc-200'
+                      class={`flex flex-col gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+                        kGlobalOff
+                          ? 'border-white/8 bg-zinc-900/45 text-zinc-400 opacity-80'
+                          : hasAnyOverride
+                            ? 'border-amber-500/30 bg-amber-500/5 text-zinc-100'
+                            : kIsStandby
+                              ? 'border-violet-500/30 bg-violet-500/8 text-violet-100'
+                              : kReconnecting
+                                ? 'border-amber-500/30 bg-amber-500/8 text-amber-100'
+                                : kLive && effectiveOn
+                                  ? 'border-emerald-500/25 bg-emerald-500/6 text-zinc-100'
+                                  : !bindingOn
+                                    ? 'border-white/8 bg-zinc-900/55 text-zinc-400'
+                                    : 'border-white/10 bg-zinc-900/85 text-zinc-200'
                       }`}
                     >
-                      {#if canManage}
-                        <Toggle
-                          size="sm"
-                          checked={bindingOn}
-                          loading={settingBinding}
-                          label={t('targets.bindingToggleAria', {
-                            key: kLabel,
-                            relay: relay.name,
-                            state: bindingOn ? t('common.enabled') : t('common.disabled')
-                          })}
-                          onchange={(next) => handleToggleBinding(relay, k, next)}
-                        />
-                      {/if}
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0 flex-1">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="truncate text-xs font-semibold text-zinc-100">
+                              {kLabel}
+                            </span>
 
-                      {#if kGlobalOff}
-                        <span class="inline-flex shrink-0 items-center rounded border border-white/10 bg-zinc-800/80 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-zinc-400">
-                          {t('common.disabled')}
-                        </span>
-                      {:else if !effectiveOn}
-                        {#if !hasOverride}
-                          <span class="inline-flex shrink-0 items-center rounded border border-white/10 bg-zinc-800/80 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-zinc-400">
-                            {t('targets.bindingOffBadge')}
-                          </span>
-                        {/if}
-                      {:else if kLive}
-                        {#if kIsStandby}
-                          <span class="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-violet-300">
-                            <span class="h-1.5 w-1.5 rounded-full bg-violet-400" aria-hidden="true"></span>
-                            <span>{t('targets.standbyBadge')}</span>
-                          </span>
-                        {:else if kReconnecting}
-                          <span class="tabular-nums inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-amber-300">
-                            <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
-                            <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
-                          </span>
-                        {:else}
-                          <span class="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold whitespace-nowrap text-emerald-300">
-                            <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
-                            <span>{t('common.live')}</span>
-                          </span>
-                        {/if}
-                      {/if}
-
-                      <span class={`truncate font-medium ${kGlobalOff || !effectiveOn ? 'text-zinc-300' : ''}`}>
-                        {kLabel}
-                      </span>
-                      <span class="font-mono-num text-[10px] text-zinc-400">
-                        {k.app_name}{#if authStore.isAdmin} · {k.username}{/if}
-                      </span>
-
-                      {#if hasOverride}
-                        <span class="inline-flex shrink-0 items-center rounded border border-amber-500/35 bg-amber-500/12 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-amber-300">
-                          {liveOverride === true
-                            ? t('streams.liveOverrideOnBadge')
-                            : t('streams.liveOverrideOffBadge')}
-                        </span>
-                        {#if canManage && kLive}
-                          <button
-                            type="button"
-                            disabled={overridingLive}
-                            aria-label={t('targets.resetLiveOverrideAria', {
-                              key: kLabel,
-                              relay: relay.name
-                            })}
-                            onclick={() => handleResetLiveOverride(k, relay)}
-                            class="inline-flex min-h-[22px] cursor-pointer items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 text-[10px] font-medium whitespace-nowrap text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[30px]"
-                          >
-                            {#if overridingLive}
-                              <Icon name="spinner" size={10} />
+                            {#if kLive}
+                              {#if kIsStandby}
+                                <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/12 px-1.5 py-0 text-[10px] font-semibold whitespace-nowrap text-violet-300">
+                                  <span class="h-1.5 w-1.5 rounded-full bg-violet-400" aria-hidden="true"></span>
+                                  <span>{t('targets.standbyBadge')}</span>
+                                </span>
+                              {:else if kReconnecting}
+                                <span class="tabular-nums inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-0 text-[10px] font-semibold whitespace-nowrap text-amber-300">
+                                  <span class="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+                                  <span>{formatReconnectingBadge(kReconnecting.grace_until)}</span>
+                                </span>
+                              {:else}
+                                <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0 text-[10px] font-semibold whitespace-nowrap text-emerald-300">
+                                  <span class="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+                                  <span>{t('common.live')}</span>
+                                </span>
+                              {/if}
+                            {:else}
+                              <span class="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/10 bg-zinc-800/80 px-1.5 py-0 text-[10px] font-medium whitespace-nowrap text-zinc-400">
+                                <span class="h-1.5 w-1.5 rounded-full bg-zinc-500" aria-hidden="true"></span>
+                                <span>{t('targets.keyOfflineBadge')}</span>
+                              </span>
                             {/if}
-                            <span>{t('streams.resetToDefault')}</span>
-                          </button>
-                        {/if}
+                          </div>
+
+                          <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-zinc-400">
+                            <span class="font-mono-num">app: {k.app_name}</span>
+                            {#if authStore.isAdmin}
+                              <span class="text-zinc-600">·</span>
+                              <span>{k.username}</span>
+                            {/if}
+                          </div>
+                        </div>
+
+                        <div class="flex shrink-0 items-center gap-2">
+                          {#if canManage}
+                            <span
+                              class={`text-[11px] font-medium whitespace-nowrap ${
+                                bindingOn ? 'text-emerald-300' : 'text-zinc-400'
+                              }`}
+                            >
+                              {bindingOn ? t('targets.defaultOnLabel') : t('targets.defaultOffLabel')}
+                            </span>
+                            <Toggle
+                              size="sm"
+                              checked={bindingOn}
+                              loading={settingBinding}
+                              label={t('targets.bindingToggleAria', {
+                                key: kLabel,
+                                relay: relay.name,
+                                state: bindingOn ? t('common.enabled') : t('common.disabled')
+                              })}
+                              onchange={(next) => handleToggleBinding(relay, k, next)}
+                            />
+                          {:else}
+                            <span
+                              class={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-[10px] font-medium whitespace-nowrap ${
+                                bindingOn
+                                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-white/10 bg-zinc-800/80 text-zinc-400'
+                              }`}
+                            >
+                              {bindingOn ? t('targets.defaultOnLabel') : t('targets.defaultOffLabel')}
+                            </span>
+                          {/if}
+                        </div>
+                      </div>
+
+                      {#if hasLiveOverride}
+                        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5">
+                          <span class="text-[11px] font-medium text-amber-200">
+                            {liveOverride === true
+                              ? t('targets.liveOverrideActiveOn')
+                              : t('targets.liveOverrideActiveOff')}
+                          </span>
+                          {#if canManage}
+                            <button
+                              type="button"
+                              disabled={overridingLive}
+                              aria-label={t('targets.resetLiveOverrideAria', {
+                                key: kLabel,
+                                relay: relay.name
+                              })}
+                              onclick={() => handleResetLiveOverride(k, relay)}
+                              class="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/15 px-2 text-[11px] font-medium whitespace-nowrap text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[32px]"
+                            >
+                              {#if overridingLive}
+                                <Icon name="spinner" size={11} />
+                              {/if}
+                              <span>{t('streams.resetToDefault')}</span>
+                            </button>
+                          {/if}
+                        </div>
+                      {:else if hasPendingOverride}
+                        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5">
+                          <span class="text-[11px] font-medium text-amber-200">
+                            {pendingOverride === true
+                              ? t('targets.pendingOverrideActiveOn')
+                              : t('targets.pendingOverrideActiveOff')}
+                          </span>
+                          {#if canManage}
+                            <button
+                              type="button"
+                              disabled={clearingPending}
+                              aria-label={t('targets.clearPendingAria', {
+                                key: kLabel,
+                                relay: relay.name
+                              })}
+                              onclick={() => handleClearPendingOverride(k, relay, bindingOn)}
+                              class="inline-flex min-h-[26px] cursor-pointer items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/15 px-2 text-[11px] font-medium whitespace-nowrap text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[32px]"
+                            >
+                              {#if clearingPending}
+                                <Icon name="spinner" size={11} />
+                              {/if}
+                              <span>{t('targets.clearPending')}</span>
+                            </button>
+                          {/if}
+                        </div>
                       {/if}
                     </div>
                   {/each}
@@ -2059,7 +2254,7 @@
       <div class="flex shrink-0 flex-wrap items-center gap-2">
         <button
           type="button"
-          onclick={loadKeys}
+          onclick={refreshAll}
           disabled={keysLoading}
           class="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl px-2.5 text-xs font-medium text-zinc-400 transition-colors hover:bg-white/6 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:min-h-[40px]"
         >
@@ -2116,7 +2311,7 @@
         </div>
         <button
           type="button"
-          onclick={loadKeys}
+          onclick={refreshAll}
           class="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3 text-xs font-medium text-rose-100 transition-colors hover:bg-rose-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
         >
           <Icon name="refresh" size={14} />
@@ -2310,44 +2505,70 @@
                   {#each appliedRelays as r (r.id)}
                     {const keyRelayState = $derived(relayStateForKey(item.id, r, isLive))}
                     {const stateMeta = $derived(getRelayStateMeta(keyRelayState))}
-                    {const keyLiveRuntime = $derived(
-                      isLive
-                        ? liveStreamByKeyId.get(item.id)?.relays.find((lr) => lr.id === r.id)
-                        : undefined
-                    )}
+                    {const keyPerKey = $derived(getPerKeyRelay(item.id, r.id))}
+                    {const chipGlobalOff = $derived(!r.is_enabled)}
                     {const hasLiveOverride = $derived(
-                      typeof keyLiveRuntime?.live_override === 'boolean'
+                      !chipGlobalOff && isLive && typeof keyPerKey?.live_override === 'boolean'
+                    )}
+                    {const hasPendingOverride = $derived(
+                      !chipGlobalOff && !isLive && typeof keyPerKey?.pending_override === 'boolean'
                     )}
                     {const chipDisabled = $derived(keyRelayState === 'disabled')}
                     {const chipTitle = $derived(
                       hasLiveOverride
                         ? `${r.name} (${stateMeta.label} · ${
-                            keyLiveRuntime?.live_override === true
+                            keyPerKey?.live_override === true
                               ? t('streams.liveOverrideOnBadge')
                               : t('streams.liveOverrideOffBadge')
                           })`
-                        : `${r.name} (${stateMeta.label})`
+                        : hasPendingOverride
+                          ? keyPerKey?.pending_override === true
+                            ? t('targets.chipPendingOnTitle', {
+                                name: r.name,
+                                state: stateMeta.label
+                              })
+                            : t('targets.chipPendingOffTitle', {
+                                name: r.name,
+                                state: stateMeta.label
+                              })
+                          : `${r.name} (${stateMeta.label})`
                     )}
                     <span
                       title={chipTitle}
                       class={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-xs ${
-                        chipDisabled
-                          ? 'border-white/8 bg-zinc-900/50 text-zinc-400'
-                          : 'border-white/10 bg-zinc-900/90 text-zinc-200'
+                        hasLiveOverride || hasPendingOverride
+                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-100'
+                          : chipDisabled
+                            ? 'border-white/8 bg-zinc-900/50 text-zinc-400'
+                            : 'border-white/10 bg-zinc-900/90 text-zinc-200'
                       }`}
                     >
                       <PlatformIcon
                         platform={r.platform}
                         size={13}
                         colored
-                        class={chipDisabled ? 'opacity-55' : ''}
+                        class={chipDisabled && !hasPendingOverride && !hasLiveOverride ? 'opacity-55' : ''}
                       />
                       <span class="truncate">{r.name}</span>
                       <span
-                        class={`h-1.5 w-1.5 shrink-0 rounded-full ${stateMeta.dotClass}`}
+                        class={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          hasLiveOverride || hasPendingOverride ? 'bg-amber-400' : stateMeta.dotClass
+                        }`}
                         aria-hidden="true"
                       ></span>
-                      {#if chipDisabled}
+                      {#if hasPendingOverride}
+                        <span class="shrink-0 text-[10px] font-medium whitespace-nowrap text-amber-300">
+                          {keyPerKey?.pending_override === true
+                            ? t('streams.pendingOverrideOnBadge')
+                            : t('streams.pendingOverrideOffBadge')}
+                        </span>
+                      {:else if hasLiveOverride}
+                        <span class="shrink-0 text-[10px] font-medium whitespace-nowrap text-amber-300">
+                          {keyPerKey?.live_override === true
+                            ? t('streams.liveOverrideOnBadge')
+                            : t('streams.liveOverrideOffBadge')}
+                        </span>
+                      {:else if chipDisabled}
                         <span class="shrink-0 text-[10px] font-medium whitespace-nowrap text-zinc-500">
                           {stateMeta.label}
                         </span>
@@ -3197,4 +3418,11 @@
     if (disableKeyTarget) executeToggleKey(disableKeyTarget, false);
   }}
   oncancel={() => (disableKeyTarget = null)}
+/>
+
+<!-- Broadcast Setup Wizard -->
+<BroadcastWizard
+  open={wizardOpen}
+  onclose={() => (wizardOpen = false)}
+  onapplied={handleWizardApplied}
 />

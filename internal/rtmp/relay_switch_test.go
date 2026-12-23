@@ -310,3 +310,187 @@ func TestSharedTargetCandidateRespectsBindingAndOverride(t *testing.T) {
 		t.Fatalf("ActiveStreamKey after override off = %d, want %d", got, k2)
 	}
 }
+
+func TestStartStreamWithPlanAppliesBeforeFirstElection(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const mutedID, forcedID, k1 int64 = 71, 72, 301
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-one", Title: "One"}
+
+	// mutedID: persistently enabled but the plan turns it off for this broadcast.
+	// forcedID: persistently off but the plan turns it on for this broadcast.
+	muted := sharedTargetCfg(mutedID, k1, plat, 0)
+	forced := sharedTargetCfg(forcedID, k1, plat, 0)
+	forced.BindingDisabled = true
+	load := func() []RelayTargetConfig { return []RelayTargetConfig{muted, forced} }
+
+	if mgr.HasSession(k1) {
+		t.Fatal("HasSession true before any StartStream")
+	}
+	s1, _ := hub.Register(pub, func() {})
+	started := mgr.StartStreamWithPlan(s1, load, map[int64]bool{mutedID: false, forcedID: true})
+	if !started {
+		t.Fatal("StartStreamWithPlan returned false for a fresh stream")
+	}
+	if !mgr.HasSession(k1) {
+		t.Fatal("HasSession false after StartStreamWithPlan")
+	}
+	if v, ok := mgr.LiveOverride(k1, mutedID); !ok || v {
+		t.Fatalf("muted override = (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := mgr.LiveOverride(k1, forcedID); !ok || !v {
+		t.Fatalf("forced override = (%v, %v), want (true, true)", v, ok)
+	}
+	// Only the forced target ever publishes; the muted target must not connect
+	// even briefly (the plan is merged before the first election).
+	waitFor(t, 3*time.Second, "forced target connected", func() bool {
+		return snapshotState(mgr, k1, forcedID) == RelayStateConnected && mgr.ActiveStreamKey(forcedID) == k1
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish for the forced target")
+	time.Sleep(200 * time.Millisecond)
+	if got := snapshotState(mgr, k1, mutedID); got != "" {
+		t.Fatalf("muted target snapshot = %q, want none", got)
+	}
+	if got := mgr.ActiveStreamKey(mutedID); got != 0 {
+		t.Fatalf("muted target active key = %d, want 0", got)
+	}
+	expectNoPublish(t, plat, 250*time.Millisecond)
+
+	// A second StartStream call for the same live stream is a no-op and reports
+	// false so the caller does not treat the plan as consumed again.
+	if mgr.StartStreamWithPlan(s1, load, map[int64]bool{forcedID: false}) {
+		t.Fatal("StartStreamWithPlan on existing session returned true")
+	}
+	if v, ok := mgr.LiveOverride(k1, forcedID); !ok || !v {
+		t.Fatalf("existing session override mutated by second StartStreamWithPlan: (%v, %v)", v, ok)
+	}
+
+	// A stale stream (already replaced in the hub) is rejected and reports false.
+	stale, _ := hub.Register(PublishInfo{StreamKeyID: 302, UserID: 1, Username: "u", App: "live", StreamKey: "key-stale", Title: "Stale"}, func() {})
+	current, _ := hub.Register(PublishInfo{StreamKeyID: 302, UserID: 1, Username: "u", App: "live", StreamKey: "key-stale", Title: "Stale"}, func() {})
+	if mgr.StartStreamWithPlan(stale, nil, nil) {
+		t.Fatal("StartStreamWithPlan installed a stale stream")
+	}
+	if mgr.HasSession(302) {
+		t.Fatal("HasSession true for the rejected stale stream")
+	}
+	mgr.StopStream(s1)
+	waitFor(t, 2*time.Second, "session cleared after StopStream", func() bool { return !mgr.HasSession(k1) })
+	_ = current
+
+	// Replacement ordering: the teardown-first stash carries a live override
+	// over and it wins over the plan for the same target.
+	const carriedID, plannedID, k3 int64 = 73, 74, 303
+	pub3 := PublishInfo{StreamKeyID: k3, UserID: 1, Username: "u", App: "live", StreamKey: "key-three", Title: "Three"}
+	offCfg := sharedTargetCfg(carriedID, k3, plat, 0)
+	offCfg.BindingDisabled = true
+	onCfg := sharedTargetCfg(plannedID, k3, plat, 0)
+	r1, _ := hub.Register(pub3, func() {})
+	if !mgr.StartStreamWithPlan(r1, func() []RelayTargetConfig { return []RelayTargetConfig{offCfg} }, nil) {
+		t.Fatal("StartStreamWithPlan r1 returned false")
+	}
+	if !mgr.SetLiveOverrides(k3, map[int64]*bool{carriedID: boolPtr(true)}) {
+		t.Fatal("SetLiveOverrides returned false")
+	}
+	// SetLiveOverrides only updates the map; the caller follows with a sync
+	// (the API handler does this via syncRelaysForKeys).
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k3: {offCfg}})
+	waitFor(t, 3*time.Second, "r1 connected through live override", func() bool {
+		return snapshotState(mgr, k3, carriedID) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from r1")
+	r2, replaced3 := hub.Register(pub3, func() {})
+	if replaced3 != r1 {
+		t.Fatalf("Register replacement replaced %p, want %p", replaced3, r1)
+	}
+	mgr.StopStream(r1)
+	// Even if a plan says the carried target is off, the carried live override
+	// from the same broadcast wins.
+	if !mgr.StartStreamWithPlan(r2, func() []RelayTargetConfig { return []RelayTargetConfig{offCfg, onCfg} }, map[int64]bool{carriedID: false, plannedID: true}) {
+		t.Fatal("StartStreamWithPlan r2 returned false")
+	}
+	if v, ok := mgr.LiveOverride(k3, carriedID); !ok || !v {
+		t.Fatalf("carried override after replacement = (%v, %v), want (true, true)", v, ok)
+	}
+	if v, ok := mgr.LiveOverride(k3, plannedID); !ok || !v {
+		t.Fatalf("plan override on replacement = (%v, %v), want (true, true)", v, ok)
+	}
+	mgr.StopStream(r2)
+	hub.KickAll()
+}
+
+func TestSetLiveOverridesAndHasSession(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const t1, t2, t3, k1, k2 int64 = 81, 82, 83, 311, 312
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-one", Title: "One"}
+	s1, _ := hub.Register(pub, func() {})
+	load := func() []RelayTargetConfig {
+		a := sharedTargetCfg(t1, k1, plat, 0)
+		b := sharedTargetCfg(t2, k1, plat, 0)
+		b.BindingDisabled = true
+		return []RelayTargetConfig{a, b}
+	}
+	mgr.StartStream(s1, load)
+	waitFor(t, 3*time.Second, "t1 connected", func() bool { return snapshotState(mgr, k1, t1) == RelayStateConnected })
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t1")
+
+	// Batch set: one target muted, one target forced on (hot switch), in one
+	// call and without reconciling by itself until the caller syncs.
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(false), t2: boolPtr(true)}) {
+		t.Fatal("SetLiveOverrides returned false for bound targets")
+	}
+	if v, ok := mgr.LiveOverride(k1, t1); !ok || v {
+		t.Fatalf("LiveOverride(t1) = (%v, %v), want (false, true)", v, ok)
+	}
+	if v, ok := mgr.LiveOverride(k1, t2); !ok || !v {
+		t.Fatalf("LiveOverride(t2) = (%v, %v), want (true, true)", v, ok)
+	}
+	// SetLiveOverrides does not reconcile on its own (the handler follows with
+	// one batch sync); the previous worker keeps running until then.
+	time.Sleep(150 * time.Millisecond)
+	if got := snapshotState(mgr, k1, t1); got != RelayStateConnected {
+		t.Fatalf("t1 state before sync = %q, want connected (no reconcile in SetLiveOverrides)", got)
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 stopped and t2 connected after sync", func() bool {
+		return snapshotState(mgr, k1, t1) == "" && snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2")
+	expectNoPublish(t, plat, 200*time.Millisecond)
+
+	// Clearing overrides with nil restores the persistent switches after sync.
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: nil, t2: nil}) {
+		t.Fatal("SetLiveOverrides clear returned false")
+	}
+	if ov := mgr.LiveOverrides(k1); len(ov) != 0 {
+		t.Fatalf("LiveOverrides after clear = %v, want empty", ov)
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 back on default, t2 off by default", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == ""
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t1 after clear")
+
+	// Unknown target rejects the whole batch without partial application.
+	if mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(false), t3: boolPtr(true)}) {
+		t.Fatal("SetLiveOverrides accepted an unbound target")
+	}
+	if v, ok := mgr.LiveOverride(k1, t1); ok && !v {
+		t.Fatalf("partial SetLiveOverrides applied to t1: (%v, %v)", v, ok)
+	}
+	if _, ok := mgr.LiveOverride(k1, t3); ok {
+		t.Fatal("unbound target override stored")
+	}
+	// Offline key rejected.
+	if mgr.SetLiveOverrides(k2, map[int64]*bool{t1: boolPtr(true)}) {
+		t.Fatal("SetLiveOverrides succeeded for an offline key")
+	}
+	if mgr.HasSession(k2) {
+		t.Fatal("HasSession true for an offline key")
+	}
+
+	mgr.StopStream(s1)
+	if mgr.HasSession(k1) {
+		t.Fatal("HasSession true after StopStream")
+	}
+	hub.KickAll()
+}

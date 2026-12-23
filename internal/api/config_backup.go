@@ -1114,14 +1114,26 @@ func (rt *Router) applyConfigImport(ctx context.Context, p *configImportPlan) er
 			continue
 		}
 		// Existing binding whose persistent per-key switch differs: update it
-		// and restore the previous value on rollback.
+		// and restore the previous value (and any scheduled plan row removed as
+		// redundant by the update) on rollback.
 		oldEnabled := p.snap.bindings[rid][kid]
+		planEnabled, hadPlan, err := rt.db.GetRelayPlanOverride(ctx, kid, rid)
+		if err != nil {
+			return fail(fmt.Errorf("snapshot relay plan: %w", err))
+		}
 		if err := rt.db.SetRelayBindingEnabled(ctx, rid, kid, desired); err != nil {
 			return fail(fmt.Errorf("update relay binding: %w", err))
 		}
 		updateRelayID, updateKeyID, restoreEnabled := rid, kid, oldEnabled
+		restorePlanEnabled, restoreHadPlan := planEnabled, hadPlan
 		undo = append(undo, func(rb context.Context) error {
-			return rt.db.SetRelayBindingEnabled(rb, updateRelayID, updateKeyID, restoreEnabled)
+			if err := rt.db.SetRelayBindingEnabled(rb, updateRelayID, updateKeyID, restoreEnabled); err != nil {
+				return err
+			}
+			if restoreHadPlan {
+				return rt.db.RestoreRelayPlanOverride(rb, updateKeyID, updateRelayID, restorePlanEnabled)
+			}
+			return nil
 		})
 		boundKeys[kid] = true
 	}

@@ -18,6 +18,7 @@
 - **單一平台不穩不拖累全局**：每個轉推目標各自使用非阻塞轉發與丟幀保護（佇列滿載時優先丟棄非關鍵影格），並搭配 GOP Cache（保存從關鍵影格起的影音資料，讓剛連上的預覽或重連後的平台能更快取得可解碼畫面）。目標斷線時會以指數退避（`1s → 2s → 4s → 8s → 10s`）自動重連。
 - **轉推錯誤分類與停損**：平台明確拒絕（串流碼錯誤、目標被封鎖或格式無效）等永久性錯誤會立刻停止重連並在介面標示原因；可重試錯誤才會退避重連，連續失敗達 `RELAY_MAX_RETRIES` 次後停止並標示「重試已達上限」，不會無止境地重試。
 - **直播中熱切換**：正在直播時也能直接開關目標、新增目標、套用到金鑰或強制重連，不必中斷 OBS 推流。
+- **開播前設定精靈（建立本次直播）**：在「活躍串流」或「轉推目標」頁開啟三步驟精靈——選推流金鑰 → 逐一勾選這次要推送到哪些平台（可一併勾「記住成預設」）→ 確認套用。直播中會立即熱套用成「僅本次直播」的臨時覆蓋；離線金鑰則排程到下一次開播，且只在該場生效、播完自動恢復預設。
 - **推流端斷線緩衝（Grace Period）**：OBS 因網路瞬斷而斷線時，預設保留推流工作階段與所有平台轉推連線 `10` 秒（`INGEST_GRACE_PERIOD_SEC`）；時限內重新推流會接回同一個工作階段並自動對齊時間戳，不會重連下游平台。超過時限才關閉轉推、觸發告警並清除一次性串流碼。
 - **本地 FLV 備份錄影（DVR，選配）**：設 `RECORD_ENABLED=true` 後，每把推流金鑰（可在「轉推目標」頁逐把開關）的直播會直接寫成一個 FLV 檔備份，不做轉碼、不增加顯著 CPU 負擔；獨立佇列與背景 goroutine 寫檔，磁碟慢或滿時只丟錄影封包、絕不卡住推流與轉推。
 
@@ -29,7 +30,7 @@
 **WebUI 與管理**
 
 - **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）、稽核紀錄（管理員）、告警通知（管理員）與帳號管理（管理員）。
-- **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；多把套用的金鑰同時開播時，同一個目標一次只會由一把金鑰推送（其餘顯示「候補待命」），可在 WebUI 指定「候選金鑰」並隨時熱切換；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。
+- **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；多把套用的金鑰同時開播時，同一個目標一次只會由一把金鑰推送（其餘顯示「候補待命」），可在 WebUI 指定「候選金鑰」並隨時熱切換；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。「建立本次直播」精靈把每把金鑰的永久預設與單場臨時覆蓋收在同一個流程裡，平常用這個即可。
 - **HTTP-FLV 即時預覽與即時統計**：透過 `mpegts.js` 直接在瀏覽器看直播畫面，並以 WebSocket 每秒更新頻寬、推流與各轉推目標狀態。
 - **Passkey 登入與權限區隔**：內建 JWT + HttpOnly Cookie、bcrypt 雜湊、Admin／User 角色管理，以及 Passkey（WebAuthn，用指紋、Face ID 或硬體金鑰免密碼登入）。推流金鑰可隨時重新生成（格式為 `sk_` 加 24 位小寫十六進位字元）。
 - **存取日誌與延遲統計（管理員）**：記錄最近的 API、靜態資源、HTTP-FLV 與 WebSocket 請求（記憶體保留最近 500 筆，重啟清空），並計算近 5 分鐘 API 延遲的 p50／p95／p99；推流金鑰與 `?token=` 會自動遮罩。
@@ -293,7 +294,9 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - 正在推送的金鑰結束（或目標被停用、串流碼被清除、金鑰取消套用、持久開關關閉、臨時開關關閉）時，會自動改由下一把符合條件的直播金鑰接手；接手的新連線一定等舊推送連線關閉後才建立。會影響多把直播金鑰的目標變更（停用／編輯／刪除／改綁定／換候選／匯入設定）會一次套用到所有相關金鑰後才重新選出推手，不會拿舊設定誤推。
 - 在「轉推目標」頁的目標卡片（或「活躍串流」頁的待命卡片）可選取候選金鑰：候選金鑰正在直播且有效時，**直播中切換會立即熱切換**（舊的推送連線關閉、新的連線建立），不會中斷 OBS 推流；候選金鑰雖在直播但有效開關為關閉時，要等開關打開才會接手。選取「自動」則清除候選設定，目前推送中的金鑰會維持到結束，之後再由最早開播者接手。
 - 候選金鑰被取消套用或刪除時，候選設定會自動清除；設定變更會記錄為 `relay.select_key` 稽核事件，設定匯出／匯入也會包含 `candidate_stream_key`。
-- **開關分三層**：① 目標卡片右上角是**全域總開關**（停用後所有套用的金鑰都不推）；② 「轉推目標」頁每把套用的金鑰各有自己的**持久開關**（存在資料庫，預設開啟；關閉只影響這把金鑰，其他金鑰照常，開播前就能先設好、下次開播沿用）；③ 直播中可在「活躍串流」卡片把某個目標**臨時開／關（僅本次直播）**，即時生效、可一鍵「恢復預設」，不影響其他金鑰或持久設定，該次直播結束（或取消套用該目標）後自動回到持久開關（同把金鑰重新推流接手時會保留）。全域總開關關閉時一律不推，臨時開關也不會繞過。切換會記錄為 `relay.binding_toggle`／`relay.live_toggle` 稽核事件。
+- **開關分成「全域 → 預設 → 本次」**：① 目標卡片的**全域總開關**是總閘（停用後所有套用的金鑰都不推，任何臨時開關都不能繞過）；② 每把套用的金鑰各有自己的**持久預設**（存在資料庫，預設開啟；關閉只影響這把金鑰，其他金鑰照常，下次開播沿用）；③ 每次直播可再有**臨時覆蓋**（與預設不同時才存在）：直播中設定會立即生效（`live_override`），可一鍵「恢復預設」，該場結束或取消套用後消失（同把金鑰重新推流接手時保留）；離線金鑰設定則**排程到下一次開播**（`pending_override`，存在 `stream_key_relay_plans`），開播時在第一次推手選舉前就套用、只作用於該場，開播後自動清除；若開播時剛好有同把金鑰接手帶過來的 live 覆蓋，會以 live 覆蓋為準。
+- **「建立本次直播」精靈**：「活躍串流」與「轉推目標」頁右上角都有入口：步驟 1 選推流金鑰（停用金鑰不可選）→ 步驟 2 對每個已套用目標直接切換「本次要推嗎？」，旁邊顯示目前預設開／關與是否已在本次覆蓋；與預設不同時才會出現「記住成預設」勾選（勾了就把持久預設改成這次的選擇，不再留臨時覆蓋）；全域停用的目標與他人管理的目標顯示唯讀且不會送出 → 步驟 3 確認摘要（直播中標示「立即套用」，離線金鑰標示「套用到下一次開播；結束後自動恢復預設」）後一次送出。若這次的選擇等於預設，會直接清除原本的臨時覆蓋／排程，而不是留下多餘的覆蓋狀態。
+- **介面上的三態控制**：「活躍串流」卡片對每個目標提供「跟隨預設／開啟／關閉」三態分段控制；「轉推目標」頁則把每把金鑰拆成「預設」開關與獨立的「本次直播」覆蓋區（含「恢復預設」），離線金鑰若有排程會顯示「下次直播：已排程臨時開啟／關閉」並可單獨「清除排程」。切換持久開關、live 覆蓋與本次直播設定分別記錄為 `relay.binding_toggle`／`relay.live_toggle`／`stream_key.broadcast_plan` 稽核事件（絕不包含串流碼）。
 - 等待一次性串流碼（`awaiting_secret`）的目標不會啟動任何推送，也不會進入候補狀態。
 
 </details>
@@ -334,7 +337,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 <details>
 <summary>稽核紀錄與設定匯出／匯入</summary>
 
-- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.binding_toggle`／`relay.live_toggle`／`relay.toggle`／`relay.restart`／`relay.select_key`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
+- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`／`stream_key.broadcast_plan`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.binding_toggle`／`relay.live_toggle`／`relay.toggle`／`relay.restart`／`relay.select_key`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
 - 只有管理員可查詢 `GET /api/v1/audit-logs`；篩選條件（`q`、`actor`、`action`、`target_type`、`result`）與 `limit`（1–200）／`offset` 分頁見 [`docs/API.md`](docs/API.md)。留存量由 `AUDIT_LOG_RETENTION_DAYS` 與 `AUDIT_LOG_MAX_ENTRIES` 控制，兩者皆為 `0` 時不自動清理。
 - Detail 只記錄白名單欄位（例如 `fields`、`kind`、`enabled`、`added`／`updated`／`skipped` 統計），`password`、`secret`、`token`、`stream_key`、`url`、`hash` 等敏感鍵與其值會被剝除；推流金鑰、轉推串流碼、Webhook URL／密鑰／Bot Token 與密碼雜湊不會出現在稽核紀錄、匯出檔或錯誤訊息中。
 - 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`relays.rtmp_url_userinfo`、`relays.rtmp_url_query`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示；`rtmp_url` 只輸出不含帳密的基準網址（若原本網址夾帶 userinfo／query token 會被剝除）。設定過候選金鑰的轉推目標會以 `candidate_stream_key`（擁有者＋app 名稱＋金鑰標題）一併匯出；每筆套用（binding）也會帶上自己的持久開關 `is_enabled`（舊備份沒有此欄位時：新綁定預設開啟、既有綁定維持原開關；匯入明確的 `is_enabled` 可更新既有套用的開關並即時套用，失敗會回滾）。

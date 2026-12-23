@@ -1,5 +1,5 @@
 import { api } from '../api';
-import type { Relay } from '../types';
+import type { BroadcastPlanResponse, BroadcastPlanTarget, Relay } from '../types';
 import { streamsStore } from './streams.svelte';
 
 class RelaysStore {
@@ -8,6 +8,7 @@ class RelaysStore {
   pendingCandidateIds = $state<Record<number, boolean>>({});
   pendingBindingIds = $state<Record<string, boolean>>({});
   pendingLiveOverrideIds = $state<Record<string, boolean>>({});
+  pendingBroadcastPlanIds = $state<Record<number, boolean>>({});
 
   private bindingKey(relayId: number, streamKeyId: number): string {
     return `${relayId}:${streamKeyId}`;
@@ -35,6 +36,10 @@ class RelaysStore {
 
   isSettingLiveOverride(streamKeyId: number, relayId: number): boolean {
     return Boolean(this.pendingLiveOverrideIds[this.liveOverrideKey(streamKeyId, relayId)]);
+  }
+
+  isSettingBroadcastPlan(streamKeyId: number): boolean {
+    return Boolean(this.pendingBroadcastPlanIds[streamKeyId]);
   }
 
   async toggle(id: number, enabled?: boolean): Promise<Relay> {
@@ -103,6 +108,24 @@ class RelaysStore {
       const next = { ...this.pendingLiveOverrideIds };
       delete next[key];
       this.pendingLiveOverrideIds = next;
+    }
+  }
+
+  async setBroadcastPlan(
+    streamKeyId: number,
+    targets: BroadcastPlanTarget[]
+  ): Promise<BroadcastPlanResponse> {
+    this.pendingBroadcastPlanIds = { ...this.pendingBroadcastPlanIds, [streamKeyId]: true };
+    try {
+      const res = await api.setBroadcastPlan(streamKeyId, targets);
+      if (res.live) {
+        streamsStore.updateStreamRelays(res.stream_key_id, res.relays);
+      }
+      return res;
+    } finally {
+      const next = { ...this.pendingBroadcastPlanIds };
+      delete next[streamKeyId];
+      this.pendingBroadcastPlanIds = next;
     }
   }
 

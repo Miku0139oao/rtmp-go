@@ -3,6 +3,8 @@ import type {
   AccessLogResponse,
   AuditLogQuery,
   AuditLogResponse,
+  BroadcastPlanResponse,
+  BroadcastPlanTarget,
   ConfigImportResult,
   CreateRelayInput,
   CreateStreamKeyInput,
@@ -259,6 +261,15 @@ export const api = {
     return request<{ relay: Relay }>(`/stream-keys/${streamKeyId}/relays/${relayId}/live`, {
       method: 'PUT',
       body: { enabled }
+    });
+  },
+  setBroadcastPlan(
+    streamKeyId: number,
+    targets: BroadcastPlanTarget[]
+  ): Promise<BroadcastPlanResponse> {
+    return request<BroadcastPlanResponse>(`/stream-keys/${streamKeyId}/broadcast-plan`, {
+      method: 'PUT',
+      body: { targets }
     });
   },
   listRelays(streamKeyId: number): Promise<{ relays: Relay[] }> {

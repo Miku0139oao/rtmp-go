@@ -472,3 +472,65 @@ func TestRelayLifecycleTrackMergesIntoPendingSnapshot(t *testing.T) {
 		t.Fatalf("original one-time secret after end = %q, want empty", orig.StreamSecret)
 	}
 }
+
+func TestRelayLifecycleAppliesAndConsumesBroadcastPlan(t *testing.T) {
+	ctx := context.Background()
+	lc, database, hub, keyID, target := newLifecycleTest(t)
+
+	schedule := func(enabled bool) {
+		t.Helper()
+		if _, err := database.ApplyRelayPlan(ctx, keyID, []db.RelayPlanEntry{{RelayID: target.ID, Enabled: enabled}}, false); err != nil {
+			t.Fatalf("ApplyRelayPlan: %v", err)
+		}
+	}
+	plans, err := database.ListRelayPlanOverrides(ctx, keyID)
+	if err != nil || len(plans) != 0 {
+		t.Fatalf("initial plans = %v err=%v", plans, err)
+	}
+
+	// First broadcast: the scheduled plan turns the target off for exactly this
+	// broadcast; the plan rows are consumed (cleared) as soon as it starts.
+	schedule(false)
+	s := registerTestStream(hub, keyID)
+	lc.onPublishStart(s)
+	if v, ok := lc.relays.LiveOverride(keyID, target.ID); !ok || v {
+		t.Fatalf("live override after planned start = (%v, %v), want (false, true)", v, ok)
+	}
+	if got := lc.relays.Snapshot(keyID); len(got) != 0 {
+		t.Fatalf("snapshot after planned-off start = %+v, want no workers", got)
+	}
+	plans, err = database.ListRelayPlanOverrides(ctx, keyID)
+	if err != nil || len(plans) != 0 {
+		t.Fatalf("plans after broadcast start = %v err=%v, want consumed", plans, err)
+	}
+
+	// Ending the broadcast clears the temporary override.
+	hub.Unregister(s)
+	lc.onPublishEnd(s)
+	if _, ok := lc.relays.LiveOverride(keyID, target.ID); ok {
+		t.Fatal("plan override survived the end of the broadcast")
+	}
+
+	// Second broadcast without a new plan follows the persistent default: the
+	// override is no longer carried from the first broadcast.
+	s2 := registerTestStream(hub, keyID)
+	lc.onPublishStart(s2)
+	if _, ok := lc.relays.LiveOverride(keyID, target.ID); ok {
+		t.Fatal("override from the previous broadcast applied to the next one")
+	}
+	hub.Unregister(s2)
+	lc.onPublishEnd(s2)
+
+	// A fresh plan is picked up again and consumed on the following broadcast.
+	schedule(false)
+	s3 := registerTestStream(hub, keyID)
+	lc.onPublishStart(s3)
+	if v, ok := lc.relays.LiveOverride(keyID, target.ID); !ok || v {
+		t.Fatalf("live override after second planned start = (%v, %v), want (false, true)", v, ok)
+	}
+	if plans, _ := database.ListRelayPlanOverrides(ctx, keyID); len(plans) != 0 {
+		t.Fatalf("plans after second planned start = %v, want consumed", plans)
+	}
+	hub.Unregister(s3)
+	lc.onPublishEnd(s3)
+}
