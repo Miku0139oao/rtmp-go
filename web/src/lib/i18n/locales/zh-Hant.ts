@@ -714,6 +714,30 @@ export const zhHant = {
   'wizard.toastAppliedOffline_one': '已儲存下次開播設定（{count} 個平台）',
   'wizard.toastAppliedOffline_other': '已儲存下次開播設定（{count} 個平台）',
 
+  // Broadcast Plan Cancellation & Scheduled Setups
+  'plan.cancelButton': '取消本次直播設定',
+  'plan.cancelling': '取消中…',
+  'plan.cancelFailed': '取消本次直播設定失敗',
+  'plan.cancelForKeyAria': '取消「{key}」的本次直播設定',
+  'plan.toastCancelled': '已取消本次直播設定（清除 {cleared} 個臨時覆蓋、還原 {restored} 個預設）',
+  'plan.toastCancelAction': '取消本次直播設定',
+  'plan.scheduledHeading': '已排程的下次直播設定',
+  'plan.scheduledDesc': '這些離線金鑰已排程下次開播的臨時覆蓋或預設變更，可在此一鍵取消。',
+  'plan.scheduledLoadError': '無法載入已排程的下次直播設定',
+  'plan.scheduledRelaysLoading': '正在載入排程平台…',
+  'plan.scheduledRelaysError': '無法載入平台明細',
+  'plan.summaryLabel': '本次直播設定',
+  'plan.summaryOverrides_one': '{count} 個臨時覆蓋',
+  'plan.summaryOverrides_other': '{count} 個臨時覆蓋',
+  'plan.summaryDefaults_one': '{count} 個預設變更',
+  'plan.summaryDefaults_other': '{count} 個預設變更',
+  'plan.summaryCountsSeparator': ' · ',
+  'plan.hasExistingBadge': '已有本次直播設定',
+  'plan.hasExistingTooltip': '下次開播覆蓋：{pending} · 本次直播覆蓋：{live} · 可還原預設：{defaults}',
+  'plan.existingStrip': '此金鑰已有本次直播設定；取消後會清除所有臨時覆蓋，並還原尚未手動變更過的預設。',
+  'plan.revertibleNote_one': '另有 {count} 個預設變更',
+  'plan.revertibleNote_other': '另有 {count} 個預設變更',
+
   // Security (Passkeys)
   'security.title': '帳號安全',
   'security.subtitle':

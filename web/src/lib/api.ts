@@ -3,6 +3,7 @@ import type {
   AccessLogResponse,
   AuditLogQuery,
   AuditLogResponse,
+  BroadcastPlanCancelResponse,
   BroadcastPlanResponse,
   BroadcastPlanTarget,
   ConfigImportResult,
@@ -270,6 +271,11 @@ export const api = {
     return request<BroadcastPlanResponse>(`/stream-keys/${streamKeyId}/broadcast-plan`, {
       method: 'PUT',
       body: { targets }
+    });
+  },
+  cancelBroadcastPlan(streamKeyId: number): Promise<BroadcastPlanCancelResponse> {
+    return request<BroadcastPlanCancelResponse>(`/stream-keys/${streamKeyId}/broadcast-plan`, {
+      method: 'DELETE'
     });
   },
   listRelays(streamKeyId: number): Promise<{ relays: Relay[] }> {

@@ -1,5 +1,10 @@
 import { api } from '../api';
-import type { BroadcastPlanResponse, BroadcastPlanTarget, Relay } from '../types';
+import type {
+  BroadcastPlanCancelResponse,
+  BroadcastPlanResponse,
+  BroadcastPlanTarget,
+  Relay
+} from '../types';
 import { streamsStore } from './streams.svelte';
 
 class RelaysStore {
@@ -9,6 +14,12 @@ class RelaysStore {
   pendingBindingIds = $state<Record<string, boolean>>({});
   pendingLiveOverrideIds = $state<Record<string, boolean>>({});
   pendingBroadcastPlanIds = $state<Record<number, boolean>>({});
+  pendingCancelPlanIds = $state<Record<number, boolean>>({});
+  // Incremented whenever a broadcast setup is applied or cancelled anywhere in
+  // the app, so pages with their own copy of stream keys / per-key relays
+  // (Active Streams, Relay Targets) can reload even when the action came from
+  // a toast or wizard whose own page has since been unmounted.
+  planVersion = $state(0);
 
   private bindingKey(relayId: number, streamKeyId: number): string {
     return `${relayId}:${streamKeyId}`;
@@ -40,6 +51,10 @@ class RelaysStore {
 
   isSettingBroadcastPlan(streamKeyId: number): boolean {
     return Boolean(this.pendingBroadcastPlanIds[streamKeyId]);
+  }
+
+  isCancellingPlan(streamKeyId: number): boolean {
+    return Boolean(this.pendingCancelPlanIds[streamKeyId]);
   }
 
   async toggle(id: number, enabled?: boolean): Promise<Relay> {
@@ -118,6 +133,7 @@ class RelaysStore {
     this.pendingBroadcastPlanIds = { ...this.pendingBroadcastPlanIds, [streamKeyId]: true };
     try {
       const res = await api.setBroadcastPlan(streamKeyId, targets);
+      this.planVersion++;
       if (res.live) {
         streamsStore.updateStreamRelays(res.stream_key_id, res.relays);
       }
@@ -126,6 +142,22 @@ class RelaysStore {
       const next = { ...this.pendingBroadcastPlanIds };
       delete next[streamKeyId];
       this.pendingBroadcastPlanIds = next;
+    }
+  }
+
+  async cancelBroadcastPlan(streamKeyId: number): Promise<BroadcastPlanCancelResponse> {
+    this.pendingCancelPlanIds = { ...this.pendingCancelPlanIds, [streamKeyId]: true };
+    try {
+      const res = await api.cancelBroadcastPlan(streamKeyId);
+      this.planVersion++;
+      if (res.live) {
+        streamsStore.updateStreamRelays(res.stream_key_id, res.relays);
+      }
+      return res;
+    } finally {
+      const next = { ...this.pendingCancelPlanIds };
+      delete next[streamKeyId];
+      this.pendingCancelPlanIds = next;
     }
   }
 

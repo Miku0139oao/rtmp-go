@@ -1400,6 +1400,91 @@ func (rt *Router) handleApplyBroadcastPlan(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// handleCancelBroadcastPlan serves DELETE /api/v1/stream-keys/{id}/broadcast-plan:
+// it cancels the stream key's broadcast setup in one action. Every scheduled
+// next-broadcast override and every live override of the current broadcast is
+// removed, and persistent per-key defaults changed by an earlier broadcast-plan
+// apply (remember_default) are restored while they are still unchanged. The
+// target's global master switch, bindings, secrets and other keys are never
+// touched. Idempotent: succeeds with zero counts when nothing is set.
+func (rt *Router) handleCancelBroadcastPlan(w http.ResponseWriter, r *http.Request) {
+	caller := auth.UserFromContext(r.Context())
+	keyID, ok := parseIDParam(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid stream key id")
+		return
+	}
+	rt.relayMu.Lock()
+	defer rt.relayMu.Unlock()
+	if _, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID); status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	// Serialise with the ingest lifecycle: its publish-start plan consumption
+	// and teardown also run under this key's stripe, so a plan cannot be
+	// half-consumed while it is being cancelled.
+	unlock := rt.lockStreamKey(keyID)
+	defer unlock()
+	key, status, msg := rt.loadStreamKeyOwned(r.Context(), caller, keyID)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	res, err := rt.db.CancelRelayPlan(r.Context(), keyID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to cancel broadcast plan")
+		return
+	}
+	cleared := res.OverridesCleared
+	if n, _ := rt.relays.ClearLiveOverrides(keyID); n > 0 {
+		cleared += n
+	}
+	// Only reconcile against a broadcast the hub still holds. A relay session
+	// that is still attached after its stream left the hub (kick, disconnect,
+	// replacement publish teardown) is being torn down by onPublishEnd; syncing
+	// it would start workers for an ended broadcast or let that dying session
+	// preempt another live key sharing the target, and its teardown re-elects
+	// immediately anyway. Scheduled plan rows consumed at publish start already
+	// bind to a starting broadcast whose stream is registered in the hub.
+	liveInHub := rt.hub.FindByStreamKeyID(keyID) != nil
+	if liveInHub {
+		// One election pass so every target whose effective switch changed
+		// (through a cleared override or a restored default) stops, starts or
+		// promotes together without duplicate publishes.
+		rt.syncRelaysForKeys([]int64{keyID})
+	}
+	// Same liveness rule as the apply endpoint: a broadcast that is starting
+	// (hub stream registered, relay session not installed yet) counts as
+	// offline and its stale plan rows are gone for good; a broadcast that is
+	// ending has already lost its session's overrides with the session.
+	live := liveInHub && rt.relays.HasSession(keyID)
+	auditSetTarget(r, key.ID, key.Title)
+	auditSetDetail(r, map[string]any{
+		"live":              live,
+		"overrides_cleared": cleared,
+		"defaults_restored": res.DefaultsRestored,
+	})
+	// Report runtime state only for a live session; a dying session's workers
+	// must not appear as this key's relay state when live is false.
+	var runtimes []rtmp.RelayRuntime
+	if live {
+		runtimes = rt.relays.Snapshot(keyID)
+	}
+	ctx := context.WithoutCancel(r.Context())
+	views, err := rt.relayViewsForKeyCtx(ctx, keyID, live, runtimes)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "failed to load relays")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stream_key_id":     keyID,
+		"live":              live,
+		"overrides_cleared": cleared,
+		"defaults_restored": res.DefaultsRestored,
+		"relays":            views,
+	})
+}
+
 func (rt *Router) handleRestartRelay(w http.ResponseWriter, r *http.Request) {
 	caller := auth.UserFromContext(r.Context())
 	id, ok := parseIDParam(r)

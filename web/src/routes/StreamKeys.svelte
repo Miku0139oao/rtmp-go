@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { api, ApiError } from '../lib/api';
   import BroadcastWizard from '../lib/components/BroadcastWizard.svelte';
   import Card from '../lib/components/Card.svelte';
@@ -35,6 +35,7 @@
     getRelayErrorClassBadge,
     getRelayStateMeta,
     type BroadcastPlanResponse,
+    type BroadcastPlanSummary,
     type Platform,
     type Relay,
     type RelayState,
@@ -185,6 +186,27 @@
 
   function formatKeyLabel(item: StreamKey): string {
     return item.title || maskSecret(item.stream_key);
+  }
+
+  function getPlanSummary(item: StreamKey): BroadcastPlanSummary {
+    return (
+      item.broadcast_plan ?? {
+        pending_overrides: 0,
+        live_overrides: 0,
+        revertible_defaults: 0
+      }
+    );
+  }
+
+  function formatSetupSummaryCounts(overrides: number, defaults: number): string {
+    const parts: string[] = [];
+    if (overrides > 0) {
+      parts.push(tPlural(overrides, 'plan.summaryOverrides_one', 'plan.summaryOverrides_other'));
+    }
+    if (defaults > 0) {
+      parts.push(tPlural(defaults, 'plan.summaryDefaults_one', 'plan.summaryDefaults_other'));
+    }
+    return parts.join(t('plan.summaryCountsSeparator'));
   }
 
   function visibleBoundKeys(relay: Relay): StreamKey[] {
@@ -720,6 +742,19 @@
     nowMs = statsStore.serverNowMs;
   });
 
+  // Apply or cancel broadcast setups from anywhere in the app (including the
+  // wizard's global toast when it outlives the page that opened the wizard):
+  // reload keys and relays so the setup strips and counts stay current.
+  let seenPlanVersion = relaysStore.planVersion;
+  $effect(() => {
+    const version = relaysStore.planVersion;
+    if (version === seenPlanVersion) return;
+    seenPlanVersion = version;
+    untrack(() => {
+      void refreshAll();
+    });
+  });
+
   // When any live stream ends or restarts with a new stream id, reload relays
   // and keys so server-side state changes (e.g. a one-time stream's secret
   // clearing back to awaiting_secret) appear automatically without reading
@@ -1029,7 +1064,39 @@
 
   function handleWizardApplied(res: BroadcastPlanResponse) {
     perKeyRelays = { ...perKeyRelays, [res.stream_key_id]: res.relays };
-    void refreshAll();
+  }
+
+  async function handleCancelPlanForKey(item: StreamKey) {
+    if (relaysStore.isCancellingPlan(item.id)) return;
+    try {
+      const res = await relaysStore.cancelBroadcastPlan(item.id);
+      perKeyRelays = { ...perKeyRelays, [res.stream_key_id]: res.relays };
+      keys = keys.map((k) =>
+        k.id === item.id
+          ? {
+              ...k,
+              broadcast_plan: {
+                pending_overrides: 0,
+                live_overrides: 0,
+                revertible_defaults: 0
+              }
+            }
+          : k
+      );
+      toast.success(
+        t('plan.toastCancelled', {
+          cleared: res.overrides_cleared,
+          restored: res.defaults_restored
+        })
+      );
+      await refreshAll();
+      // The strip (and its cancel button) is gone now: keep focus inside the
+      // key card instead of letting it fall back to <body>.
+      await tick();
+      document.querySelector<HTMLElement>(`[data-key-card="${item.id}"]`)?.focus();
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+    }
   }
 
   async function handleRestartRelay(relay: Relay) {
@@ -2357,10 +2424,29 @@
           {const toggling = $derived(Boolean(keyTogglePendingIds[item.id]))}
           {const obsServer = $derived(getPreferredObsServer(item.app_name))}
           {const appliedRelays = $derived(relaysByKeyId.get(item.id) ?? [])}
+          {const planSummary = $derived(getPlanSummary(item))}
+          {const keyPlanRelays = $derived(
+            isLive ? (liveStreamByKeyId.get(item.id)?.relays ?? []) : (perKeyRelays[item.id] ?? [])
+          )}
+          {const keyOverrideCount = $derived(
+            keyPlanRelays.filter(
+              (r) => typeof r.live_override === 'boolean' || typeof r.pending_override === 'boolean'
+            ).length
+          )}
+          {const planOverridesCount = $derived(
+            Math.max(planSummary.pending_overrides + planSummary.live_overrides, keyOverrideCount)
+          )}
+          {const planDefaultsCount = $derived(planSummary.revertible_defaults)}
+          {const hasPlanSetup = $derived(planOverridesCount > 0 || planDefaultsCount > 0)}
+          {const cancellingPlan = $derived(relaysStore.isCancellingPlan(item.id))}
 
           <Card padding="p-5" class="flex min-w-0 flex-col gap-3.5">
             <!-- Header -->
-            <div class="flex items-start justify-between gap-3">
+            <div
+              tabindex="-1"
+              data-key-card={item.id}
+              class="flex items-start justify-between gap-3 focus:outline-none"
+            >
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <h3 class="truncate text-sm font-semibold text-zinc-50">
@@ -2580,6 +2666,29 @@
                 </div>
               {/if}
             </div>
+
+            <!-- Broadcast Setup Summary Strip -->
+            {#if hasPlanSetup}
+              <div class="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-amber-100">
+                  <span class="font-medium text-amber-200">{t('plan.summaryLabel')}</span>
+                  <span class="text-amber-300/60" aria-hidden="true">·</span>
+                  <span class="text-amber-100/90">
+                    {formatSetupSummaryCounts(planOverridesCount, planDefaultsCount)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={cancellingPlan}
+                  aria-label={t('plan.cancelForKeyAria', { key: formatKeyLabel(item) })}
+                  onclick={() => handleCancelPlanForKey(item)}
+                  class="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:border-amber-300/55 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:min-h-[40px] max-sm:w-full"
+                >
+                  <Icon name={cancellingPlan ? 'spinner' : 'close'} size={13} />
+                  <span>{cancellingPlan ? t('plan.cancelling') : t('plan.cancelButton')}</span>
+                </button>
+              </div>
+            {/if}
 
             <!-- Footer Actions -->
             <div class="mt-auto flex flex-wrap items-center justify-end gap-1.5 border-t border-white/6 pt-2.5 text-xs">
@@ -3425,4 +3534,7 @@
   open={wizardOpen}
   onclose={() => (wizardOpen = false)}
   onapplied={handleWizardApplied}
+  onchanged={() => {
+    void refreshAll();
+  }}
 />

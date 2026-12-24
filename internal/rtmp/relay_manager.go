@@ -483,9 +483,42 @@ func (m *RelayManager) SetLiveOverrides(streamKeyID int64, overrides map[int64]*
 	return true
 }
 
+// ClearLiveOverrides removes every temporary per-broadcast relay switch of
+// streamKeyID's live session and any switches parked for a replacement publish
+// of the same key, returning how many were cleared. It does not reconcile; the
+// caller follows with a batch sync so every affected target is re-elected once
+// against the restored persistent switches. The boolean reports whether a live
+// relay session existed (false when the key is offline or its session stopped).
+func (m *RelayManager) ClearLiveOverrides(streamKeyID int64) (int, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cleared := 0
+	if parked, has := m.pendingOverrides[streamKeyID]; has {
+		cleared += len(parked.overrides)
+		delete(m.pendingOverrides, streamKeyID)
+	}
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return cleared, false
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.stopped {
+		return cleared, false
+	}
+	cleared += len(sess.overrides)
+	clear(sess.overrides)
+	return cleared, true
+}
+
 // LiveOverrides returns a copy of the temporary per-broadcast relay switches
 // of streamKeyID's live session (target id -> forced enabled). It returns nil
-// when the stream key has no live relay session.
+// when the stream key has no live relay session. Between the teardown of a
+// replaced broadcast's session and the replacement's StartStream the switches
+// are parked; while a replacement stream is registered in the hub and the
+// reclaim window is still open they are reported too, so summaries and per-key
+// views agree with what the replacement will adopt (and with
+// ClearLiveOverrides).
 func (m *RelayManager) LiveOverrides(streamKeyID int64) map[int64]bool {
 	// Read the map while still holding m.mu so the lookup cannot straddle a
 	// StartStream replacement that swaps the session and clears the old map.
@@ -493,7 +526,18 @@ func (m *RelayManager) LiveOverrides(streamKeyID int64) map[int64]bool {
 	defer m.mu.Unlock()
 	sess := m.sessions[streamKeyID]
 	if sess == nil {
-		return nil
+		pending, ok := m.pendingOverrides[streamKeyID]
+		if !ok || len(pending.overrides) == 0 || time.Since(pending.at) > m.reclaimWindow {
+			return nil
+		}
+		if m.hub == nil || m.hub.FindByStreamKeyID(streamKeyID) == nil {
+			return nil
+		}
+		out := make(map[int64]bool, len(pending.overrides))
+		for id, v := range pending.overrides {
+			out[id] = v
+		}
+		return out
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()

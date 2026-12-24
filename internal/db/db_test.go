@@ -1689,3 +1689,308 @@ func TestRelayPlanOverrideSnapshotRestore(t *testing.T) {
 		t.Fatal("plan override leaked into another key")
 	}
 }
+
+func TestCancelRelayPlanLifecycle(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k1, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-cancel-1", "One", true, false)
+	k2, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-cancel-2", "Two", true, false)
+	r1, err := d.CreateRelayTarget(ctx, &RelayTarget{UserID: u.ID, Platform: "youtube", Name: "One", RTMPURL: "rtmp://a.rtmp.youtube.com/live2", StreamSecret: "s1", IsEnabled: true})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget r1: %v", err)
+	}
+	r2, err := d.CreateRelayTarget(ctx, &RelayTarget{UserID: u.ID, Platform: "twitch", Name: "Two", RTMPURL: "rtmp://live.twitch.tv/app", StreamSecret: "s2", IsEnabled: true})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget r2: %v", err)
+	}
+	for _, pair := range [][2]int64{{k1.ID, r1.ID}, {k1.ID, r2.ID}, {k2.ID, r2.ID}} {
+		if err := d.BindRelayToStreamKey(ctx, pair[0], pair[1]); err != nil {
+			t.Fatalf("bind %v: %v", pair, err)
+		}
+	}
+	bindingEnabled := func(keyID, relayID int64) bool {
+		t.Helper()
+		bindings, err := d.ListRelayBindingsByRelay(ctx, relayID)
+		if err != nil {
+			t.Fatalf("ListRelayBindingsByRelay %d: %v", relayID, err)
+		}
+		for _, b := range bindings {
+			if b.StreamKeyID == keyID {
+				return b.IsEnabled
+			}
+		}
+		t.Fatalf("binding %d->%d not found", keyID, relayID)
+		return false
+	}
+	counts := func(keyID int64) RelayPlanCounts {
+		t.Helper()
+		m, err := d.ListRelayPlanCounts(ctx)
+		if err != nil {
+			t.Fatalf("ListRelayPlanCounts: %v", err)
+		}
+		return m[keyID]
+	}
+
+	// Nothing to cancel yet: idempotent zeros.
+	if res, err := d.CancelRelayPlan(ctx, k1.ID); err != nil || res.OverridesCleared != 0 || res.DefaultsRestored != 0 {
+		t.Fatalf("empty cancel = %+v err=%v", res, err)
+	}
+
+	// r1: temporary off against a default-on binding. r2: remembered on against
+	// a default-off binding (flips the persistent default, no override).
+	if err := d.SetRelayBindingEnabled(ctx, r2.ID, k1.ID, false); err != nil {
+		t.Fatalf("SetRelayBindingEnabled r2 off: %v", err)
+	}
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{
+		{RelayID: r1.ID, Enabled: false},
+		{RelayID: r2.ID, Enabled: true, RememberDefault: true},
+	}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan: %v", err)
+	}
+	if !bindingEnabled(k1.ID, r2.ID) {
+		t.Fatal("remember_default did not flip r2 default on")
+	}
+	if c := counts(k1.ID); c.PendingOverrides != 1 || c.RevertibleDefaults != 1 {
+		t.Fatalf("counts after apply = %+v, want pending=1 revertible=1", c)
+	}
+	if c := counts(k2.ID); c.PendingOverrides != 0 || c.RevertibleDefaults != 0 {
+		t.Fatalf("k2 counts = %+v, want zero", c)
+	}
+
+	res, err := d.CancelRelayPlan(ctx, k1.ID)
+	if err != nil {
+		t.Fatalf("CancelRelayPlan: %v", err)
+	}
+	if res.OverridesCleared != 1 || res.DefaultsRestored != 1 {
+		t.Fatalf("cancel result = %+v, want cleared=1 restored=1", res)
+	}
+	if plans, _ := d.ListRelayPlanOverrides(ctx, k1.ID); len(plans) != 0 {
+		t.Fatalf("pending overrides after cancel = %v", plans)
+	}
+	if !bindingEnabled(k1.ID, r1.ID) {
+		t.Fatal("r1 default changed by cancel")
+	}
+	if bindingEnabled(k1.ID, r2.ID) {
+		t.Fatal("r2 default was not restored to off")
+	}
+	if c := counts(k1.ID); c.PendingOverrides != 0 || c.RevertibleDefaults != 0 {
+		t.Fatalf("counts after cancel = %+v, want zero", c)
+	}
+	if res, err := d.CancelRelayPlan(ctx, k1.ID); err != nil || res.OverridesCleared != 0 || res.DefaultsRestored != 0 {
+		t.Fatalf("second cancel = %+v err=%v, want zeros", res, err)
+	}
+
+	// An apply that does not change the default keeps an existing undo record:
+	// remember on flips r2 off->on; repeating the same choice leaves the record
+	// so cancel still restores off.
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: true, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan first flip: %v", err)
+	}
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: true, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan same default: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 1 {
+		t.Fatalf("revertible after repeated remember = %+v, want 1", c)
+	}
+	if res, err := d.CancelRelayPlan(ctx, k1.ID); err != nil || res.DefaultsRestored != 1 || bindingEnabled(k1.ID, r2.ID) {
+		t.Fatalf("cancel after repeated remember = %+v err=%v binding=%v", res, err, bindingEnabled(k1.ID, r2.ID))
+	}
+
+	// A later apply that changes the default again replaces the record (cancel
+	// reverts the last change only).
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: true, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan flip on: %v", err)
+	}
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: false, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan flip off: %v", err)
+	}
+	if bindingEnabled(k1.ID, r2.ID) {
+		t.Fatal("second flip did not set r2 default off")
+	}
+	if res, err := d.CancelRelayPlan(ctx, k1.ID); err != nil || res.DefaultsRestored != 1 || !bindingEnabled(k1.ID, r2.ID) {
+		t.Fatalf("cancel after second flip = %+v err=%v binding=%v, want restored on", res, err, bindingEnabled(k1.ID, r2.ID))
+	}
+
+	// A manual default change owns the default: the undo record is dropped and
+	// cancel leaves the manual value alone.
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: false, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan remember off: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 1 {
+		t.Fatalf("revertible before manual toggle = %+v, want 1", c)
+	}
+	// An idempotent PUT writing the value already stored is not a manual change:
+	// it must keep the undo record.
+	if err := d.SetRelayBindingEnabled(ctx, r2.ID, k1.ID, false); err != nil {
+		t.Fatalf("idempotent SetRelayBindingEnabled: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 1 {
+		t.Fatalf("revertible after idempotent PUT = %+v, want 1", c)
+	}
+	if err := d.SetRelayBindingEnabled(ctx, r2.ID, k1.ID, true); err != nil {
+		t.Fatalf("manual SetRelayBindingEnabled: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 0 {
+		t.Fatalf("revertible after manual toggle = %+v, want 0", c)
+	}
+	if res, err := d.CancelRelayPlan(ctx, k1.ID); err != nil || res.DefaultsRestored != 0 || !bindingEnabled(k1.ID, r2.ID) {
+		t.Fatalf("cancel after manual toggle = %+v err=%v binding=%v", res, err, bindingEnabled(k1.ID, r2.ID))
+	}
+
+	// A default changed outside SetRelayBindingEnabled (e.g. a raw update) no
+	// longer equals the applied value, so cancel must not overwrite it.
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: false, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan remember off again: %v", err)
+	}
+	if _, err := d.sql.Exec(`UPDATE stream_key_relays SET is_enabled = 1 WHERE stream_key_id = ? AND relay_target_id = ?`, k1.ID, r2.ID); err != nil {
+		t.Fatalf("raw default update: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 0 {
+		t.Fatalf("revertible after raw default change = %+v, want 0", c)
+	}
+	if res, err := d.CancelRelayPlan(ctx, k1.ID); err != nil || res.DefaultsRestored != 0 || !bindingEnabled(k1.ID, r2.ID) {
+		t.Fatalf("cancel after raw default change = %+v err=%v binding=%v", res, err, bindingEnabled(k1.ID, r2.ID))
+	}
+
+	// Unbinding cascades the undo record; cancel reports nothing to restore.
+	if _, err := d.ApplyRelayPlan(ctx, k1.ID, []RelayPlanEntry{{RelayID: r2.ID, Enabled: false, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan before unbind: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 1 {
+		t.Fatalf("revertible before unbind = %+v, want 1", c)
+	}
+	if err := d.UnbindRelayFromStreamKey(ctx, k1.ID, r2.ID); err != nil {
+		t.Fatalf("unbind: %v", err)
+	}
+	if c := counts(k1.ID); c.RevertibleDefaults != 0 {
+		t.Fatalf("revertible after unbind = %+v, want 0", c)
+	}
+	// k2's binding on r2 is unaffected.
+	if !bindingEnabled(k2.ID, r2.ID) {
+		t.Fatal("k2 default changed by k1 plan cancel lifecycle")
+	}
+}
+
+func TestMigrationV11ToV12RelayPlanUndo(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v11.db")
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	for i := 0; i < 11; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			t.Fatalf("apply v%d migration: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec(`PRAGMA user_version = 11`); err != nil {
+		t.Fatalf("set user_version: %v", err)
+	}
+	seed := `
+INSERT INTO users (id, username, password_hash, role, is_active) VALUES (1, 'admin', 'h', 'admin', 1);
+INSERT INTO stream_keys (id, user_id, app_name, stream_key, title, is_enabled, record_enabled) VALUES
+  (1, 1, 'live', 'sk_one', 'One', 1, 1);
+INSERT INTO relay_targets (id, user_id, platform, name, rtmp_url, stream_secret, is_enabled, is_one_time) VALUES
+  (10, 1, 'youtube', 'Shared', 'rtmp://a.rtmp.youtube.com/live2', 'sec', 1, 0);
+INSERT INTO stream_key_relays (stream_key_id, relay_target_id, is_enabled) VALUES (1, 10, 1);
+`
+	if _, err := raw.Exec(seed); err != nil {
+		t.Fatalf("seed v11 rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer d.Close()
+	var version int
+	if err := d.sql.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, len(migrations))
+	}
+	if _, err := d.ApplyRelayPlan(ctx, 1, []RelayPlanEntry{{RelayID: 10, Enabled: false, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan after migration: %v", err)
+	}
+	counts, err := d.ListRelayPlanCounts(ctx)
+	if err != nil || counts[1].RevertibleDefaults != 1 {
+		t.Fatalf("counts on migrated db = %+v err=%v, want revertible=1", counts, err)
+	}
+	res, err := d.CancelRelayPlan(ctx, 1)
+	if err != nil || res.DefaultsRestored != 1 {
+		t.Fatalf("CancelRelayPlan after migration = %+v err=%v, want restored=1", res, err)
+	}
+	bindings, err := d.ListRelayBindingsByRelay(ctx, 10)
+	if err != nil || len(bindings) != 1 || !bindings[0].IsEnabled {
+		t.Fatalf("bindings after cancel = %+v err=%v, want enabled", bindings, err)
+	}
+}
+
+func TestRelayPlanUndoSnapshotRestore(t *testing.T) {
+	ctx := context.Background()
+	d := openTest(t)
+	u, err := d.CreateUser(ctx, "alice", "hash", RoleUser)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	k, _ := d.CreateStreamKey(ctx, u.ID, "live", "key-undo-1", "Undo", true, false)
+	r, err := d.CreateRelayTarget(ctx, &RelayTarget{UserID: u.ID, Platform: "youtube", Name: "YT", RTMPURL: "rtmp://a.rtmp.youtube.com/live2", StreamSecret: "s", IsEnabled: true})
+	if err != nil {
+		t.Fatalf("CreateRelayTarget: %v", err)
+	}
+	if err := d.BindRelayToStreamKey(ctx, k.ID, r.ID); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	counts := func() RelayPlanCounts {
+		t.Helper()
+		m, err := d.ListRelayPlanCounts(ctx)
+		if err != nil {
+			t.Fatalf("ListRelayPlanCounts: %v", err)
+		}
+		return m[k.ID]
+	}
+	// Wizard applies remember_default on->off: undo record {prev:on,new:off}.
+	if _, err := d.ApplyRelayPlan(ctx, k.ID, []RelayPlanEntry{{RelayID: r.ID, Enabled: false, RememberDefault: true}}, false); err != nil {
+		t.Fatalf("ApplyRelayPlan: %v", err)
+	}
+	if c := counts(); c.RevertibleDefaults != 1 {
+		t.Fatalf("revertible after apply = %+v, want 1", c)
+	}
+	rec, ok, err := d.GetRelayPlanUndo(ctx, k.ID, r.ID)
+	if err != nil || !ok || !rec.PrevDefault || rec.NewDefault {
+		t.Fatalf("GetRelayPlanUndo = (%+v, %v, %v), want {prev:true,new:false}, true", rec, ok, err)
+	}
+	if _, ok, err := d.GetRelayPlanUndo(context.Background(), k.ID, 999999); err != nil || ok {
+		t.Fatalf("GetRelayPlanUndo missing binding = (%v, %v), want (false, nil)", ok, err)
+	}
+	// Manual change consumes the record; a rollback rebuilds it from the snapshot.
+	if err := d.SetRelayBindingEnabled(ctx, r.ID, k.ID, true); err != nil {
+		t.Fatalf("SetRelayBindingEnabled: %v", err)
+	}
+	if c := counts(); c.RevertibleDefaults != 0 {
+		t.Fatalf("revertible after manual change = %+v, want 0", c)
+	}
+	// Rollback sequence: put the binding value back to the applied value, then
+	// rebuild the consumed record; the default is revertible again.
+	if err := d.SetRelayBindingEnabled(ctx, r.ID, k.ID, false); err != nil {
+		t.Fatalf("SetRelayBindingEnabled restore default: %v", err)
+	}
+	if err := d.RestoreRelayPlanUndo(ctx, k.ID, r.ID, rec); err != nil {
+		t.Fatalf("RestoreRelayPlanUndo: %v", err)
+	}
+	if c := counts(); c.RevertibleDefaults != 1 {
+		t.Fatalf("revertible after restore = %+v, want 1", c)
+	}
+	res, err := d.CancelRelayPlan(ctx, k.ID)
+	if err != nil || res.DefaultsRestored != 1 {
+		t.Fatalf("CancelRelayPlan after restore = %+v err=%v, want restored=1", res, err)
+	}
+	bindings, err := d.ListRelayBindingsByRelay(ctx, r.ID)
+	if err != nil || len(bindings) != 1 || !bindings[0].IsEnabled {
+		t.Fatalf("binding after cancel = %+v err=%v, want enabled", bindings, err)
+	}
+}

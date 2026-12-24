@@ -228,6 +228,24 @@ CREATE TABLE stream_key_relay_plans (
     FOREIGN KEY (stream_key_id, relay_target_id) REFERENCES stream_key_relays(stream_key_id, relay_target_id) ON DELETE CASCADE
 );
 `,
+	// v12: revertible persistent defaults for broadcast setup cancellation. When
+	// a broadcast-plan apply changes a persistent per-key switch through
+	// remember_default, the previous and new values are recorded here so
+	// cancelling the setup (DELETE /stream-keys/{id}/broadcast-plan) can restore
+	// the previous default while it is still unchanged. A manual default change,
+	// a newer apply that changes the default again, or removing the binding (FK
+	// cascade) replaces or removes the record.
+	`
+CREATE TABLE stream_key_relay_plan_undo (
+    stream_key_id   INTEGER NOT NULL,
+    relay_target_id INTEGER NOT NULL,
+    prev_default    BOOLEAN NOT NULL,
+    new_default     BOOLEAN NOT NULL,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (stream_key_id, relay_target_id),
+    FOREIGN KEY (stream_key_id, relay_target_id) REFERENCES stream_key_relays(stream_key_id, relay_target_id) ON DELETE CASCADE
+);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

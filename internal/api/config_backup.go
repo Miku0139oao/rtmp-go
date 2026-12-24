@@ -1114,24 +1114,35 @@ func (rt *Router) applyConfigImport(ctx context.Context, p *configImportPlan) er
 			continue
 		}
 		// Existing binding whose persistent per-key switch differs: update it
-		// and restore the previous value (and any scheduled plan row removed as
-		// redundant by the update) on rollback.
+		// and restore the previous value (plus any scheduled plan row removed as
+		// redundant and any revertible-default record consumed by the update) on
+		// rollback.
 		oldEnabled := p.snap.bindings[rid][kid]
 		planEnabled, hadPlan, err := rt.db.GetRelayPlanOverride(ctx, kid, rid)
 		if err != nil {
 			return fail(fmt.Errorf("snapshot relay plan: %w", err))
+		}
+		undoRec, hadUndo, err := rt.db.GetRelayPlanUndo(ctx, kid, rid)
+		if err != nil {
+			return fail(fmt.Errorf("snapshot relay plan undo: %w", err))
 		}
 		if err := rt.db.SetRelayBindingEnabled(ctx, rid, kid, desired); err != nil {
 			return fail(fmt.Errorf("update relay binding: %w", err))
 		}
 		updateRelayID, updateKeyID, restoreEnabled := rid, kid, oldEnabled
 		restorePlanEnabled, restoreHadPlan := planEnabled, hadPlan
+		restoreUndoRec, restoreHadUndo := undoRec, hadUndo
 		undo = append(undo, func(rb context.Context) error {
 			if err := rt.db.SetRelayBindingEnabled(rb, updateRelayID, updateKeyID, restoreEnabled); err != nil {
 				return err
 			}
 			if restoreHadPlan {
-				return rt.db.RestoreRelayPlanOverride(rb, updateKeyID, updateRelayID, restorePlanEnabled)
+				if err := rt.db.RestoreRelayPlanOverride(rb, updateKeyID, updateRelayID, restorePlanEnabled); err != nil {
+					return err
+				}
+			}
+			if restoreHadUndo {
+				return rt.db.RestoreRelayPlanUndo(rb, updateKeyID, updateRelayID, restoreUndoRec)
 			}
 			return nil
 		})

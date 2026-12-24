@@ -450,29 +450,31 @@ func (d *DB) BindRelayToStreamKeyEnabled(ctx context.Context, streamKeyID, relay
 // SetRelayBindingEnabled flips the persistent per-key switch of an existing
 // binding. It returns ErrNotFound when the pair is not bound. A scheduled
 // next-broadcast override that now equals the new default is redundant and is
-// removed in the same transaction.
+// removed in the same transaction. When the stored value actually changes, a
+// revertible-default record of an earlier broadcast-plan apply is dropped too,
+// because a manual change owns the default from then on; an idempotent PUT that
+// writes the value already stored leaves the record intact.
 func (d *DB) SetRelayBindingEnabled(ctx context.Context, relayID, streamKeyID int64, enabled bool) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx,
-		`UPDATE stream_key_relays SET is_enabled = ? WHERE relay_target_id = ? AND stream_key_id = ?`,
-		enabled, relayID, streamKeyID)
+	var cur bool
+	err = tx.QueryRowContext(ctx,
+		`SELECT is_enabled FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`,
+		relayID, streamKeyID).Scan(&cur)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		// SQLite may report zero changed rows when the stored value already
-		// equals enabled; distinguish that from a missing binding.
-		var exists int
-		err = tx.QueryRowContext(ctx,
-			`SELECT 1 FROM stream_key_relays WHERE relay_target_id = ? AND stream_key_id = ?`, relayID, streamKeyID).Scan(&exists)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
+	changed := cur != enabled
+	if changed {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE stream_key_relays SET is_enabled = ? WHERE relay_target_id = ? AND stream_key_id = ?`,
+			enabled, relayID, streamKeyID); err != nil {
 			return err
 		}
 	}
@@ -480,6 +482,13 @@ func (d *DB) SetRelayBindingEnabled(ctx context.Context, relayID, streamKeyID in
 		`DELETE FROM stream_key_relay_plans WHERE relay_target_id = ? AND stream_key_id = ? AND is_enabled = ?`,
 		relayID, streamKeyID, enabled); err != nil {
 		return err
+	}
+	if changed {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM stream_key_relay_plan_undo WHERE stream_key_id = ? AND relay_target_id = ?`,
+			streamKeyID, relayID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -543,6 +552,44 @@ func (d *DB) RestoreRelayPlanOverride(ctx context.Context, streamKeyID, relayID 
 	return err
 }
 
+// RelayPlanUndoRecord is a persisted revertible-default record: the persistent
+// default was PrevDefault before a broadcast-plan apply set it to NewDefault.
+type RelayPlanUndoRecord struct {
+	PrevDefault bool
+	NewDefault  bool
+}
+
+// GetRelayPlanUndo returns the revertible-default record of one binding and
+// whether one exists. Config import uses it to snapshot the record before
+// SetRelayBindingEnabled consumes it so a rollback can restore it.
+func (d *DB) GetRelayPlanUndo(ctx context.Context, streamKeyID, relayID int64) (RelayPlanUndoRecord, bool, error) {
+	var rec RelayPlanUndoRecord
+	err := d.sql.QueryRowContext(ctx,
+		`SELECT prev_default, new_default FROM stream_key_relay_plan_undo WHERE stream_key_id = ? AND relay_target_id = ?`,
+		streamKeyID, relayID).Scan(&rec.PrevDefault, &rec.NewDefault)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RelayPlanUndoRecord{}, false, nil
+	}
+	if err != nil {
+		return RelayPlanUndoRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+// RestoreRelayPlanUndo writes a revertible-default record back (upsert) for a
+// binding. Config import rollback uses it to restore a record that
+// SetRelayBindingEnabled dropped while the import was being applied.
+func (d *DB) RestoreRelayPlanUndo(ctx context.Context, streamKeyID, relayID int64, rec RelayPlanUndoRecord) error {
+	_, err := d.sql.ExecContext(ctx,
+		`INSERT INTO stream_key_relay_plan_undo (stream_key_id, relay_target_id, prev_default, new_default, created_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(stream_key_id, relay_target_id) DO UPDATE SET
+		   prev_default = excluded.prev_default,
+		   new_default = excluded.new_default`,
+		streamKeyID, relayID, rec.PrevDefault, rec.NewDefault, now())
+	return err
+}
+
 // RelayPlanEntry is one requested per-target choice of the broadcast wizard.
 type RelayPlanEntry struct {
 	RelayID         int64
@@ -599,6 +646,23 @@ func (d *DB) ApplyRelayPlan(ctx context.Context, streamKeyID int64, entries []Re
 				newDefault, streamKeyID, e.RelayID); err != nil {
 				return nil, err
 			}
+			if newDefault != cur {
+				// Record the default change so cancelling the broadcast setup can
+				// restore the previous default while it is still unchanged. A later
+				// apply that changes the default again overwrites the record (the
+				// new prev_default is the value just read); an apply that leaves the
+				// default untouched keeps an existing record.
+				if _, err := tx.ExecContext(ctx,
+					`INSERT INTO stream_key_relay_plan_undo (stream_key_id, relay_target_id, prev_default, new_default, created_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(stream_key_id, relay_target_id) DO UPDATE SET
+					   prev_default = excluded.prev_default,
+					   new_default = excluded.new_default,
+					   created_at = excluded.created_at`,
+					streamKeyID, e.RelayID, cur, newDefault, now()); err != nil {
+					return nil, err
+				}
+			}
 		}
 		var override *bool
 		if e.Enabled != newDefault {
@@ -632,6 +696,146 @@ func (d *DB) ApplyRelayPlan(ctx context.Context, streamKeyID int64, entries []Re
 		return nil, err
 	}
 	return out, nil
+}
+
+// RelayPlanCancelResult reports what cancelling a stream key's broadcast setup
+// changed.
+type RelayPlanCancelResult struct {
+	// OverridesCleared is the number of scheduled next-broadcast override rows
+	// removed.
+	OverridesCleared int
+	// DefaultsRestored is the number of persistent per-key switches restored to
+	// the value recorded before an earlier remember_default apply.
+	DefaultsRestored int
+}
+
+// CancelRelayPlan atomically removes every scheduled next-broadcast override
+// (stream_key_relay_plans) of streamKeyID and restores persistent per-key
+// defaults recorded by earlier broadcast-plan applies with remember_default
+// when their current value still equals the value the apply set. A default
+// changed afterwards (manually or by another apply) is never overwritten. All
+// revertible-default records of the key are consumed. Live overrides are
+// in-memory and cleared by the caller (RelayManager).
+func (d *DB) CancelRelayPlan(ctx context.Context, streamKeyID int64) (RelayPlanCancelResult, error) {
+	var out RelayPlanCancelResult
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM stream_key_relay_plans WHERE stream_key_id = ?`, streamKeyID)
+	if err != nil {
+		return out, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		out.OverridesCleared = int(n)
+	}
+	type undoRow struct {
+		relayID int64
+		prev    bool
+		next    bool
+		cur     bool
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT u.relay_target_id, u.prev_default, u.new_default, skr.is_enabled
+FROM stream_key_relay_plan_undo u
+JOIN stream_key_relays skr ON skr.stream_key_id = u.stream_key_id AND skr.relay_target_id = u.relay_target_id
+WHERE u.stream_key_id = ?`, streamKeyID)
+	if err != nil {
+		return out, err
+	}
+	var undo []undoRow
+	for rows.Next() {
+		var r undoRow
+		if err := rows.Scan(&r.relayID, &r.prev, &r.next, &r.cur); err != nil {
+			rows.Close()
+			return out, err
+		}
+		undo = append(undo, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return out, err
+	}
+	rows.Close()
+	for _, u := range undo {
+		if u.cur != u.next {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE stream_key_relays SET is_enabled = ? WHERE stream_key_id = ? AND relay_target_id = ?`,
+			u.prev, streamKeyID, u.relayID); err != nil {
+			return out, err
+		}
+		out.DefaultsRestored++
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM stream_key_relay_plan_undo WHERE stream_key_id = ?`, streamKeyID); err != nil {
+		return out, err
+	}
+	if err := tx.Commit(); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// RelayPlanCounts summarizes the broadcast setup state of one stream key.
+type RelayPlanCounts struct {
+	// PendingOverrides is the number of scheduled next-broadcast overrides.
+	PendingOverrides int
+	// RevertibleDefaults is the number of persistent defaults that cancelling
+	// the setup would restore right now.
+	RevertibleDefaults int
+}
+
+// ListRelayPlanCounts returns the broadcast setup counts of every stream key
+// that has at least one scheduled override or revertible default. Keys without
+// an entry have zero counts.
+func (d *DB) ListRelayPlanCounts(ctx context.Context) (map[int64]RelayPlanCounts, error) {
+	out := make(map[int64]RelayPlanCounts)
+	rows, err := d.sql.QueryContext(ctx,
+		`SELECT stream_key_id, COUNT(*) FROM stream_key_relay_plans GROUP BY stream_key_id`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var keyID int64
+		var n int
+		if err := rows.Scan(&keyID, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		c := out[keyID]
+		c.PendingOverrides = n
+		out[keyID] = c
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	rows, err = d.sql.QueryContext(ctx, `
+SELECT u.stream_key_id, COUNT(*)
+FROM stream_key_relay_plan_undo u
+JOIN stream_key_relays skr ON skr.stream_key_id = u.stream_key_id AND skr.relay_target_id = u.relay_target_id
+WHERE skr.is_enabled = u.new_default
+GROUP BY u.stream_key_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var keyID int64
+		var n int
+		if err := rows.Scan(&keyID, &n); err != nil {
+			return nil, err
+		}
+		c := out[keyID]
+		c.RevertibleDefaults = n
+		out[keyID] = c
+	}
+	return out, rows.Err()
 }
 
 // ListRelayBindingStates returns every binding grouped by relay target id

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { api, ApiError } from '../lib/api';
   import BroadcastWizard from '../lib/components/BroadcastWizard.svelte';
   import Card from '../lib/components/Card.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
@@ -7,6 +8,7 @@
   import Icon from '../lib/components/Icon.svelte';
   import Modal from '../lib/components/Modal.svelte';
   import PlatformBadge from '../lib/components/PlatformBadge.svelte';
+  import PlatformIcon from '../lib/components/PlatformIcon.svelte';
   import StatusBadge from '../lib/components/StatusBadge.svelte';
   import {
     computeGraceRemainingSeconds,
@@ -24,7 +26,13 @@
   import { statsStore } from '../lib/stores/stats.svelte';
   import { streamsStore } from '../lib/stores/streams.svelte';
   import { toast } from '../lib/stores/toast.svelte';
-  import { getRelayErrorClassBadge, type Relay, type Stream } from '../lib/types';
+  import {
+    getRelayErrorClassBadge,
+    type BroadcastPlanSummary,
+    type Relay,
+    type Stream,
+    type StreamKey
+  } from '../lib/types';
 
   type SharedRelayRestartConfirm = {
     stream: Stream;
@@ -40,16 +48,255 @@
   let collapsedIds = $state<Record<number, boolean>>({});
   let wizardOpen = $state(false);
 
+  // Offline keys with scheduled broadcast setups
+  let streamKeys = $state<StreamKey[]>([]);
+  let streamKeysLoading = $state(false);
+  let streamKeysError = $state<string | null>(null);
+  let scheduledRelays = $state<Record<number, Relay[]>>({});
+  let scheduledRelaysLoading = $state<Record<number, boolean>>({});
+  let scheduledRelaysError = $state<Record<number, boolean>>({});
+  let streamKeysSeq = 0;
+  let scheduledRelaysSeq = 0;
+  let destroyed = false;
+
   const sharedConfirmBusy = $derived(
     sharedRelayConfirm ? relaysStore.isRestarting(sharedRelayConfirm.relay.id) : false
   );
 
+  const liveStreamKeyIds = $derived(new Set(streamsStore.items.map((s) => s.stream_key_id)));
+
+  function getPlanSummary(k: StreamKey): BroadcastPlanSummary {
+    return (
+      k.broadcast_plan ?? {
+        pending_overrides: 0,
+        live_overrides: 0,
+        revertible_defaults: 0
+      }
+    );
+  }
+
+  function formatKeyLabel(k: StreamKey): string {
+    return k.title || maskSecret(k.stream_key);
+  }
+
+  const scheduledKeys = $derived(
+    streamKeys.filter((k) => {
+      if (liveStreamKeyIds.has(k.id) || k.is_live) return false;
+      const p = getPlanSummary(k);
+      return p.pending_overrides > 0 || p.revertible_defaults > 0;
+    })
+  );
+
+  async function loadScheduledRelays(targetKeys: StreamKey[]) {
+    const seq = ++scheduledRelaysSeq;
+    const validIds = new Set(targetKeys.map((k) => k.id));
+
+    // Drop stale entries for keys no longer in the scheduled list
+    const prunedRelays: Record<number, Relay[]> = {};
+    const prunedErrors: Record<number, boolean> = {};
+    for (const keyIdStr of Object.keys(scheduledRelays)) {
+      const id = Number(keyIdStr);
+      if (validIds.has(id)) prunedRelays[id] = scheduledRelays[id];
+    }
+    scheduledRelays = prunedRelays;
+    scheduledRelaysError = prunedErrors;
+
+    if (targetKeys.length === 0) {
+      scheduledRelaysLoading = {};
+      return;
+    }
+
+    const loadingMap: Record<number, boolean> = {};
+    for (const k of targetKeys) {
+      loadingMap[k.id] = true;
+    }
+    scheduledRelaysLoading = loadingMap;
+
+    const results = await Promise.all(
+      targetKeys.map(async (k) => {
+        try {
+          const res = await api.listRelays(k.id);
+          return {
+            keyId: k.id,
+            ok: true as const,
+            relays: Array.isArray(res.relays) ? res.relays : []
+          };
+        } catch {
+          return { keyId: k.id, ok: false as const, relays: [] as Relay[] };
+        }
+      })
+    );
+    if (destroyed || seq !== scheduledRelaysSeq) return;
+
+    const nextRelays: Record<number, Relay[]> = { ...scheduledRelays };
+    const nextErrors: Record<number, boolean> = {};
+    for (const item of results) {
+      if (item.ok) {
+        nextRelays[item.keyId] = item.relays;
+      } else {
+        // Never keep showing the previous (possibly wrong) relay chips for a
+        // key whose refresh failed: drop them so the card falls back to the
+        // count + error notice instead of stale data.
+        delete nextRelays[item.keyId];
+        nextErrors[item.keyId] = true;
+      }
+    }
+    scheduledRelays = nextRelays;
+    scheduledRelaysError = nextErrors;
+    scheduledRelaysLoading = {};
+  }
+
+  async function loadStreamKeys() {
+    const seq = ++streamKeysSeq;
+    streamKeysLoading = true;
+    streamKeysError = null;
+    try {
+      const res = await api.listStreamKeys();
+      if (destroyed || seq !== streamKeysSeq) return;
+      const list = Array.isArray(res.stream_keys) ? res.stream_keys : [];
+      streamKeys = list;
+      const liveIds = new Set(streamsStore.items.map((s) => s.stream_key_id));
+      const targets = list.filter((k) => {
+        if (liveIds.has(k.id) || k.is_live) return false;
+        const p = getPlanSummary(k);
+        return p.pending_overrides > 0 || p.revertible_defaults > 0;
+      });
+      await loadScheduledRelays(targets);
+    } catch (err) {
+      if (destroyed || seq !== streamKeysSeq) return;
+      if (err instanceof ApiError && err.status === 401) return;
+      streamKeysError =
+        err instanceof Error && err.message ? err.message : t('plan.scheduledLoadError');
+    } finally {
+      if (!destroyed && seq === streamKeysSeq) {
+        streamKeysLoading = false;
+      }
+    }
+  }
+
+  function handleRefreshAll() {
+    void streamsStore.fetch();
+    void loadStreamKeys();
+  }
+
+  // The cancel buttons remove themselves (and sometimes their whole card) when
+  // the setup is gone, so move focus to a stable element inside the region the
+  // action happened in instead of letting it fall back to <body>.
+  async function focusAfterCancel(kind: 'scheduled' | 'live', streamId?: number) {
+    await tick();
+    if (kind === 'live' && streamId !== undefined) {
+      const card = document.querySelector<HTMLElement>(`[data-stream-card="${streamId}"]`);
+      if (card) {
+        card.focus();
+        return;
+      }
+    }
+    const section = document.querySelector<HTMLElement>('[data-scheduled-plan-section]');
+    if (kind === 'scheduled' && section) {
+      section.focus();
+      return;
+    }
+    document.querySelector<HTMLElement>('[data-streams-refresh]')?.focus();
+  }
+
+  async function handleCancelLivePlan(stream: Stream) {
+    if (relaysStore.isCancellingPlan(stream.stream_key_id)) return;
+    try {
+      const res = await relaysStore.cancelBroadcastPlan(stream.stream_key_id);
+      toast.success(
+        t('plan.toastCancelled', {
+          cleared: res.overrides_cleared,
+          restored: res.defaults_restored
+        })
+      );
+      await Promise.all([streamsStore.fetch(), loadStreamKeys()]);
+      await focusAfterCancel('live', stream.id);
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+    }
+  }
+
+  async function handleCancelScheduledPlan(key: StreamKey) {
+    if (relaysStore.isCancellingPlan(key.id)) return;
+    try {
+      const res = await relaysStore.cancelBroadcastPlan(key.id);
+      toast.success(
+        t('plan.toastCancelled', {
+          cleared: res.overrides_cleared,
+          restored: res.defaults_restored
+        })
+      );
+      streamKeys = streamKeys.map((k) =>
+        k.id === key.id
+          ? {
+              ...k,
+              broadcast_plan: {
+                pending_overrides: 0,
+                live_overrides: 0,
+                revertible_defaults: 0
+              }
+            }
+          : k
+      );
+      const nextRelays = { ...scheduledRelays };
+      delete nextRelays[key.id];
+      scheduledRelays = nextRelays;
+
+      await loadStreamKeys();
+      if (res.live) {
+        await streamsStore.fetch();
+      }
+      await focusAfterCancel('scheduled');
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+    }
+  }
+
   onMount(() => {
     streamsStore.fetch();
+    void loadStreamKeys();
     const timer = setInterval(() => {
       nowMs = statsStore.serverNowMs;
     }, 1000);
-    return () => clearInterval(timer);
+    return () => {
+      destroyed = true;
+      clearInterval(timer);
+    };
+  });
+
+  // Reload stream keys when a live stream ends so keys leaving live status update
+  // their is_live flag and scheduled plan summary promptly.
+  let prevLiveStreamIds = new Set<number>();
+  $effect(() => {
+    const currentIds = new Set(streamsStore.items.map((s) => s.id));
+    let ended = false;
+    for (const id of prevLiveStreamIds) {
+      if (!currentIds.has(id)) {
+        ended = true;
+        break;
+      }
+    }
+    prevLiveStreamIds = currentIds;
+    if (ended) {
+      untrack(() => {
+        void loadStreamKeys();
+      });
+    }
+  });
+
+  // Apply or cancel broadcast setups from anywhere in the app (the wizard's
+  // global toast may outlive this page's mount, and the action can also come
+  // from another open page): reload summaries and live relay views.
+  let seenPlanVersion = relaysStore.planVersion;
+  $effect(() => {
+    const version = relaysStore.planVersion;
+    if (version === seenPlanVersion) return;
+    seenPlanVersion = version;
+    if (destroyed) return;
+    untrack(() => {
+      void streamsStore.fetch();
+      void loadStreamKeys();
+    });
   });
 
   $effect(() => {
@@ -251,11 +498,12 @@
     <div class="flex flex-wrap items-center justify-end gap-2 max-sm:w-full">
       <button
         type="button"
-        onclick={() => streamsStore.fetch()}
-        disabled={streamsStore.loading}
+        data-streams-refresh
+        onclick={handleRefreshAll}
+        disabled={streamsStore.loading || streamKeysLoading}
         class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:opacity-50 max-sm:flex-1"
       >
-        <Icon name={streamsStore.loading ? 'spinner' : 'refresh'} size={14} />
+        <Icon name={streamsStore.loading || streamKeysLoading ? 'spinner' : 'refresh'} size={14} />
         <span>{t('common.refresh')}</span>
       </button>
       <button
@@ -288,6 +536,139 @@
         <span>{t('common.retry')}</span>
       </button>
     </div>
+  {/if}
+
+  <!-- Scheduled Next-Broadcast Setups -->
+  {#if streamKeysError}
+    <div
+      role="alert"
+      class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-4 py-2.5 text-xs text-amber-200"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <Icon name="alert" size={14} class="shrink-0 text-amber-400" />
+        <span class="break-words">{streamKeysError}</span>
+      </div>
+      <button
+        type="button"
+        onclick={() => void loadStreamKeys()}
+        class="inline-flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-100 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70"
+      >
+        <Icon name="refresh" size={12} />
+        <span>{t('common.retry')}</span>
+      </button>
+    </div>
+  {:else if scheduledKeys.length > 0}
+    <section
+      aria-label={t('plan.scheduledHeading')}
+      data-scheduled-plan-section
+      tabindex="-1"
+      class="space-y-3 focus:outline-none"
+    >
+      <div class="space-y-0.5">
+        <h2 class="flex flex-wrap items-center gap-2 text-sm font-semibold text-amber-200">
+          <span>{t('plan.scheduledHeading')}</span>
+          <span class="font-mono-num rounded-full border border-amber-500/30 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+            {scheduledKeys.length}
+          </span>
+        </h2>
+        <p class="text-xs leading-relaxed text-zinc-400">{t('plan.scheduledDesc')}</p>
+      </div>
+
+      <div class="space-y-3">
+        {#each scheduledKeys as key (key.id)}
+          {const keyLabel = $derived(formatKeyLabel(key))}
+          {const plan = $derived(getPlanSummary(key))}
+          {const keyRelays = $derived(scheduledRelays[key.id] ?? [])}
+          {const pendingRelays = $derived(
+            keyRelays.filter((r) => typeof r.pending_override === 'boolean')
+          )}
+          {const keyRelaysLoading = $derived(Boolean(scheduledRelaysLoading[key.id]))}
+          {const keyRelaysFailed = $derived(Boolean(scheduledRelaysError[key.id]))}
+          {const cancelling = $derived(relaysStore.isCancellingPlan(key.id))}
+          <Card padding="p-4 sm:p-5" class="border-amber-500/25 bg-amber-500/4">
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div class="min-w-0 flex-1 space-y-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="truncate text-sm font-semibold text-zinc-100">{keyLabel}</span>
+                  <span class="font-mono-num rounded-md border border-white/10 bg-zinc-950/70 px-2 py-0.5 text-[11px] text-zinc-300">
+                    {key.app_name}
+                  </span>
+                  {#if authStore.isAdmin}
+                    <span class="rounded-md border border-white/10 bg-zinc-800/80 px-2 py-0.5 text-[11px] text-zinc-300">
+                      {key.username}
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if pendingRelays.length > 0}
+                    {#each pendingRelays as relay (relay.id)}
+                      <span
+                        class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-xs text-amber-100"
+                      >
+                        <PlatformIcon platform={relay.platform} size={13} colored />
+                        <span class="truncate">{relay.name}</span>
+                        <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" aria-hidden="true"></span>
+                        <span class="shrink-0 text-[10px] font-medium whitespace-nowrap text-amber-300">
+                          {relay.pending_override === true
+                            ? t('streams.pendingOverrideOnBadge')
+                            : t('streams.pendingOverrideOffBadge')}
+                        </span>
+                      </span>
+                    {/each}
+                  {:else if keyRelaysLoading && plan.pending_overrides > 0}
+                    <span class="inline-flex items-center gap-1.5 text-xs text-zinc-400">
+                      <Icon name="spinner" size={12} />
+                      <span>{t('plan.scheduledRelaysLoading')}</span>
+                    </span>
+                  {:else if plan.pending_overrides > 0}
+                    <span class="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-xs text-amber-200">
+                      <span>
+                        {tPlural(
+                          plan.pending_overrides,
+                          'plan.summaryOverrides_one',
+                          'plan.summaryOverrides_other'
+                        )}
+                      </span>
+                      {#if keyRelaysFailed}
+                        <span class="text-amber-300/75">· {t('plan.scheduledRelaysError')}</span>
+                      {/if}
+                    </span>
+                  {/if}
+
+                  {#if plan.revertible_defaults > 0}
+                    <span class="text-xs text-amber-200/90">
+                      {pendingRelays.length > 0 || plan.pending_overrides > 0
+                        ? tPlural(
+                            plan.revertible_defaults,
+                            'plan.revertibleNote_one',
+                            'plan.revertibleNote_other'
+                          )
+                        : tPlural(
+                            plan.revertible_defaults,
+                            'plan.summaryDefaults_one',
+                            'plan.summaryDefaults_other'
+                          )}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={cancelling}
+                aria-label={t('plan.cancelForKeyAria', { key: keyLabel })}
+                onclick={() => handleCancelScheduledPlan(key)}
+                class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/12 px-3.5 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:border-amber-300/55 hover:bg-amber-500/22 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:w-full"
+              >
+                <Icon name={cancelling ? 'spinner' : 'close'} size={14} />
+                <span>{cancelling ? t('plan.cancelling') : t('plan.cancelButton')}</span>
+              </button>
+            </div>
+          </Card>
+        {/each}
+      </div>
+    </section>
   {/if}
 
   <!-- Content -->
@@ -339,10 +720,25 @@
         {const isExpanded = $derived(!collapsedIds[stream.id])}
         {const connectedCount = $derived(stream.relays.filter((r) => r.state === 'connected').length)}
         {const recording = $derived(stream.recording)}
+        {const liveKeyPlan = $derived(
+          streamKeys.find((k) => k.id === stream.stream_key_id)?.broadcast_plan
+        )}
+        {const hasLiveOverrides = $derived(
+          stream.relays.some((r) => typeof r.live_override === 'boolean')
+        )}
+        {const hasLiveSetup = $derived(
+          hasLiveOverrides || (liveKeyPlan?.revertible_defaults ?? 0) > 0
+        )}
+        {const cancellingPlan = $derived(relaysStore.isCancellingPlan(stream.stream_key_id))}
+        {const streamLabel = $derived(stream.title || maskSecret(stream.stream_key))}
 
         <Card padding="p-0" class={`overflow-hidden ${isStreamReconnecting ? 'console-card-reconnecting' : ''}`}>
           <!-- Stream Header -->
-          <div class={`border-b p-5 sm:p-6 ${isStreamReconnecting ? 'border-amber-500/20 bg-amber-500/4' : 'border-white/8'}`}>
+          <div
+            tabindex="-1"
+            data-stream-card={stream.id}
+            class={`border-b p-5 focus:outline-none sm:p-6 ${isStreamReconnecting ? 'border-amber-500/20 bg-amber-500/4' : 'border-white/8'}`}
+          >
             <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
               <div class="min-w-0 space-y-2">
                 <div class="flex flex-wrap items-center gap-2.5">
@@ -440,7 +836,7 @@
               </div>
 
               <!-- Actions -->
-              <div class="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:shrink-0">
+              <div class="flex w-full flex-wrap items-center gap-2 lg:w-auto lg:shrink-0 lg:justify-end">
                 <button
                   type="button"
                   onclick={() => (previewStream = stream)}
@@ -457,6 +853,18 @@
                   <Icon name="stop" size={14} />
                   <span>{t('streams.kick')}</span>
                 </button>
+                {#if hasLiveSetup}
+                  <button
+                    type="button"
+                    disabled={cancellingPlan}
+                    aria-label={t('plan.cancelForKeyAria', { key: streamLabel })}
+                    onclick={() => handleCancelLivePlan(stream)}
+                    class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 text-xs font-medium whitespace-nowrap text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:w-full"
+                  >
+                    <Icon name={cancellingPlan ? 'spinner' : 'close'} size={14} />
+                    <span>{cancellingPlan ? t('plan.cancelling') : t('plan.cancelButton')}</span>
+                  </button>
+                {/if}
                 <button
                   type="button"
                   onclick={() => toggleCollapse(stream.id)}
@@ -1025,7 +1433,8 @@
 <BroadcastWizard
   open={wizardOpen}
   onclose={() => (wizardOpen = false)}
-  onapplied={() => {
+  onchanged={() => {
     void streamsStore.fetch();
+    void loadStreamKeys();
   }}
 />
