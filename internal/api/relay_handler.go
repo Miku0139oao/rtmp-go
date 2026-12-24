@@ -1341,21 +1341,65 @@ func (rt *Router) handleApplyBroadcastPlan(w http.ResponseWriter, r *http.Reques
 			overrides[a.RelayID] = a.Override
 		}
 		if !rt.relays.SetLiveOverrides(keyID, overrides) {
-			// The broadcast ended between the liveness check and the live
-			// override update. Re-apply the same choices as an offline plan so
-			// the temporary switches are kept for the next broadcast instead of
-			// being lost; remember_default decisions are already committed.
-			applied, err = rt.db.ApplyRelayPlan(r.Context(), keyID, entries, false)
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "failed to store broadcast plan")
+			// Either the broadcast ended between the liveness check and the live
+			// override update, or the session still had a stale target list (for
+			// example a transient load error at start). Refresh the target list
+			// and install the switches in one step; only when no live session
+			// remains, re-apply the same choices as an offline plan so the
+			// temporary switches are kept for the next broadcast instead of being
+			// lost (remember_default decisions are already committed).
+			cfgs, ok := rt.relayTargetsFor(keyID)
+			if !ok {
+				// Cannot tell whether the live session can still adopt the plan.
+				// Fail closed instead of clearing switches on a live broadcast or
+				// silently downgrading this apply to an offline plan; the caller
+				// can retry.
+				writeErr(w, http.StatusInternalServerError, "failed to load relay targets")
 				return
 			}
-			live = false
+			if !rt.relays.SetLiveOverridesAndTargets(keyID, cfgs, overrides) {
+				if rt.relays.HasSession(keyID) && rt.hub.FindByStreamKeyID(keyID) != nil {
+					// The session is still live but could not adopt the plan (for
+					// example a target vanished from the refreshed list between
+					// checks). Leave the live session untouched and report the
+					// failure so the caller can retry.
+					writeErr(w, http.StatusInternalServerError, "failed to apply live relay switches")
+					return
+				}
+				// No live session remains (the broadcast ended in the meantime):
+				// store the same switches as an offline plan for the next broadcast.
+				applied, err = rt.db.ApplyRelayPlan(context.WithoutCancel(r.Context()), keyID, entries, false)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, "failed to store broadcast plan")
+					return
+				}
+				live = false
+			}
+		}
+	}
+	if !live {
+		// Only a parked switch for a replacement publish can exist without an
+		// attached session; clear the listed ones so they do not win over the
+		// freshly stored offline plan when the next broadcast starts. A session
+		// that is still attached after its hub stream left the broadcast is
+		// being torn down (its teardown discards its switches), so it must not
+		// be mutated here.
+		if !rt.relays.HasSession(keyID) {
+			listedIDs := make([]int64, 0, len(entries))
+			for _, e := range entries {
+				listedIDs = append(listedIDs, e.RelayID)
+			}
+			rt.relays.ClearLiveOverridesFor(keyID, listedIDs)
 		}
 	}
 	// One election pass so the new defaults/overrides and any owner promotion
-	// or preemption happen together without duplicate publishes.
-	rt.syncRelaysForKeys([]int64{keyID})
+	// or preemption happen together without duplicate publishes. Same liveness
+	// rule as cancel: skip the pass while a dying session is attached after its
+	// hub stream is gone, since syncing it could start workers for an ended
+	// broadcast or let it preempt another live key sharing the target.
+	if rt.hub.FindByStreamKeyID(keyID) != nil || !rt.relays.HasSession(keyID) {
+		rt.syncRelaysForKeys([]int64{keyID})
+	}
 	const auditTargetsLimit = 32
 	targetsDetail := make([]any, 0, min(len(applied), auditTargetsLimit))
 	defaultsUpdated, overridesCount := 0, 0
@@ -1394,9 +1438,10 @@ func (rt *Router) handleApplyBroadcastPlan(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stream_key_id": keyID,
-		"live":          live,
-		"relays":        views,
+		"stream_key_id":  keyID,
+		"live":           live,
+		"broadcast_plan": rt.broadcastPlanSummaryFor(ctx, keyID),
+		"relays":         views,
 	})
 }
 
@@ -1439,6 +1484,7 @@ func (rt *Router) handleCancelBroadcastPlan(w http.ResponseWriter, r *http.Reque
 	if n, _ := rt.relays.ClearLiveOverrides(keyID); n > 0 {
 		cleared += n
 	}
+	changed := cleared > 0 || res.DefaultsRestored > 0
 	// Only reconcile against a broadcast the hub still holds. A relay session
 	// that is still attached after its stream left the hub (kick, disconnect,
 	// replacement publish teardown) is being torn down by onPublishEnd; syncing
@@ -1446,8 +1492,9 @@ func (rt *Router) handleCancelBroadcastPlan(w http.ResponseWriter, r *http.Reque
 	// preempt another live key sharing the target, and its teardown re-elects
 	// immediately anyway. Scheduled plan rows consumed at publish start already
 	// bind to a starting broadcast whose stream is registered in the hub.
+	// Nothing changed (idempotent repeat): no election pass is needed either.
 	liveInHub := rt.hub.FindByStreamKeyID(keyID) != nil
-	if liveInHub {
+	if liveInHub && changed {
 		// One election pass so every target whose effective switch changed
 		// (through a cleared override or a restored default) stops, starts or
 		// promotes together without duplicate publishes.
@@ -1459,11 +1506,15 @@ func (rt *Router) handleCancelBroadcastPlan(w http.ResponseWriter, r *http.Reque
 	// ending has already lost its session's overrides with the session.
 	live := liveInHub && rt.relays.HasSession(keyID)
 	auditSetTarget(r, key.ID, key.Title)
-	auditSetDetail(r, map[string]any{
+	detail := map[string]any{
 		"live":              live,
 		"overrides_cleared": cleared,
 		"defaults_restored": res.DefaultsRestored,
-	})
+	}
+	if !changed {
+		detail["noop"] = true
+	}
+	auditSetDetail(r, detail)
 	// Report runtime state only for a live session; a dying session's workers
 	// must not appear as this key's relay state when live is false.
 	var runtimes []rtmp.RelayRuntime
@@ -1481,7 +1532,10 @@ func (rt *Router) handleCancelBroadcastPlan(w http.ResponseWriter, r *http.Reque
 		"live":              live,
 		"overrides_cleared": cleared,
 		"defaults_restored": res.DefaultsRestored,
-		"relays":            views,
+		// Every scheduled override, live override and revertible default is
+		// gone after a successful cancel, so the authoritative summary is zero.
+		"broadcast_plan": db.BroadcastPlanSummary{},
+		"relays":         views,
 	})
 }
 

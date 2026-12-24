@@ -1,7 +1,10 @@
 export type ToastTone = 'success' | 'error' | 'info' | 'warning';
+export type ToastActionTone = 'default' | 'warning' | 'danger';
 
 export interface ToastAction {
   label: string;
+  tone?: ToastActionTone;
+  ariaLabel?: string;
   /**
    * Runs when the action button is clicked. Throw (or reject) to report that
    * the action failed: the toast then stays visible with its button re-armed so
@@ -16,24 +19,45 @@ export interface ToastItem {
   message: string;
   duration: number;
   action?: ToastAction;
+  key?: string;
 }
 
 class ToastStore {
   items = $state<ToastItem[]>([]);
   runningActionIds = $state<Record<number, boolean>>({});
+  private readonly MAX_TOASTS = 5;
   private nextId = 1;
   private timers = new Map<number, ReturnType<typeof setTimeout>>();
   private timerEndsAt = new Map<number, number>();
   private timerRemaining = new Map<number, number>();
   private pauseCounts = new Map<number, number>();
   private executedActionIds = new Set<number>();
+  private returnFocus = new Map<number, HTMLElement | null>();
 
-  push(message: string, tone: ToastTone = 'info', duration = 3400, action?: ToastAction): number {
+  push(
+    message: string,
+    tone: ToastTone = 'info',
+    duration = 3400,
+    action?: ToastAction,
+    key?: string
+  ): number {
+    if (key) {
+      this.dismissByKey(key);
+    }
+    // Prefer evicting the oldest toast that is neither hovered/focused nor running an action.
+    while (this.items.length >= this.MAX_TOASTS) {
+      const candidate =
+        this.items.find(
+          (entry) => !this.pauseCounts.has(entry.id) && !this.runningActionIds[entry.id]
+        ) ?? this.items[0];
+      this.dismiss(candidate.id);
+    }
+
     const id = this.nextId++;
-    const item: ToastItem = action
-      ? { id, tone, message, duration, action }
-      : { id, tone, message, duration };
-    this.items = [...this.items.slice(-4), item];
+    const item: ToastItem = { id, tone, message, duration };
+    if (action) item.action = action;
+    if (key) item.key = key;
+    this.items = [...this.items, item];
 
     if (duration > 0) {
       this.startTimer(id, duration);
@@ -41,24 +65,28 @@ class ToastStore {
     return id;
   }
 
-  success(message: string, duration = 3000, action?: ToastAction): number {
-    return this.push(message, 'success', duration, action);
+  success(message: string, duration = 3000, action?: ToastAction, key?: string): number {
+    return this.push(message, 'success', duration, action, key);
   }
 
-  error(message: string, duration = 4800, action?: ToastAction): number {
-    return this.push(message, 'error', duration, action);
+  error(message: string, duration = 4800, action?: ToastAction, key?: string): number {
+    return this.push(message, 'error', duration, action, key);
   }
 
-  warning(message: string, duration = 4000, action?: ToastAction): number {
-    return this.push(message, 'warning', duration, action);
+  warning(message: string, duration = 4000, action?: ToastAction, key?: string): number {
+    return this.push(message, 'warning', duration, action, key);
   }
 
-  info(message: string, duration = 3200, action?: ToastAction): number {
-    return this.push(message, 'info', duration, action);
+  info(message: string, duration = 3200, action?: ToastAction, key?: string): number {
+    return this.push(message, 'info', duration, action, key);
   }
 
   isRunningAction(id: number): boolean {
     return Boolean(this.runningActionIds[id]);
+  }
+
+  rememberReturnFocus(id: number, el: HTMLElement | null): void {
+    this.returnFocus.set(id, el);
   }
 
   /**
@@ -106,12 +134,14 @@ class ToastStore {
       this.runningActionIds = next;
     }
     if (!failed) {
+      if (!this.items.some((e) => e.id === id)) return;
       this.dismiss(id);
       return;
     }
     // The action reported its own error: keep the toast so the button can be
-    // used again and give it a fresh auto-dismiss window.
+    // used again and give it a fresh auto-dismiss window if it still exists.
     this.executedActionIds.delete(id);
+    if (!this.items.some((e) => e.id === id)) return;
     if (item.duration > 0) {
       this.timerRemaining.set(id, item.duration);
       if (!this.pauseCounts.has(id)) {
@@ -121,6 +151,16 @@ class ToastStore {
   }
 
   dismiss(id: number): void {
+    let shouldRestoreFocus = false;
+    if (typeof document !== 'undefined') {
+      const node = document.querySelector(`[data-toast-item="${id}"]`);
+      shouldRestoreFocus = Boolean(
+        node && document.activeElement && node.contains(document.activeElement)
+      );
+    }
+    const returnEl = this.returnFocus.get(id) ?? null;
+    this.returnFocus.delete(id);
+
     this.clearTimer(id);
     this.pauseCounts.delete(id);
     this.executedActionIds.delete(id);
@@ -130,6 +170,35 @@ class ToastStore {
       this.runningActionIds = next;
     }
     this.items = this.items.filter((item) => item.id !== id);
+
+    if (shouldRestoreFocus && typeof document !== 'undefined') {
+      if (returnEl?.isConnected) {
+        returnEl.focus({ preventScroll: true });
+      } else {
+        document.querySelector<HTMLElement>('main')?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  dismissByKey(key: string): void {
+    const ids = this.items.filter((entry) => entry.key === key).map((entry) => entry.id);
+    for (const id of ids) {
+      this.dismiss(id);
+    }
+  }
+
+  reset(): void {
+    for (const timer of this.timers.values()) {
+      clearTimeout(timer);
+    }
+    this.timers.clear();
+    this.timerEndsAt.clear();
+    this.timerRemaining.clear();
+    this.pauseCounts.clear();
+    this.executedActionIds.clear();
+    this.returnFocus.clear();
+    this.runningActionIds = {};
+    this.items = [];
   }
 
   private startTimer(id: number, delayMs: number): void {

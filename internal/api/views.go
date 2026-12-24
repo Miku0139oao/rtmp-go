@@ -62,7 +62,10 @@ type RelayBindingView struct {
 // target's IsEnabled master switch always wins. Per-key views report state
 // "disabled" when the target is globally disabled or the effective binding
 // switch turns the target off for that key, while other bound keys may still
-// be relaying it.
+// be relaying it. RevertibleDefault marks, on per-key views, that cancelling
+// the key's broadcast setup would restore this target's persistent switch
+// (the value is reported in RestoreDefaultTo); both fields are omitted when
+// there is no revertible remembered default.
 type RelayView struct {
 	ID                   int64              `json:"id"`
 	UserID               int64              `json:"user_id"`
@@ -73,6 +76,8 @@ type RelayView struct {
 	BindingEnabled       *bool              `json:"binding_enabled,omitempty"`
 	LiveOverride         *bool              `json:"live_override,omitempty"`
 	PendingOverride      *bool              `json:"pending_override,omitempty"`
+	RevertibleDefault    bool               `json:"revertible_default,omitempty"`
+	RestoreDefaultTo     *bool              `json:"restore_default_to,omitempty"`
 	Platform             string             `json:"platform"`
 	Name                 string             `json:"name"`
 	RTMPURL              string             `json:"rtmp_url"`
@@ -166,6 +171,10 @@ type relayViewOpts struct {
 	// pending is the scheduled next-broadcast override for keyID (per-key
 	// offline views only); nil when none is set.
 	pending *bool
+	// revertibleDefault is the persistent switch value cancelling keyID's
+	// broadcast setup would restore on this target (per-key views only); nil
+	// when there is no revertible remembered default.
+	revertibleDefault *bool
 	// live reports whether the relevant key (per-key view) or any bound key
 	// (target-level view) is currently publishing.
 	live bool
@@ -232,6 +241,11 @@ func (rt *Router) makeRelayView(t db.RelayTarget, o relayViewOpts) RelayView {
 			pv := *o.pending
 			v.PendingOverride = &pv
 		}
+		if o.revertibleDefault != nil {
+			rd := *o.revertibleDefault
+			v.RevertibleDefault = true
+			v.RestoreDefaultTo = &rd
+		}
 		effectiveBinding = persistentEnabled
 		if o.override != nil {
 			effectiveBinding = *o.override
@@ -295,6 +309,11 @@ func (rt *Router) relayViewsForKeyCtx(ctx context.Context, keyID int64, live boo
 			return nil, err
 		}
 	}
+	undo, err := rt.db.ListRelayPlanUndo(ctx, keyID)
+	if err != nil {
+		log.Printf("api: relay plan undo for stream key %d: %v", keyID, err)
+		undo = nil
+	}
 	byID := make(map[int64]rtmp.RelayRuntime, len(runtimes))
 	for _, rr := range runtimes {
 		byID[rr.TargetID] = rr
@@ -306,7 +325,7 @@ func (rt *Router) relayViewsForKeyCtx(ctx context.Context, keyID int64, live boo
 			cp := rr
 			ptr = &cp
 		}
-		var override, pending *bool
+		var override, pending, revertible *bool
 		if live {
 			if v, ok := overrides[t.ID]; ok {
 				cp := v
@@ -316,15 +335,20 @@ func (rt *Router) relayViewsForKeyCtx(ctx context.Context, keyID int64, live boo
 			cp := v
 			pending = &cp
 		}
+		if v, ok := undo[t.ID]; ok {
+			cp := v
+			revertible = &cp
+		}
 		kbps, _ := rt.stats.Relay(keyID, t.ID)
 		out = append(out, rt.makeRelayView(t, relayViewOpts{
-			keyID:       keyID,
-			bindings:    states[t.ID],
-			override:    override,
-			pending:     pending,
-			live:        live,
-			runtime:     ptr,
-			bitrateKbps: kbps,
+			keyID:             keyID,
+			bindings:          states[t.ID],
+			override:          override,
+			pending:           pending,
+			revertibleDefault: revertible,
+			live:              live,
+			runtime:           ptr,
+			bitrateKbps:       kbps,
 		}))
 	}
 	return out, nil
@@ -361,15 +385,25 @@ func (rt *Router) relayViewForKey(ctx context.Context, keyID int64, t *db.RelayT
 		log.Printf("api: relay %d bindings: %v", t.ID, err)
 		bindings = nil
 	}
+	var revertible *bool
+	if undo, err := rt.db.ListRelayPlanUndo(ctx, keyID); err == nil {
+		if v, ok := undo[t.ID]; ok {
+			cp := v
+			revertible = &cp
+		}
+	} else {
+		log.Printf("api: relay plan undo for stream key %d: %v", keyID, err)
+	}
 	kbps, _ := rt.stats.Relay(keyID, t.ID)
 	return rt.makeRelayView(*t, relayViewOpts{
-		keyID:       keyID,
-		bindings:    bindings,
-		override:    override,
-		pending:     pending,
-		live:        live,
-		runtime:     ptr,
-		bitrateKbps: kbps,
+		keyID:             keyID,
+		bindings:          bindings,
+		override:          override,
+		pending:           pending,
+		revertibleDefault: revertible,
+		live:              live,
+		runtime:           ptr,
+		bitrateKbps:       kbps,
 	})
 }
 

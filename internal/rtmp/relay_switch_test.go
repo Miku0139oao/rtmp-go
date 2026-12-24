@@ -577,3 +577,278 @@ func TestClearLiveOverrides(t *testing.T) {
 	mgr.StopStream(replacement)
 	hub.KickAll()
 }
+
+func TestClearLiveOverridesParkedReclaimability(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const t1, t2, k1 int64 = 101, 102, 331
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-parked", Title: "Parked"}
+	s1, _ := hub.Register(pub, func() {})
+	load := func() []RelayTargetConfig {
+		a := sharedTargetCfg(t1, k1, plat, 0)
+		a.BindingDisabled = true // default off: temporary on
+		b := sharedTargetCfg(t2, k1, plat, 0)
+		return []RelayTargetConfig{a, b}
+	}
+	mgr.StartStream(s1, load)
+	waitFor(t, 3*time.Second, "t2 connected on default", func() bool {
+		return snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2")
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(true), t2: boolPtr(false)}) {
+		t.Fatal("SetLiveOverrides returned false for bound targets")
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 forced on, t2 forced off", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == ""
+	})
+
+	// Parked switches older than the reclaim window are no longer in effect:
+	// LiveOverrides ignores them and ClearLiveOverrides must not count them, but
+	// it still discards the stale entry.
+	replacement, _ := hub.Register(pub, func() {})
+	mgr.StopStream(s1)
+	mgr.mu.Lock()
+	parked := mgr.pendingOverrides[k1]
+	parked.at = time.Now().Add(-2 * time.Hour)
+	mgr.pendingOverrides[k1] = parked
+	mgr.mu.Unlock()
+	if ov := mgr.LiveOverrides(k1); len(ov) != 0 {
+		t.Fatalf("LiveOverrides expired parked = %v, want empty", ov)
+	}
+	if n, ok := mgr.ClearLiveOverrides(k1); n != 0 || ok {
+		t.Fatalf("ClearLiveOverrides expired parked = (%d, %v), want (0, false)", n, ok)
+	}
+	if _, has := mgr.pendingOverrides[k1]; has {
+		t.Fatal("expired parked overrides were not discarded")
+	}
+	mgr.StartStream(replacement, load)
+	waitFor(t, 3*time.Second, "replacement follows persistent defaults", func() bool {
+		return snapshotState(mgr, k1, t1) == "" && snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	if ov := mgr.LiveOverrides(k1); len(ov) != 0 {
+		t.Fatalf("replacement inherited expired parked overrides: %v", ov)
+	}
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2 after replacement")
+
+	// Parked switches whose replacement stream already left the hub are not in
+	// effect either (the hub holds no stream for the key).
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(true)}) {
+		t.Fatal("SetLiveOverrides before second replacement returned false")
+	}
+	replacement2, _ := hub.Register(pub, func() {})
+	_ = replacement2
+	mgr.StopStream(replacement)
+	hub.KickAll()
+	if n, ok := mgr.ClearLiveOverrides(k1); n != 0 || ok {
+		t.Fatalf("ClearLiveOverrides parked without hub stream = (%d, %v), want (0, false)", n, ok)
+	}
+	if _, has := mgr.pendingOverrides[k1]; has {
+		t.Fatal("parked overrides without hub stream were not discarded")
+	}
+	mgr.StopAll()
+}
+
+func TestClearLiveOverridesForSelective(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const t1, t2, t3, k1 int64 = 111, 112, 113, 341
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-for", Title: "For"}
+	s1, _ := hub.Register(pub, func() {})
+	load := func() []RelayTargetConfig {
+		// Distinct secrets keep the three targets on distinct mock-platform
+		// streams so all of them can be connected at the same time.
+		a := sharedTargetCfg(t1, k1, plat, 0)
+		a.StreamSecret = "secret-t1"
+		b := sharedTargetCfg(t2, k1, plat, 0)
+		b.StreamSecret = "secret-t2"
+		c := sharedTargetCfg(t3, k1, plat, 0)
+		c.StreamSecret = "secret-t3"
+		return []RelayTargetConfig{a, b, c}
+	}
+	mgr.StartStream(s1, load)
+	waitFor(t, 3*time.Second, "t1 and t2 connected", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t1")
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t2")
+
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(false), t2: boolPtr(false)}) {
+		t.Fatal("SetLiveOverrides returned false")
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 and t2 temporarily off", func() bool {
+		return snapshotState(mgr, k1, t1) == "" && snapshotState(mgr, k1, t2) == "" && snapshotState(mgr, k1, t3) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t3")
+
+	// Clearing only t1 leaves t2's live override untouched.
+	if n := mgr.ClearLiveOverridesFor(k1, []int64{t1}); n != 1 {
+		t.Fatalf("ClearLiveOverridesFor(t1) = %d, want 1", n)
+	}
+	if ov := mgr.LiveOverrides(k1); len(ov) != 1 || ov[t2] {
+		t.Fatalf("LiveOverrides after selective clear = %v, want {%d:false}", ov, t2)
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 back on default, t2 still off", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == ""
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t1 after selective clear")
+
+	// Parked switches: clearing t1 only keeps t2's parked override for the
+	// replacement publish.
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(false), t2: boolPtr(false)}) {
+		t.Fatal("SetLiveOverrides before replacement returned false")
+	}
+	replacement, _ := hub.Register(pub, func() {})
+	mgr.StopStream(s1)
+	if ov := mgr.LiveOverrides(k1); len(ov) != 2 {
+		t.Fatalf("LiveOverrides parked = %v, want 2 entries", ov)
+	}
+	if n := mgr.ClearLiveOverridesFor(k1, []int64{t1}); n != 1 {
+		t.Fatalf("ClearLiveOverridesFor parked t1 = %d, want 1", n)
+	}
+	if ov := mgr.LiveOverrides(k1); len(ov) != 1 || ov[t2] {
+		t.Fatalf("LiveOverrides parked after selective clear = %v, want {%d:false}", ov, t2)
+	}
+	mgr.StartStream(replacement, load)
+	waitFor(t, 3*time.Second, "replacement: t1 default on, t2 parked off", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == ""
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t1 after replacement")
+	if ov := mgr.LiveOverrides(k1); len(ov) != 1 || ov[t2] {
+		t.Fatalf("LiveOverrides on replacement = %v, want {%d:false}", ov, t2)
+	}
+	// Clearing the remaining t2 override from the live session returns 1.
+	if n := mgr.ClearLiveOverridesFor(k1, []int64{t2}); n != 1 {
+		t.Fatalf("ClearLiveOverridesFor live t2 = %d, want 1", n)
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t2 back on default", func() bool {
+		return snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t2 after clear")
+	if n := mgr.ClearLiveOverridesFor(k1, nil); n != 0 {
+		t.Fatalf("ClearLiveOverridesFor(nil) = %d, want 0", n)
+	}
+}
+
+func TestSetLiveOverridesAndTargets(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const t1, t2, t3, k1 int64 = 121, 122, 123, 351
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-stale", Title: "Stale"}
+	s1, _ := hub.Register(pub, func() {})
+	staleLoad := func() []RelayTargetConfig {
+		// Session started with only t1 (simulates a stale/partial target list).
+		a := sharedTargetCfg(t1, k1, plat, 0)
+		a.BindingDisabled = true // default off
+		return []RelayTargetConfig{a}
+	}
+	mgr.StartStream(s1, staleLoad)
+	waitFor(t, 3*time.Second, "stale session installed", func() bool {
+		return mgr.HasSession(k1)
+	})
+	time.Sleep(100 * time.Millisecond)
+	if snaps := mgr.Snapshot(k1); len(snaps) != 0 {
+		t.Fatalf("stale session snapshot = %v, want no workers (t1 off by default)", snaps)
+	}
+
+	// Applying a live override for a target the stale session does not know yet
+	// fails atomically...
+	if mgr.SetLiveOverrides(k1, map[int64]*bool{t2: boolPtr(true)}) {
+		t.Fatal("SetLiveOverrides accepted a target missing from the stale session")
+	}
+	// ...but the combined recovery installs the fresh target list and overrides
+	// together, so the new target connects through the override and t1 stays off.
+	full := []RelayTargetConfig{
+		sharedTargetCfg(t1, k1, plat, 0),
+		sharedTargetCfg(t2, k1, plat, 0),
+	}
+	full[1].StreamSecret = "secret-t2"
+	if ok := mgr.SetLiveOverridesAndTargets(k1, full, map[int64]*bool{t1: boolPtr(false), t2: boolPtr(true)}); !ok {
+		t.Fatal("SetLiveOverridesAndTargets returned false for a live session")
+	}
+	waitFor(t, 3*time.Second, "t2 connected via override on, t1 switched off", func() bool {
+		return snapshotState(mgr, k1, t2) == RelayStateConnected && snapshotState(mgr, k1, t1) == ""
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2")
+	if ov := mgr.LiveOverrides(k1); len(ov) != 2 || ov[t1] || !ov[t2] {
+		t.Fatalf("LiveOverrides after recovery = %v, want {%d:false %d:true}", ov, t1, t2)
+	}
+
+	// An override for a target absent from the new list rejects the whole call
+	// without touching the session.
+	if mgr.SetLiveOverridesAndTargets(k1, full, map[int64]*bool{t3: boolPtr(true)}) {
+		t.Fatal("SetLiveOverridesAndTargets accepted a target absent from targets")
+	}
+	if ov := mgr.LiveOverrides(k1); len(ov) != 2 || ov[t1] || !ov[t2] {
+		t.Fatalf("LiveOverrides changed by rejected recovery = %v", ov)
+	}
+	// Offline key rejected.
+	if mgr.SetLiveOverridesAndTargets(k1+1000, full, nil) {
+		t.Fatal("SetLiveOverridesAndTargets succeeded for an offline key")
+	}
+	mgr.StopStream(s1)
+	if mgr.SetLiveOverridesAndTargets(k1, full, map[int64]*bool{t2: boolPtr(true)}) {
+		t.Fatal("SetLiveOverridesAndTargets succeeded for a stopped session")
+	}
+	hub.KickAll()
+}
+
+func TestClearLiveOverridesForParkedReclaimability(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const t1, t2, k1 int64 = 121, 122, 342
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-parked-selective", Title: "Parked Selective"}
+	s1, _ := hub.Register(pub, func() {})
+	load := func() []RelayTargetConfig {
+		a := sharedTargetCfg(t1, k1, plat, 0)
+		a.StreamSecret = "secret-p1"
+		b := sharedTargetCfg(t2, k1, plat, 0)
+		b.StreamSecret = "secret-p2"
+		return []RelayTargetConfig{a, b}
+	}
+	mgr.StartStream(s1, load)
+	waitFor(t, 3*time.Second, "t1 and t2 connected", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t1")
+	recvStream(t, plat.starts, 3*time.Second, "platform publish t2")
+
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(false), t2: boolPtr(false)}) {
+		t.Fatal("SetLiveOverrides returned false")
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 and t2 forced off", func() bool {
+		return snapshotState(mgr, k1, t1) == "" && snapshotState(mgr, k1, t2) == ""
+	})
+
+	// Parked switches older than the reclaim window are no longer in effect:
+	// ClearLiveOverridesFor deletes the listed entry without counting it.
+	replacement, _ := hub.Register(pub, func() {})
+	_ = replacement
+	mgr.StopStream(s1)
+	mgr.mu.Lock()
+	parked := mgr.pendingOverrides[k1]
+	parked.at = time.Now().Add(-2 * time.Hour)
+	mgr.pendingOverrides[k1] = parked
+	mgr.mu.Unlock()
+	if n := mgr.ClearLiveOverridesFor(k1, []int64{t1}); n != 0 {
+		t.Fatalf("ClearLiveOverridesFor expired parked t1 = %d, want 0", n)
+	}
+	mgr.mu.Lock()
+	parked = mgr.pendingOverrides[k1]
+	_, hasT1 := parked.overrides[t1]
+	_, hasT2 := parked.overrides[t2]
+	mgr.mu.Unlock()
+	if hasT1 || !hasT2 {
+		t.Fatalf("parked switches after expired selective clear: t1=%v t2=%v, want t1 removed and t2 kept", hasT1, hasT2)
+	}
+
+	// Parked switches without a hub stream for the key are unreclaimable too.
+	hub.KickAll()
+	if n := mgr.ClearLiveOverridesFor(k1, []int64{t2}); n != 0 {
+		t.Fatalf("ClearLiveOverridesFor parked without hub stream = %d, want 0", n)
+	}
+	if _, has := mgr.pendingOverrides[k1]; has {
+		t.Fatal("parked overrides without hub stream were not discarded")
+	}
+	mgr.StopAll()
+}

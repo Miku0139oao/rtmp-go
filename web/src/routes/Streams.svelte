@@ -1,7 +1,17 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { api, ApiError } from '../lib/api';
+  import {
+    clearedPlanSummary,
+    formatSetupSummaryCounts,
+    getPlanSummary,
+    hasScheduledPlan,
+    notifyCancelPlanResult,
+    revertibleRelays,
+    streamKeyLabel as formatKeyLabel
+  } from '../lib/broadcastPlan';
   import BroadcastWizard from '../lib/components/BroadcastWizard.svelte';
+  import CancelPlanButton from '../lib/components/CancelPlanButton.svelte';
   import Card from '../lib/components/Card.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import FlvPlayer from '../lib/components/FlvPlayer.svelte';
@@ -28,7 +38,6 @@
   import { toast } from '../lib/stores/toast.svelte';
   import {
     getRelayErrorClassBadge,
-    type BroadcastPlanSummary,
     type Relay,
     type Stream,
     type StreamKey
@@ -47,6 +56,11 @@
   let sharedRelayConfirm = $state<SharedRelayRestartConfirm | null>(null);
   let collapsedIds = $state<Record<number, boolean>>({});
   let wizardOpen = $state(false);
+  let wizardKeyId = $state<number | null>(null);
+  // Set when the wizard is opened from a scheduled card's edit button; if the
+  // applied plan clears the setup, the card (and that button) disappears after
+  // the refresh, so focus is moved to a stable element instead of <body>.
+  let focusAfterWizardRefresh = false;
 
   // Offline keys with scheduled broadcast setups
   let streamKeys = $state<StreamKey[]>([]);
@@ -65,29 +79,15 @@
 
   const liveStreamKeyIds = $derived(new Set(streamsStore.items.map((s) => s.stream_key_id)));
 
-  function getPlanSummary(k: StreamKey): BroadcastPlanSummary {
-    return (
-      k.broadcast_plan ?? {
-        pending_overrides: 0,
-        live_overrides: 0,
-        revertible_defaults: 0
-      }
-    );
-  }
-
-  function formatKeyLabel(k: StreamKey): string {
-    return k.title || maskSecret(k.stream_key);
-  }
-
   const scheduledKeys = $derived(
     streamKeys.filter((k) => {
       if (liveStreamKeyIds.has(k.id) || k.is_live) return false;
-      const p = getPlanSummary(k);
-      return p.pending_overrides > 0 || p.revertible_defaults > 0;
+      return hasScheduledPlan(getPlanSummary(k));
     })
   );
 
   async function loadScheduledRelays(targetKeys: StreamKey[]) {
+    if (destroyed) return;
     const seq = ++scheduledRelaysSeq;
     const validIds = new Set(targetKeys.map((k) => k.id));
 
@@ -147,6 +147,7 @@
   }
 
   async function loadStreamKeys() {
+    if (destroyed) return;
     const seq = ++streamKeysSeq;
     streamKeysLoading = true;
     streamKeysError = null;
@@ -158,10 +159,18 @@
       const liveIds = new Set(streamsStore.items.map((s) => s.stream_key_id));
       const targets = list.filter((k) => {
         if (liveIds.has(k.id) || k.is_live) return false;
-        const p = getPlanSummary(k);
-        return p.pending_overrides > 0 || p.revertible_defaults > 0;
+        return hasScheduledPlan(getPlanSummary(k));
       });
       await loadScheduledRelays(targets);
+      if (destroyed || seq !== streamKeysSeq) return;
+      if (focusAfterWizardRefresh) {
+        focusAfterWizardRefresh = false;
+        await tick();
+        const active = document.activeElement;
+        if (active === null || active === document.body) {
+          focusAfterCancel('scheduled');
+        }
+      }
     } catch (err) {
       if (destroyed || seq !== streamKeysSeq) return;
       if (err instanceof ApiError && err.status === 401) return;
@@ -175,6 +184,7 @@
   }
 
   function handleRefreshAll() {
+    if (destroyed) return;
     void streamsStore.fetch();
     void loadStreamKeys();
   }
@@ -182,8 +192,7 @@
   // The cancel buttons remove themselves (and sometimes their whole card) when
   // the setup is gone, so move focus to a stable element inside the region the
   // action happened in instead of letting it fall back to <body>.
-  async function focusAfterCancel(kind: 'scheduled' | 'live', streamId?: number) {
-    await tick();
+  function focusAfterCancel(kind: 'scheduled' | 'live', streamId?: number) {
     if (kind === 'live' && streamId !== undefined) {
       const card = document.querySelector<HTMLElement>(`[data-stream-card="${streamId}"]`);
       if (card) {
@@ -191,26 +200,38 @@
         return;
       }
     }
-    const section = document.querySelector<HTMLElement>('[data-scheduled-plan-section]');
-    if (kind === 'scheduled' && section) {
-      section.focus();
-      return;
+    if (kind === 'scheduled') {
+      const section = document.querySelector<HTMLElement>('[data-scheduled-plan-section]');
+      if (section) {
+        section.focus();
+        return;
+      }
     }
-    document.querySelector<HTMLElement>('[data-streams-refresh]')?.focus();
+    const target =
+      document.querySelector<HTMLElement>('[data-streams-wizard]') ??
+      document.querySelector<HTMLElement>('[data-streams-refresh]');
+    target?.focus();
   }
 
   async function handleCancelLivePlan(stream: Stream) {
     if (relaysStore.isCancellingPlan(stream.stream_key_id)) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
       const res = await relaysStore.cancelBroadcastPlan(stream.stream_key_id);
-      toast.success(
-        t('plan.toastCancelled', {
-          cleared: res.overrides_cleared,
-          restored: res.defaults_restored
-        })
+      notifyCancelPlanResult(
+        res.overrides_cleared,
+        res.defaults_restored,
+        stream.title || maskSecret(stream.stream_key)
       );
-      await Promise.all([streamsStore.fetch(), loadStreamKeys()]);
-      await focusAfterCancel('live', stream.id);
+      streamKeys = streamKeys.map((k) =>
+        k.id === stream.stream_key_id
+          ? { ...k, broadcast_plan: res.broadcast_plan ?? clearedPlanSummary() }
+          : k
+      );
+      await tick();
+      if (document.activeElement === trigger || document.activeElement === document.body) {
+        focusAfterCancel('live', stream.id);
+      }
     } catch (err) {
       toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
     }
@@ -218,35 +239,25 @@
 
   async function handleCancelScheduledPlan(key: StreamKey) {
     if (relaysStore.isCancellingPlan(key.id)) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
       const res = await relaysStore.cancelBroadcastPlan(key.id);
-      toast.success(
-        t('plan.toastCancelled', {
-          cleared: res.overrides_cleared,
-          restored: res.defaults_restored
-        })
+      notifyCancelPlanResult(
+        res.overrides_cleared,
+        res.defaults_restored,
+        key.title || maskSecret(key.stream_key)
       );
       streamKeys = streamKeys.map((k) =>
-        k.id === key.id
-          ? {
-              ...k,
-              broadcast_plan: {
-                pending_overrides: 0,
-                live_overrides: 0,
-                revertible_defaults: 0
-              }
-            }
-          : k
+        k.id === key.id ? { ...k, broadcast_plan: res.broadcast_plan ?? clearedPlanSummary() } : k
       );
       const nextRelays = { ...scheduledRelays };
       delete nextRelays[key.id];
       scheduledRelays = nextRelays;
 
-      await loadStreamKeys();
-      if (res.live) {
-        await streamsStore.fetch();
+      await tick();
+      if (document.activeElement === trigger || document.activeElement === document.body) {
+        focusAfterCancel('scheduled');
       }
-      await focusAfterCancel('scheduled');
     } catch (err) {
       toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
     }
@@ -508,7 +519,11 @@
       </button>
       <button
         type="button"
-        onclick={() => (wizardOpen = true)}
+        data-streams-wizard
+        onclick={() => {
+          wizardKeyId = null;
+          wizardOpen = true;
+        }}
         class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-semibold whitespace-nowrap text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 max-sm:flex-1"
       >
         <Icon name="clipboard-list" size={15} />
@@ -562,7 +577,7 @@
       aria-label={t('plan.scheduledHeading')}
       data-scheduled-plan-section
       tabindex="-1"
-      class="space-y-3 focus:outline-none"
+      class="space-y-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-400/60"
     >
       <div class="space-y-0.5">
         <h2 class="flex flex-wrap items-center gap-2 text-sm font-semibold text-amber-200">
@@ -582,21 +597,34 @@
           {const pendingRelays = $derived(
             keyRelays.filter((r) => typeof r.pending_override === 'boolean')
           )}
+          {const revertible = $derived(revertibleRelays(keyRelays))}
           {const keyRelaysLoading = $derived(Boolean(scheduledRelaysLoading[key.id]))}
           {const keyRelaysFailed = $derived(Boolean(scheduledRelaysError[key.id]))}
           {const cancelling = $derived(relaysStore.isCancellingPlan(key.id))}
           <Card padding="p-4 sm:p-5" class="border-amber-500/25 bg-amber-500/4">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div class="min-w-0 flex-1 space-y-2">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="truncate text-sm font-semibold text-zinc-100">{keyLabel}</span>
-                  <span class="font-mono-num rounded-md border border-white/10 bg-zinc-950/70 px-2 py-0.5 text-[11px] text-zinc-300">
-                    {key.app_name}
-                  </span>
-                  {#if authStore.isAdmin}
-                    <span class="rounded-md border border-white/10 bg-zinc-800/80 px-2 py-0.5 text-[11px] text-zinc-300">
-                      {key.username}
+                <div class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="truncate text-sm font-semibold text-zinc-100">{keyLabel}</span>
+                    {#if !key.is_enabled}
+                      <span class="inline-flex shrink-0 items-center rounded-full border border-white/10 bg-zinc-800/80 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-zinc-400">
+                        {t('common.disabled')}
+                      </span>
+                    {/if}
+                    <span class="font-mono-num rounded-md border border-white/10 bg-zinc-950/70 px-2 py-0.5 text-[11px] text-zinc-300">
+                      {key.app_name}
                     </span>
+                    {#if authStore.isAdmin}
+                      <span class="rounded-md border border-white/10 bg-zinc-800/80 px-2 py-0.5 text-[11px] text-zinc-300">
+                        {key.username}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if !key.is_enabled}
+                    <p class="text-[11px] leading-relaxed text-zinc-400">
+                      {t('plan.scheduledDisabledNote')}
+                    </p>
                   {/if}
                 </div>
 
@@ -636,34 +664,71 @@
                     </span>
                   {/if}
 
-                  {#if plan.revertible_defaults > 0}
-                    <span class="text-xs text-amber-200/90">
-                      {pendingRelays.length > 0 || plan.pending_overrides > 0
-                        ? tPlural(
-                            plan.revertible_defaults,
-                            'plan.revertibleNote_one',
-                            'plan.revertibleNote_other'
-                          )
-                        : tPlural(
-                            plan.revertible_defaults,
-                            'plan.summaryDefaults_one',
-                            'plan.summaryDefaults_other'
-                          )}
+                  {#if revertible.length > 0}
+                    {#each revertible as relay (relay.id)}
+                      <span
+                        class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/6 px-2 py-1 text-xs text-amber-200/90"
+                      >
+                        <Icon name="refresh" size={12} class="shrink-0 text-amber-300/80" />
+                        <PlatformIcon platform={relay.platform} size={13} colored />
+                        <span class="truncate">{relay.name}</span>
+                        <span class="text-amber-300/60" aria-hidden="true">·</span>
+                        <span class="shrink-0 text-[10px] font-medium whitespace-nowrap text-amber-200">
+                          {t('plan.restoreDefaultBadge', {
+                            state: relay.restore_default_to
+                              ? t('wizard.stateOn')
+                              : t('wizard.stateOff')
+                          })}
+                        </span>
+                      </span>
+                    {/each}
+                  {:else if plan.revertible_defaults > 0}
+                    <span
+                      class="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/6 px-2 py-1 text-xs text-amber-200/90"
+                    >
+                      <Icon name="refresh" size={12} class="shrink-0 text-amber-300/80" />
+                      <span>
+                        {pendingRelays.length > 0 || plan.pending_overrides > 0
+                          ? tPlural(
+                              plan.revertible_defaults,
+                              'plan.revertibleNote_one',
+                              'plan.revertibleNote_other'
+                            )
+                          : tPlural(
+                              plan.revertible_defaults,
+                              'plan.summaryDefaults_one',
+                              'plan.summaryDefaults_other'
+                            )}
+                      </span>
                     </span>
                   {/if}
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={cancelling}
-                aria-label={t('plan.cancelForKeyAria', { key: keyLabel })}
-                onclick={() => handleCancelScheduledPlan(key)}
-                class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/12 px-3.5 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:border-amber-300/55 hover:bg-amber-500/22 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:w-full"
-              >
-                <Icon name={cancelling ? 'spinner' : 'close'} size={14} />
-                <span>{cancelling ? t('plan.cancelling') : t('plan.cancelButton')}</span>
-              </button>
+              <div class="flex shrink-0 flex-wrap items-center gap-2 max-sm:w-full">
+                {#if key.is_enabled}
+                  <button
+                    type="button"
+                    disabled={cancelling}
+                    aria-label={t('plan.editForKeyAria', { key: keyLabel })}
+                    onclick={() => {
+                      wizardKeyId = key.id;
+                      focusAfterWizardRefresh = true;
+                      wizardOpen = true;
+                    }}
+                    class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-3.5 text-xs font-medium whitespace-nowrap text-zinc-100 transition-colors hover:border-white/22 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:flex-1"
+                  >
+                    <Icon name="edit" size={14} />
+                    <span>{t('plan.editButton')}</span>
+                  </button>
+                {/if}
+                <CancelPlanButton
+                  busy={cancelling}
+                  disabled={cancelling}
+                  ariaLabel={t('plan.cancelForKeyAria', { key: keyLabel })}
+                  onclick={() => handleCancelScheduledPlan(key)}
+                />
+              </div>
             </div>
           </Card>
         {/each}
@@ -723,11 +788,13 @@
         {const liveKeyPlan = $derived(
           streamKeys.find((k) => k.id === stream.stream_key_id)?.broadcast_plan
         )}
-        {const hasLiveOverrides = $derived(
-          stream.relays.some((r) => typeof r.live_override === 'boolean')
+        {const liveOverrideCount = $derived(
+          stream.relays.filter((r) => typeof r.live_override === 'boolean').length
         )}
+        {const hasLiveOverrides = $derived(liveOverrideCount > 0)}
+        {const liveDefaultsCount = $derived(liveKeyPlan?.revertible_defaults ?? 0)}
         {const hasLiveSetup = $derived(
-          hasLiveOverrides || (liveKeyPlan?.revertible_defaults ?? 0) > 0
+          hasLiveOverrides || liveDefaultsCount > 0
         )}
         {const cancellingPlan = $derived(relaysStore.isCancellingPlan(stream.stream_key_id))}
         {const streamLabel = $derived(stream.title || maskSecret(stream.stream_key))}
@@ -737,7 +804,7 @@
           <div
             tabindex="-1"
             data-stream-card={stream.id}
-            class={`border-b p-5 focus:outline-none sm:p-6 ${isStreamReconnecting ? 'border-amber-500/20 bg-amber-500/4' : 'border-white/8'}`}
+            class={`border-b p-5 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-amber-400/60 sm:p-6 ${isStreamReconnecting ? 'border-amber-500/20 bg-amber-500/4' : 'border-white/8'}`}
           >
             <div class="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
               <div class="min-w-0 space-y-2">
@@ -854,22 +921,20 @@
                   <span>{t('streams.kick')}</span>
                 </button>
                 {#if hasLiveSetup}
-                  <button
-                    type="button"
+                  <CancelPlanButton
+                    busy={cancellingPlan}
                     disabled={cancellingPlan}
-                    aria-label={t('plan.cancelForKeyAria', { key: streamLabel })}
+                    ariaLabel={t('plan.cancelForKeyAria', { key: streamLabel })}
+                    describedBy={`live-plan-hint-${stream.id}`}
+                    mobile="grow"
                     onclick={() => handleCancelLivePlan(stream)}
-                    class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 text-xs font-medium whitespace-nowrap text-amber-200 transition-colors hover:border-amber-400/50 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:w-full"
-                  >
-                    <Icon name={cancellingPlan ? 'spinner' : 'close'} size={14} />
-                    <span>{cancellingPlan ? t('plan.cancelling') : t('plan.cancelButton')}</span>
-                  </button>
+                  />
                 {/if}
                 <button
                   type="button"
                   onclick={() => toggleCollapse(stream.id)}
                   aria-expanded={isExpanded}
-                  class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium text-zinc-300 transition-colors hover:border-white/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:w-full"
+                  class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1 rounded-xl border border-white/10 bg-zinc-900/80 px-3 text-xs font-medium whitespace-nowrap text-zinc-300 transition-colors hover:border-white/20 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:flex-1"
                 >
                   <span>{t('streams.relaysCount', { connected: connectedCount, total: stream.relays.length })}</span>
                   <Icon
@@ -880,6 +945,20 @@
                 </button>
               </div>
             </div>
+
+            {#if hasLiveSetup}
+              <p
+                id={`live-plan-hint-${stream.id}`}
+                class="mt-3 flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-200/90"
+              >
+                <Icon name="info" size={12} class="mt-0.5 shrink-0 text-amber-400" />
+                <span>
+                  {t('plan.liveCancelHint', {
+                    summary: formatSetupSummaryCounts(liveOverrideCount, liveDefaultsCount)
+                  })}
+                </span>
+              </p>
+            {/if}
 
             {#if isStreamReconnecting}
               <div class="mt-4 flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
@@ -1432,9 +1511,9 @@
 <!-- Broadcast Setup Wizard -->
 <BroadcastWizard
   open={wizardOpen}
-  onclose={() => (wizardOpen = false)}
-  onchanged={() => {
-    void streamsStore.fetch();
-    void loadStreamKeys();
+  initialKeyId={wizardKeyId}
+  onclose={() => {
+    wizardOpen = false;
+    wizardKeyId = null;
   }}
 />

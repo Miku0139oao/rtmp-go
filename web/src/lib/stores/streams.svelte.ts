@@ -15,24 +15,40 @@ class StreamsStore {
   // snapshotVersion is incremented whenever a WebSocket snapshot is applied.
   // A REST fetch started before that snapshot carries older data and is dropped.
   private snapshotVersion = 0;
+  // fetchSeq guards overlapping REST fetches so an earlier response cannot
+  // overwrite a newer fetch's state or clear its loading indicator.
+  private fetchSeq = 0;
 
   async fetch(): Promise<void> {
+    const seq = ++this.fetchSeq;
     const gen = this.generation;
     const snapAtStart = this.snapshotVersion;
     this.loading = true;
     this.error = null;
     try {
       const res = await api.listStreams();
-      if (gen !== this.generation || snapAtStart !== this.snapshotVersion) return;
+      if (
+        seq !== this.fetchSeq ||
+        gen !== this.generation ||
+        snapAtStart !== this.snapshotVersion
+      ) {
+        return;
+      }
       this.items = Array.isArray(res.streams) ? res.streams : [];
       this.loaded = true;
       this.lastUpdatedAt = Date.now();
     } catch (err) {
-      if (gen !== this.generation || snapAtStart !== this.snapshotVersion) return;
+      if (
+        seq !== this.fetchSeq ||
+        gen !== this.generation ||
+        snapAtStart !== this.snapshotVersion
+      ) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) return;
       this.error = err instanceof Error ? err.message : t('errors.loadStreamsFailed');
     } finally {
-      if (gen === this.generation) {
+      if (seq === this.fetchSeq && gen === this.generation) {
         this.loading = false;
       }
     }

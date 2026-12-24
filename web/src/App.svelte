@@ -9,6 +9,7 @@
   import { router } from './lib/stores/router.svelte';
   import { statsStore } from './lib/stores/stats.svelte';
   import { streamsStore } from './lib/stores/streams.svelte';
+  import { toast } from './lib/stores/toast.svelte';
   import AccessLog from './routes/AccessLog.svelte';
   import Alerts from './routes/Alerts.svelte';
   import AuditLog from './routes/AuditLog.svelte';
@@ -42,6 +43,7 @@
       lastAuthUserId = userId;
       statsStore.reset();
       streamsStore.reset();
+      toast.reset();
     }
     if (authStore.isAuthenticated) {
       statsStore.start();
@@ -234,7 +236,10 @@
         </div>
       {/if}
 
-      <main class="mx-auto w-full max-w-[1440px] flex-1 px-4 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-6 lg:px-8 lg:py-8">
+      <main
+        tabindex="-1"
+        class="mx-auto w-full max-w-[1440px] flex-1 px-4 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] focus:outline-none sm:px-6 sm:py-6 lg:px-8 lg:py-8"
+      >
         {#if router.path === '/'}
           <Dashboard />
         {:else if router.path === '/streams'}

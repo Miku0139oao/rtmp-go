@@ -1,7 +1,16 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { api, ApiError } from '../lib/api';
+  import {
+    clearedPlanSummary,
+    formatSetupSummaryCounts,
+    getPlanSummary,
+    notifyCancelPlanResult,
+    revertibleRelays,
+    streamKeyLabel as formatKeyLabel
+  } from '../lib/broadcastPlan';
   import BroadcastWizard from '../lib/components/BroadcastWizard.svelte';
+  import CancelPlanButton from '../lib/components/CancelPlanButton.svelte';
   import Card from '../lib/components/Card.svelte';
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import CopyButton from '../lib/components/CopyButton.svelte';
@@ -35,7 +44,6 @@
     getRelayErrorClassBadge,
     getRelayStateMeta,
     type BroadcastPlanResponse,
-    type BroadcastPlanSummary,
     type Platform,
     type Relay,
     type RelayState,
@@ -65,6 +73,12 @@
   let perKeyRelays = $state<Record<number, Relay[]>>({});
   let pendingClearIds = $state<Record<string, boolean>>({});
   let wizardOpen = $state(false);
+  let wizardKeyId = $state<number | null>(null);
+  let destroyed = false;
+  // Set when the wizard is opened from a key card's edit button; if applying
+  // clears the setup strip (and its edit button), focus moves to the key card
+  // instead of falling back to <body>.
+  let focusKeyAfterWizardRefresh: number | null = null;
 
   // Admin user list for owner selector & display
   let users = $state<User[]>([]);
@@ -182,31 +196,6 @@
     return remaining !== null
       ? t('streams.stateReconnectingCountdown', { seconds: remaining })
       : t('streams.stateReconnecting');
-  }
-
-  function formatKeyLabel(item: StreamKey): string {
-    return item.title || maskSecret(item.stream_key);
-  }
-
-  function getPlanSummary(item: StreamKey): BroadcastPlanSummary {
-    return (
-      item.broadcast_plan ?? {
-        pending_overrides: 0,
-        live_overrides: 0,
-        revertible_defaults: 0
-      }
-    );
-  }
-
-  function formatSetupSummaryCounts(overrides: number, defaults: number): string {
-    const parts: string[] = [];
-    if (overrides > 0) {
-      parts.push(tPlural(overrides, 'plan.summaryOverrides_one', 'plan.summaryOverrides_other'));
-    }
-    if (defaults > 0) {
-      parts.push(tPlural(defaults, 'plan.summaryDefaults_one', 'plan.summaryDefaults_other'));
-    }
-    return parts.join(t('plan.summaryCountsSeparator'));
   }
 
   function visibleBoundKeys(relay: Relay): StreamKey[] {
@@ -656,6 +645,7 @@
   }
 
   async function loadPerKeyRelays(keyList: StreamKey[], relayList: Relay[]) {
+    if (destroyed) return;
     const seq = ++perKeyRequestSeq;
     const boundIdSet = new Set<number>();
     for (const r of relayList) {
@@ -663,18 +653,21 @@
         boundIdSet.add(id);
       }
     }
-    const targetKeys = keyList.filter(
-      (k) => boundIdSet.has(k.id) && !liveStreamByKeyId.has(k.id)
-    );
+    // Fetch per-key relay state only for offline bound keys with an active
+    // broadcast setup (overrides or revertible default changes).
+    const targetKeys = keyList.filter((k) => {
+      if (!boundIdSet.has(k.id) || liveStreamByKeyId.has(k.id)) return false;
+      const summary = getPlanSummary(k);
+      return (
+        summary.pending_overrides > 0 ||
+        summary.live_overrides > 0 ||
+        summary.revertible_defaults > 0
+      );
+    });
+    const targetIds = new Set(targetKeys.map((k) => k.id));
     if (targetKeys.length === 0) {
-      if (seq === perKeyRequestSeq) {
-        const next: Record<number, Relay[]> = {};
-        for (const k of keyList) {
-          if (boundIdSet.has(k.id) && perKeyRelays[k.id]) {
-            next[k.id] = perKeyRelays[k.id];
-          }
-        }
-        perKeyRelays = next;
+      if (!destroyed && seq === perKeyRequestSeq) {
+        perKeyRelays = {};
       }
       return;
     }
@@ -689,28 +682,44 @@
         }
       })
     );
-    if (seq !== perKeyRequestSeq) return;
-    const next: Record<number, Relay[]> = { ...perKeyRelays };
-    const validIds = new Set(keyList.map((k) => k.id));
-    for (const existingId of Object.keys(next)) {
-      if (!validIds.has(Number(existingId))) {
-        delete next[Number(existingId)];
+    if (destroyed || seq !== perKeyRequestSeq) return;
+    const next: Record<number, Relay[]> = {};
+    for (const existingIdStr of Object.keys(perKeyRelays)) {
+      const existingId = Number(existingIdStr);
+      if (targetIds.has(existingId)) {
+        next[existingId] = perKeyRelays[existingId];
       }
     }
     for (const entry of entries) {
       if (!entry) continue;
-      next[entry[0]] = entry[1];
+      if (targetIds.has(entry[0])) {
+        next[entry[0]] = entry[1];
+      }
     }
     perKeyRelays = next;
   }
 
   async function refreshAll() {
+    if (destroyed) return;
     const [nextRelays, nextKeys] = await Promise.all([
       loadRelays(),
       loadKeys(),
       streamsStore.fetch()
     ]);
+    if (destroyed || (nextRelays === null && nextKeys === null)) return;
+    // Reconcile per-key relay detail with whatever did load, so a plan cleared
+    // by a successful loadKeys is not hidden by a failed loadRelays (and vice
+    // versa).
     await loadPerKeyRelays(nextKeys ?? keys, nextRelays ?? relays);
+    const focusKeyId = focusKeyAfterWizardRefresh;
+    if (focusKeyId !== null) {
+      focusKeyAfterWizardRefresh = null;
+      await tick();
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        document.querySelector<HTMLElement>(`[data-key-card="${focusKeyId}"]`)?.focus();
+      }
+    }
   }
 
   onMount(() => {
@@ -731,6 +740,7 @@
       nowMs = statsStore.serverNowMs;
     }, 1000);
     return () => {
+      destroyed = true;
       clearInterval(serverInfoTimer);
       clearInterval(nowTimer);
       clearAllRevealedSecrets();
@@ -750,6 +760,7 @@
     const version = relaysStore.planVersion;
     if (version === seenPlanVersion) return;
     seenPlanVersion = version;
+    if (destroyed) return;
     untrack(() => {
       void refreshAll();
     });
@@ -1044,13 +1055,17 @@
         { relay_id: relay.id, enabled: bindingOn, remember_default: false }
       ]);
       perKeyRelays = { ...perKeyRelays, [res.stream_key_id]: res.relays };
+      if (res.broadcast_plan) {
+        keys = keys.map((k) =>
+          k.id === res.stream_key_id ? { ...k, broadcast_plan: res.broadcast_plan } : k
+        );
+      }
       toast.success(
         t('targets.toastPendingCleared', {
           key: formatKeyLabel(key),
           relay: relay.name
         })
       );
-      await refreshAll();
     } catch (err) {
       toast.error(
         err instanceof Error && err.message ? err.message : t('targets.toastPendingClearFailed')
@@ -1068,32 +1083,24 @@
 
   async function handleCancelPlanForKey(item: StreamKey) {
     if (relaysStore.isCancellingPlan(item.id)) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
       const res = await relaysStore.cancelBroadcastPlan(item.id);
       perKeyRelays = { ...perKeyRelays, [res.stream_key_id]: res.relays };
       keys = keys.map((k) =>
-        k.id === item.id
-          ? {
-              ...k,
-              broadcast_plan: {
-                pending_overrides: 0,
-                live_overrides: 0,
-                revertible_defaults: 0
-              }
-            }
-          : k
+        k.id === item.id ? { ...k, broadcast_plan: res.broadcast_plan ?? clearedPlanSummary() } : k
       );
-      toast.success(
-        t('plan.toastCancelled', {
-          cleared: res.overrides_cleared,
-          restored: res.defaults_restored
-        })
+      notifyCancelPlanResult(
+        res.overrides_cleared,
+        res.defaults_restored,
+        formatKeyLabel(item)
       );
-      await refreshAll();
       // The strip (and its cancel button) is gone now: keep focus inside the
       // key card instead of letting it fall back to <body>.
       await tick();
-      document.querySelector<HTMLElement>(`[data-key-card="${item.id}"]`)?.focus();
+      if (document.activeElement === trigger || document.activeElement === document.body) {
+        document.querySelector<HTMLElement>(`[data-key-card="${item.id}"]`)?.focus();
+      }
     } catch (err) {
       toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
     }
@@ -1515,7 +1522,10 @@
     <div class="flex flex-wrap items-center gap-2 max-sm:w-full">
       <button
         type="button"
-        onclick={() => (wizardOpen = true)}
+        onclick={() => {
+          wizardKeyId = null;
+          wizardOpen = true;
+        }}
         class="inline-flex min-h-[42px] shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/12 bg-zinc-900 px-4 text-sm font-medium whitespace-nowrap text-zinc-100 transition-colors hover:border-white/22 hover:bg-zinc-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:flex-1"
       >
         <Icon name="clipboard-list" size={16} />
@@ -2438,6 +2448,7 @@
           )}
           {const planDefaultsCount = $derived(planSummary.revertible_defaults)}
           {const hasPlanSetup = $derived(planOverridesCount > 0 || planDefaultsCount > 0)}
+          {const keyRevertible = $derived(revertibleRelays(keyPlanRelays))}
           {const cancellingPlan = $derived(relaysStore.isCancellingPlan(item.id))}
 
           <Card padding="p-5" class="flex min-w-0 flex-col gap-3.5">
@@ -2445,7 +2456,7 @@
             <div
               tabindex="-1"
               data-key-card={item.id}
-              class="flex items-start justify-between gap-3 focus:outline-none"
+              class="flex items-start justify-between gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60"
             >
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
@@ -2581,6 +2592,63 @@
               </p>
             {/if}
 
+            <!-- Broadcast Setup Summary Strip -->
+            {#if hasPlanSetup}
+              <div class="flex flex-col gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-amber-100">
+                    <span class="font-medium text-amber-200">{t('plan.summaryLabel')}</span>
+                    <span class="text-amber-300/60" aria-hidden="true">·</span>
+                    <span class="text-amber-100/90">
+                      {formatSetupSummaryCounts(planOverridesCount, planDefaultsCount)}
+                    </span>
+                  </div>
+                  {#if keyRevertible.length > 0}
+                    <div class="flex flex-wrap gap-1.5">
+                      {#each keyRevertible as r (r.id)}
+                        <span class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/6 px-2 py-0.5 text-[11px] text-amber-200/90">
+                          <PlatformIcon platform={r.platform} size={12} colored />
+                          <span class="truncate">{r.name}</span>
+                          <span class="text-amber-300/60" aria-hidden="true">·</span>
+                          <span class="shrink-0 font-medium whitespace-nowrap text-amber-200">
+                            {t('plan.restoreDefaultBadge', {
+                              state: r.restore_default_to
+                                ? t('wizard.stateOn')
+                                : t('wizard.stateOff')
+                            })}
+                          </span>
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+                <div class="flex shrink-0 flex-wrap items-center gap-2 max-sm:w-full">
+                  {#if item.is_enabled}
+                    <button
+                      type="button"
+                      disabled={cancellingPlan}
+                      aria-label={t('plan.editForKeyAria', { key: formatKeyLabel(item) })}
+                      onclick={() => {
+                        wizardKeyId = item.id;
+                        focusKeyAfterWizardRefresh = item.id;
+                        wizardOpen = true;
+                      }}
+                      class="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-zinc-900 px-3 text-xs font-medium whitespace-nowrap text-zinc-100 transition-colors hover:border-white/22 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:flex-1"
+                    >
+                      <Icon name="edit" size={14} />
+                      <span>{t('plan.editButton')}</span>
+                    </button>
+                  {/if}
+                  <CancelPlanButton
+                    busy={cancellingPlan}
+                    disabled={cancellingPlan}
+                    ariaLabel={t('plan.cancelForKeyAria', { key: formatKeyLabel(item) })}
+                    onclick={() => handleCancelPlanForKey(item)}
+                  />
+                </div>
+              </div>
+            {/if}
+
             <!-- Applied Relay Targets (read-only chips) -->
             <div class="space-y-1.5">
               <div class="text-[11px] font-medium text-zinc-400">{t('targets.appliedRelaysLabel')}</div>
@@ -2623,7 +2691,9 @@
                       title={chipTitle}
                       class={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-xs ${
                         hasLiveOverride || hasPendingOverride
-                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-100'
+                          ? hasPlanSetup
+                            ? 'border-amber-500/25 bg-zinc-900/90 text-zinc-200'
+                            : 'border-amber-500/35 bg-amber-500/10 text-amber-100'
                           : chipDisabled
                             ? 'border-white/8 bg-zinc-900/50 text-zinc-400'
                             : 'border-white/10 bg-zinc-900/90 text-zinc-200'
@@ -2666,29 +2736,6 @@
                 </div>
               {/if}
             </div>
-
-            <!-- Broadcast Setup Summary Strip -->
-            {#if hasPlanSetup}
-              <div class="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
-                <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-amber-100">
-                  <span class="font-medium text-amber-200">{t('plan.summaryLabel')}</span>
-                  <span class="text-amber-300/60" aria-hidden="true">·</span>
-                  <span class="text-amber-100/90">
-                    {formatSetupSummaryCounts(planOverridesCount, planDefaultsCount)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  disabled={cancellingPlan}
-                  aria-label={t('plan.cancelForKeyAria', { key: formatKeyLabel(item) })}
-                  onclick={() => handleCancelPlanForKey(item)}
-                  class="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:border-amber-300/55 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:min-h-[40px] max-sm:w-full"
-                >
-                  <Icon name={cancellingPlan ? 'spinner' : 'close'} size={13} />
-                  <span>{cancellingPlan ? t('plan.cancelling') : t('plan.cancelButton')}</span>
-                </button>
-              </div>
-            {/if}
 
             <!-- Footer Actions -->
             <div class="mt-auto flex flex-wrap items-center justify-end gap-1.5 border-t border-white/6 pt-2.5 text-xs">
@@ -3532,9 +3579,10 @@
 <!-- Broadcast Setup Wizard -->
 <BroadcastWizard
   open={wizardOpen}
-  onclose={() => (wizardOpen = false)}
-  onapplied={handleWizardApplied}
-  onchanged={() => {
-    void refreshAll();
+  initialKeyId={wizardKeyId}
+  onclose={() => {
+    wizardOpen = false;
+    wizardKeyId = null;
   }}
+  onapplied={handleWizardApplied}
 />
