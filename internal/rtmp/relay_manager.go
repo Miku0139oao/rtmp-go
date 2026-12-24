@@ -489,12 +489,18 @@ func (m *RelayManager) SetLiveOverrides(streamKeyID int64, overrides map[int64]*
 // caller follows with a batch sync so every affected target is re-elected once
 // against the restored persistent switches. The boolean reports whether a live
 // relay session existed (false when the key is offline or its session stopped).
+// Parked switches are counted only while they are still reclaimable (inside the
+// reclaim window and with the replacement stream registered in the hub), so
+// the count matches LiveOverrides and ClearLiveOverridesFor; stale parked
+// entries are still discarded either way.
 func (m *RelayManager) ClearLiveOverrides(streamKeyID int64) (int, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cleared := 0
 	if parked, has := m.pendingOverrides[streamKeyID]; has {
-		cleared += len(parked.overrides)
+		if time.Since(parked.at) <= m.reclaimWindow && m.hub != nil && m.hub.FindByStreamKeyID(streamKeyID) != nil {
+			cleared += len(parked.overrides)
+		}
 		delete(m.pendingOverrides, streamKeyID)
 	}
 	sess := m.sessions[streamKeyID]
@@ -509,6 +515,110 @@ func (m *RelayManager) ClearLiveOverrides(streamKeyID int64) (int, bool) {
 	cleared += len(sess.overrides)
 	clear(sess.overrides)
 	return cleared, true
+}
+
+// ClearLiveOverridesFor removes the listed targets' temporary per-broadcast
+// switches from streamKeyID's live session (if any) and from switches parked
+// for a replacement publish of the same key, returning how many were removed;
+// other targets' switches are left untouched. It does not reconcile; the caller
+// follows with a batch sync. Like ClearLiveOverrides, parked switches are
+// counted only while they are still reclaimable (inside the reclaim window and
+// with the replacement stream registered in the hub); stale parked entries are
+// still discarded either way.
+func (m *RelayManager) ClearLiveOverridesFor(streamKeyID int64, targetIDs []int64) int {
+	if len(targetIDs) == 0 {
+		return 0
+	}
+	listed := make(map[int64]struct{}, len(targetIDs))
+	for _, id := range targetIDs {
+		listed[id] = struct{}{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cleared := 0
+	if parked, has := m.pendingOverrides[streamKeyID]; has {
+		reclaimable := time.Since(parked.at) <= m.reclaimWindow && m.hub != nil && m.hub.FindByStreamKeyID(streamKeyID) != nil
+		for id := range listed {
+			if _, ok := parked.overrides[id]; ok {
+				delete(parked.overrides, id)
+				if reclaimable {
+					cleared++
+				}
+			}
+		}
+		if len(parked.overrides) == 0 {
+			delete(m.pendingOverrides, streamKeyID)
+		} else {
+			m.pendingOverrides[streamKeyID] = parked
+		}
+	}
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return cleared
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.stopped {
+		return cleared
+	}
+	for id := range listed {
+		if _, ok := sess.overrides[id]; ok {
+			delete(sess.overrides, id)
+			cleared++
+		}
+	}
+	return cleared
+}
+
+// SetLiveOverridesAndTargets installs the latest target list and the given
+// temporary per-broadcast switches together on streamKeyID's live session and
+// reconciles every affected target once. It is the recovery path for an apply
+// whose live session still held a stale target list; it returns false when
+// there is no live session, the session is stopping, or an override names a
+// target absent from targets (leaving the session untouched).
+func (m *RelayManager) SetLiveOverridesAndTargets(streamKeyID int64, targets []RelayTargetConfig, overrides map[int64]*bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess := m.sessions[streamKeyID]
+	if sess == nil {
+		return false
+	}
+	inTargets := make(map[int64]struct{}, len(targets))
+	for _, t := range targets {
+		inTargets[t.ID] = struct{}{}
+	}
+	for id := range overrides {
+		if _, ok := inTargets[id]; !ok {
+			return false
+		}
+	}
+	sess.mu.Lock()
+	stopped := sess.stopped
+	sess.mu.Unlock()
+	if stopped {
+		return false
+	}
+	affected := sess.setTargets(targets)
+	sess.mu.Lock()
+	if sess.stopped {
+		sess.mu.Unlock()
+		return false
+	}
+	for id, v := range overrides {
+		if _, ok := inTargets[id]; !ok {
+			continue
+		}
+		if v == nil {
+			delete(sess.overrides, id)
+		} else {
+			sess.overrides[id] = *v
+		}
+	}
+	sess.mu.Unlock()
+	for _, id := range affected {
+		m.reconcileTargetLocked(id)
+	}
+	return true
 }
 
 // LiveOverrides returns a copy of the temporary per-broadcast relay switches

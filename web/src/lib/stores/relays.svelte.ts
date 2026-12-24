@@ -6,6 +6,11 @@ import type {
   Relay
 } from '../types';
 import { streamsStore } from './streams.svelte';
+import { toast } from './toast.svelte';
+
+export function planToastKey(streamKeyId: number): string {
+  return `plan:${streamKeyId}`;
+}
 
 class RelaysStore {
   pendingToggleIds = $state<Record<number, boolean>>({});
@@ -20,6 +25,9 @@ class RelaysStore {
   // (Active Streams, Relay Targets) can reload even when the action came from
   // a toast or wizard whose own page has since been unmounted.
   planVersion = $state(0);
+  // Per-key revision counter so a persistent undo toast can tell when its key
+  // was modified elsewhere after the toast was created.
+  planRevision = $state<Record<number, number>>({});
 
   private bindingKey(relayId: number, streamKeyId: number): string {
     return `${relayId}:${streamKeyId}`;
@@ -134,6 +142,10 @@ class RelaysStore {
     try {
       const res = await api.setBroadcastPlan(streamKeyId, targets);
       this.planVersion++;
+      this.planRevision = {
+        ...this.planRevision,
+        [streamKeyId]: (this.planRevision[streamKeyId] ?? 0) + 1
+      };
       if (res.live) {
         streamsStore.updateStreamRelays(res.stream_key_id, res.relays);
       }
@@ -150,9 +162,14 @@ class RelaysStore {
     try {
       const res = await api.cancelBroadcastPlan(streamKeyId);
       this.planVersion++;
+      this.planRevision = {
+        ...this.planRevision,
+        [streamKeyId]: (this.planRevision[streamKeyId] ?? 0) + 1
+      };
       if (res.live) {
         streamsStore.updateStreamRelays(res.stream_key_id, res.relays);
       }
+      toast.dismissByKey(planToastKey(streamKeyId));
       return res;
     } finally {
       const next = { ...this.pendingCancelPlanIds };

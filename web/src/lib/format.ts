@@ -1,4 +1,4 @@
-import { getIntlLocale, t } from './i18n/index.svelte';
+import { getIntlLocale, t, tPlural } from './i18n/index.svelte';
 import type { ServerInfo } from './types';
 
 export function formatMbps(bps: number): string {
@@ -203,6 +203,34 @@ export function validateWebhookUrl(url: string): string | null {
     return t('validation.webhookUrlInvalid');
   }
   return null;
+}
+
+export function formatCancelPlanResult(
+  cleared: number,
+  restored: number,
+  key: string
+): { message: string; noop: boolean } {
+  if (cleared <= 0 && restored <= 0) {
+    return { message: t('plan.toastCancelledNoChanges', { key }), noop: true };
+  }
+  const parts: string[] = [];
+  if (cleared > 0) {
+    parts.push(
+      tPlural(cleared, 'plan.toastClearedOverrides_one', 'plan.toastClearedOverrides_other')
+    );
+  }
+  if (restored > 0) {
+    parts.push(
+      tPlural(restored, 'plan.toastRestoredDefaults_one', 'plan.toastRestoredDefaults_other')
+    );
+  }
+  return {
+    message: t('plan.toastCancelled', {
+      key,
+      detail: parts.join(t('plan.summaryCountsSeparator'))
+    }),
+    noop: false
+  };
 }
 
 export function relayErrorHint(lastError: string | null | undefined): string | null {

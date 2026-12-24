@@ -88,6 +88,26 @@ func (rt *Router) annotateBroadcastPlan(ctx context.Context, keys []db.StreamKey
 	}
 }
 
+// broadcastPlanSummaryFor returns the broadcast_plan summary of one stream
+// key: scheduled next-broadcast overrides and revertible persistent defaults
+// from the database, live overrides from the key's live relay session (or
+// switches parked for its replacement publish). A lookup failure logs and
+// reports zero counts instead of failing the caller.
+func (rt *Router) broadcastPlanSummaryFor(ctx context.Context, keyID int64) db.BroadcastPlanSummary {
+	counts, err := rt.db.GetRelayPlanCounts(ctx, keyID)
+	if err != nil {
+		log.Printf("api: relay plan counts for stream key %d: %v", keyID, err)
+	}
+	summary := db.BroadcastPlanSummary{
+		PendingOverrides:   counts.PendingOverrides,
+		RevertibleDefaults: counts.RevertibleDefaults,
+	}
+	if rt.relays != nil {
+		summary.LiveOverrides = len(rt.relays.LiveOverrides(keyID))
+	}
+	return summary
+}
+
 func (rt *Router) streamKeyView(ctx context.Context, k *db.StreamKey) *db.StreamKey {
 	cp := *k
 	cp.IsLive = rt.hub.FindByStreamKeyID(cp.ID) != nil

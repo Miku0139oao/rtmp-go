@@ -838,6 +838,53 @@ GROUP BY u.stream_key_id`)
 	return out, rows.Err()
 }
 
+// GetRelayPlanCounts returns the broadcast setup counts of one stream key,
+// using the same predicates as ListRelayPlanCounts.
+func (d *DB) GetRelayPlanCounts(ctx context.Context, streamKeyID int64) (RelayPlanCounts, error) {
+	var out RelayPlanCounts
+	if err := d.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM stream_key_relay_plans WHERE stream_key_id = ?`, streamKeyID).
+		Scan(&out.PendingOverrides); err != nil {
+		return out, err
+	}
+	if err := d.sql.QueryRowContext(ctx, `
+SELECT COUNT(*)
+FROM stream_key_relay_plan_undo u
+JOIN stream_key_relays skr ON skr.stream_key_id = u.stream_key_id AND skr.relay_target_id = u.relay_target_id
+WHERE u.stream_key_id = ? AND skr.is_enabled = u.new_default`, streamKeyID).
+		Scan(&out.RevertibleDefaults); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// ListRelayPlanUndo returns the persistent per-key switches a broadcast-setup
+// cancel would restore right now (relay target id -> value to restore), using
+// the same revertibility predicate as ListRelayPlanCounts: undo rows whose
+// binding still holds the new_default recorded by the remember_default apply.
+// Live overrides are in-memory and not included.
+func (d *DB) ListRelayPlanUndo(ctx context.Context, streamKeyID int64) (map[int64]bool, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+SELECT u.relay_target_id, u.prev_default
+FROM stream_key_relay_plan_undo u
+JOIN stream_key_relays skr ON skr.stream_key_id = u.stream_key_id AND skr.relay_target_id = u.relay_target_id
+WHERE u.stream_key_id = ? AND skr.is_enabled = u.new_default`, streamKeyID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]bool)
+	for rows.Next() {
+		var relayID int64
+		var prev bool
+		if err := rows.Scan(&relayID, &prev); err != nil {
+			return nil, err
+		}
+		out[relayID] = prev
+	}
+	return out, rows.Err()
+}
+
 // ListRelayBindingStates returns every binding grouped by relay target id
 // (each list sorted by stream key id), including each binding's persistent
 // per-key switch state. Targets without bindings are absent.

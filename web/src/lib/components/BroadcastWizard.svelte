@@ -1,20 +1,29 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { api, ApiError } from '../api';
-  import { computeGraceRemainingSeconds, maskSecret } from '../format';
+  import {
+    clearedPlanSummary,
+    formatSetupSummaryCounts,
+    getPlanSummary,
+    notifyCancelPlanResult,
+    relayPlanSignature,
+    revertibleRelays,
+    streamKeyLabel as formatKeyLabel
+  } from '../broadcastPlan';
+  import { computeGraceRemainingSeconds } from '../format';
   import { t, tPlural } from '../i18n/index.svelte';
   import { authStore } from '../stores/auth.svelte';
-  import { relaysStore } from '../stores/relays.svelte';
+  import { planToastKey, relaysStore } from '../stores/relays.svelte';
   import { statsStore } from '../stores/stats.svelte';
   import { streamsStore } from '../stores/streams.svelte';
   import { toast } from '../stores/toast.svelte';
   import type {
     BroadcastPlanResponse,
-    BroadcastPlanSummary,
     BroadcastPlanTarget,
     Relay,
     StreamKey
   } from '../types';
+  import CancelPlanButton from './CancelPlanButton.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import PlatformIcon from './PlatformIcon.svelte';
@@ -30,14 +39,14 @@
 
   let {
     open,
+    initialKeyId = null,
     onclose,
-    onapplied,
-    onchanged
+    onapplied
   }: {
     open: boolean;
+    initialKeyId?: number | null;
     onclose: () => void;
     onapplied?: (result: BroadcastPlanResponse) => void | Promise<void>;
-    onchanged?: () => void | Promise<void>;
   } = $props();
 
   let step = $state<WizardStep>(1);
@@ -60,7 +69,11 @@
   // Step 3: submit
   let submitting = $state(false);
   let cancellingLocal = $state(false);
+  let cancellingKeyId = $state<number | null>(null);
   let submitError = $state<string | null>(null);
+
+  // Captured on the closed -> open transition so Step 1 can jump straight to Step 2.
+  let openInitialKeyId: number | null = null;
 
   // Focus management: moving between steps replaces the footer buttons, so
   // focus is moved to the step content/alert instead of falling back to <body>.
@@ -91,34 +104,9 @@
     return k.is_enabled && (liveStreamByKeyId.has(k.id) || k.is_live);
   }
 
-  function formatKeyLabel(k: StreamKey): string {
-    return k.title || maskSecret(k.stream_key);
-  }
-
-  function getPlanSummary(k: StreamKey): BroadcastPlanSummary {
-    return (
-      k.broadcast_plan ?? {
-        pending_overrides: 0,
-        live_overrides: 0,
-        revertible_defaults: 0
-      }
-    );
-  }
-
   function hasPlanSetup(k: StreamKey): boolean {
     const p = getPlanSummary(k);
     return p.pending_overrides > 0 || p.live_overrides > 0 || p.revertible_defaults > 0;
-  }
-
-  function formatSetupSummaryCounts(overrides: number, defaults: number): string {
-    const parts: string[] = [];
-    if (overrides > 0) {
-      parts.push(tPlural(overrides, 'plan.summaryOverrides_one', 'plan.summaryOverrides_other'));
-    }
-    if (defaults > 0) {
-      parts.push(tPlural(defaults, 'plan.summaryDefaults_one', 'plan.summaryDefaults_other'));
-    }
-    return parts.join(t('plan.summaryCountsSeparator'));
   }
 
   const selectedKeyPlanSummary = $derived(selectedKey ? getPlanSummary(selectedKey) : null);
@@ -153,6 +141,10 @@
 
   const cancelPlanBusy = $derived(
     cancellingLocal || (selectedKey ? relaysStore.isCancellingPlan(selectedKey.id) : false)
+  );
+
+  const selectedKeyRevertibleRelays = $derived(
+    selectedKey && loadedRelaysForKeyId === selectedKey.id ? revertibleRelays(relays) : []
   );
 
   function canManageRelay(relay: Relay): boolean {
@@ -198,6 +190,62 @@
 
   const actionableRelays = $derived(relays.filter((r) => r.is_enabled && canManageRelay(r)));
   const unchangedRelays = $derived(relays.filter((r) => !r.is_enabled || !canManageRelay(r)));
+
+  const draftsDirty = $derived.by(() => {
+    if (!selectedKey || loadedRelaysForKeyId !== selectedKey.id || loadedLiveForKey === null) {
+      return false;
+    }
+    const baseline = buildInitialDrafts(relays, loadedLiveForKey);
+    for (const r of actionableRelays) {
+      const d = drafts[r.id];
+      const b = baseline[r.id];
+      if (d && b && (d.enabled !== b.enabled || d.rememberDefault !== b.rememberDefault)) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  type ActionableRow = {
+    relay: Relay;
+    bindingOn: boolean;
+    draft: RelayDraft;
+    existing: boolean | undefined;
+    differs: boolean;
+    desired: boolean | undefined;
+    defaultChanged: boolean;
+    changed: boolean;
+    clearedOverride: boolean;
+  };
+
+  const actionableRows = $derived.by((): ActionableRow[] => {
+    const liveNow = loadedLiveForKey ?? selectedKeyIsLive;
+    return actionableRelays.map((relay) => {
+      const bindingOn = getBindingEnabled(relay);
+      const draft = getDraft(relay);
+      const existing = liveNow ? relay.live_override : relay.pending_override;
+      const differs = draft.enabled !== bindingOn;
+      const desired = differs ? draft.enabled : undefined;
+      const defaultChanged = differs && draft.rememberDefault;
+      const changed = defaultChanged || desired !== existing;
+      const clearedOverride =
+        changed && desired === undefined && existing !== undefined && !defaultChanged;
+      return {
+        relay,
+        bindingOn,
+        draft,
+        existing,
+        differs,
+        desired,
+        defaultChanged,
+        changed,
+        clearedOverride
+      };
+    });
+  });
+
+  const changedRows = $derived(actionableRows.filter((row) => row.changed));
+  const unchangedActionableRows = $derived(actionableRows.filter((row) => !row.changed));
 
   const canAdvanceFromStep1 = $derived(
     selectedKey !== null && selectedKey.is_enabled && !keysLoading
@@ -251,11 +299,13 @@
     drafts = {};
     submitting = false;
     cancellingLocal = false;
+    cancellingKeyId = null;
     submitError = null;
   }
 
-  async function resetAndLoadKeys() {
+  async function resetAndLoadKeys(requestedKeyId: number | null) {
     resetTransient();
+    openInitialKeyId = requestedKeyId;
     await loadKeys(true);
   }
 
@@ -264,18 +314,20 @@
     const isOpen = open;
     if (isOpen && !wasOpen) {
       wasOpen = true;
+      const requestedKeyId = untrack(() => initialKeyId ?? null);
       untrack(() => {
-        void resetAndLoadKeys();
+        void resetAndLoadKeys(requestedKeyId);
       });
     } else if (!isOpen && wasOpen) {
       wasOpen = false;
+      openInitialKeyId = null;
       untrack(() => {
         resetTransient();
       });
     }
   });
 
-  async function loadKeys(autoSelectSingleLive = false) {
+  async function loadKeys(autoSelect = false) {
     const seq = ++keysSeq;
     keysLoading = true;
     keysError = null;
@@ -285,10 +337,28 @@
       const list = Array.isArray(res.stream_keys) ? res.stream_keys : [];
       keys = list;
 
-      if (autoSelectSingleLive) {
+      if (openInitialKeyId !== null) {
+        const requestedId = openInitialKeyId;
+        openInitialKeyId = null;
+        const target = list.find((k) => k.id === requestedId && k.is_enabled);
+        if (target) {
+          selectedKeyId = target.id;
+          step = 2;
+          void focusSelector('[data-wizard-step-content]');
+          void loadRelaysForSelectedKey(false);
+          return;
+        }
+      }
+
+      if (autoSelect && selectedKeyId === null) {
         const liveEnabled = list.filter((k) => isKeyLive(k));
         if (liveEnabled.length === 1) {
           selectedKeyId = liveEnabled[0].id;
+        } else {
+          const enabledKeys = list.filter((k) => k.is_enabled);
+          if (enabledKeys.length === 1) {
+            selectedKeyId = enabledKeys[0].id;
+          }
         }
       } else if (selectedKeyId !== null) {
         const stillValid = list.find((k) => k.id === selectedKeyId && k.is_enabled);
@@ -461,59 +531,75 @@
     onclose();
   }
 
+  async function handleCancelDisabledPlan(key: StreamKey) {
+    if (cancellingLocal || relaysStore.isCancellingPlan(key.id)) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancellingLocal = true;
+    cancellingKeyId = key.id;
+    try {
+      const res = await relaysStore.cancelBroadcastPlan(key.id);
+      notifyCancelPlanResult(res.overrides_cleared, res.defaults_restored, formatKeyLabel(key));
+      keys = keys.map((k) =>
+        k.id === key.id ? { ...k, broadcast_plan: res.broadcast_plan ?? clearedPlanSummary() } : k
+      );
+      await tick();
+      const active = document.activeElement;
+      if (active === trigger || active === null || active === document.body) {
+        document.querySelector<HTMLElement>('[data-wizard-step-content]')?.focus();
+      }
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+    } finally {
+      cancellingLocal = false;
+      cancellingKeyId = null;
+    }
+  }
+
   async function handleCancelPlanInWizard() {
     if (!selectedKey || submitting || relaysStore.isCancellingPlan(selectedKey.id) || cancellingLocal) {
       return;
     }
     const keyId = selectedKey.id;
+    const keyLabel = formatKeyLabel(selectedKey);
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const seq = ++relaysSeq;
+    const loadedLive = loadedLiveForKey;
+    const initialBefore =
+      loadedRelaysForKeyId === keyId && loadedLive !== null
+        ? buildInitialDrafts(relays, loadedLive)
+        : null;
+
     cancellingLocal = true;
+    cancellingKeyId = keyId;
     submitError = null;
     try {
       const res = await relaysStore.cancelBroadcastPlan(keyId);
-      toast.success(
-        t('plan.toastCancelled', {
-          cleared: res.overrides_cleared,
-          restored: res.defaults_restored
-        })
-      );
+      notifyCancelPlanResult(res.overrides_cleared, res.defaults_restored, keyLabel);
 
-      const [freshRelaysRes, freshKeysRes] = await Promise.all([
-        api.listRelays(keyId).catch(() => null),
-        api.listStreamKeys().catch(() => null)
-      ]);
       if (seq === relaysSeq && open && selectedKeyId === keyId) {
-        if (freshKeysRes && Array.isArray(freshKeysRes.stream_keys)) {
-          keys = freshKeysRes.stream_keys;
-        } else {
-          keys = keys.map((k) =>
-            k.id === keyId
-              ? {
-                  ...k,
-                  broadcast_plan: {
-                    pending_overrides: 0,
-                    live_overrides: 0,
-                    revertible_defaults: 0
-                  }
-                }
-              : k
-          );
-        }
+        keys = keys.map((k) =>
+          k.id === keyId ? { ...k, broadcast_plan: res.broadcast_plan ?? clearedPlanSummary() } : k
+        );
 
-        const relayList =
-          freshRelaysRes && Array.isArray(freshRelaysRes.relays)
-            ? freshRelaysRes.relays
-            : Array.isArray(res.relays)
-              ? res.relays
-              : [];
-        const freshKey = keys.find((k) => k.id === keyId);
-        let live = res.live || liveStreamByKeyId.has(keyId) || Boolean(freshKey?.is_live);
-        if (relayList.some((r) => typeof r.live_override === 'boolean')) {
-          live = true;
-        } else if (relayList.some((r) => typeof r.pending_override === 'boolean')) {
-          live = false;
-        } else if (freshKey) {
-          live = freshKey.is_enabled && (liveStreamByKeyId.has(keyId) || freshKey.is_live);
+        const relayList = Array.isArray(res.relays) ? res.relays : [];
+        const live = res.live || liveStreamByKeyId.has(keyId);
+        const freshInitial = buildInitialDrafts(relayList, live);
+        const nextDrafts: Record<number, RelayDraft> = { ...freshInitial };
+        if (initialBefore) {
+          // Compare against the drafts as they are now (not a pre-request
+          // snapshot) so edits made while the request was in flight are kept.
+          const currentDrafts: Record<number, RelayDraft> = { ...drafts };
+          for (const r of relayList) {
+            if (!r.is_enabled || !canManageRelay(r)) continue;
+            const p = currentDrafts[r.id];
+            const b = initialBefore[r.id];
+            if (p && b && (p.enabled !== b.enabled || p.rememberDefault !== b.rememberDefault)) {
+              nextDrafts[r.id] = {
+                enabled: p.enabled,
+                rememberDefault: p.enabled !== getBindingEnabled(r) ? p.rememberDefault : false
+              };
+            }
+          }
         }
 
         serverKeyIsLive = live;
@@ -522,23 +608,37 @@
         relaysLoading = false;
         loadedRelaysForKeyId = keyId;
         loadedLiveForKey = live;
-        drafts = buildInitialDrafts(relayList, live);
+        drafts = nextDrafts;
       }
 
-      void onchanged?.();
       // Cancelling removes the existing-setup strip (and the focused button
-      // inside it), so move focus back to the step content.
-      void focusSelector('[data-wizard-step-content]');
+      // inside it), so move focus back to the step content unless the user has
+      // already moved focus to another control in the meantime.
+      await tick();
+      const active = document.activeElement;
+      if (active === trigger || active === null || active === document.body) {
+        document.querySelector<HTMLElement>('[data-wizard-step-content]')?.focus();
+      }
     } catch (err) {
       submitError = err instanceof Error && err.message ? err.message : t('plan.cancelFailed');
       focusErrorAlert();
     } finally {
       cancellingLocal = false;
+      cancellingKeyId = null;
     }
   }
 
   async function handleApply() {
-    if (!selectedKey || submitting || actionableRelays.length === 0) return;
+    if (
+      !selectedKey ||
+      submitting ||
+      cancelPlanBusy ||
+      actionableRelays.length === 0 ||
+      changedRows.length === 0
+    ) {
+      return;
+    }
+    const appliedChangeCount = changedRows.length;
 
     // The modal may stay open for a while: re-check liveness and the persistent
     // defaults before submitting so a broadcast starting/ending or a default
@@ -609,48 +709,80 @@
 
     try {
       const capturedKeyId = selectedKey.id;
+      const capturedKeyLabel = formatKeyLabel(selectedKey);
       const res = await relaysStore.setBroadcastPlan(capturedKeyId, targets);
-      toast.success(
-        res.live
-          ? tPlural(targets.length, 'wizard.toastAppliedLive_one', 'wizard.toastAppliedLive_other')
-          : tPlural(
-              targets.length,
-              'wizard.toastAppliedOffline_one',
-              'wizard.toastAppliedOffline_other'
-            ),
-        8000,
-        {
-          // The toast outlives the wizard and the page that opened it, so the
-          // action cancels the key's broadcast setup through the API (the same
-          // as the cancel buttons) and lets the store-wide planVersion signal
-          // refresh whichever page is mounted when it finishes.
-          label: t('plan.toastCancelAction'),
-          run: async () => {
-            let cancelRes;
-            try {
-              cancelRes = await relaysStore.cancelBroadcastPlan(capturedKeyId);
-            } catch (err) {
-              toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
-              // Rethrow so the toast keeps its button and can be retried.
-              throw err;
+      const appliedRevision = relaysStore.planRevision[capturedKeyId] ?? 0;
+      const message = res.live
+        ? tPlural(appliedChangeCount, 'wizard.toastAppliedLive_one', 'wizard.toastAppliedLive_other', {
+            key: capturedKeyLabel
+          })
+        : tPlural(
+            appliedChangeCount,
+            'wizard.toastAppliedOffline_one',
+            'wizard.toastAppliedOffline_other',
+            { key: capturedKeyLabel }
+          );
+      const bp = res.broadcast_plan;
+      const hasSetupAfter = bp
+        ? bp.pending_overrides + bp.live_overrides + bp.revertible_defaults > 0
+        : true;
+      const toastKey = planToastKey(capturedKeyId);
+      const expectedSignature = relayPlanSignature(Array.isArray(res.relays) ? res.relays : []);
+
+      if (hasSetupAfter) {
+        toast.success(
+          message,
+          0,
+          {
+            // The toast outlives the wizard and the page that opened it, so the
+            // action cancels the key's broadcast setup through the API (the same
+            // as the cancel buttons) and lets the store-wide planVersion signal
+            // refresh whichever page is mounted when it finishes.
+            label: t('plan.toastCancelAction'),
+            tone: 'warning',
+            ariaLabel: t('plan.cancelForKeyAria', { key: capturedKeyLabel }),
+            run: async () => {
+              if ((relaysStore.planRevision[capturedKeyId] ?? 0) !== appliedRevision) {
+                toast.info(t('plan.toastStaleAction', { key: capturedKeyLabel }));
+                return;
+              }
+              // Re-read the key's current setup so changes made in another tab
+              // or through other switches also invalidate this old toast action.
+              let latestRelays: Relay[];
+              try {
+                const latest = await api.listRelays(capturedKeyId);
+                latestRelays = Array.isArray(latest.relays) ? latest.relays : [];
+              } catch (err) {
+                toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+                // Rethrow so the toast keeps its button and can be retried.
+                throw err;
+              }
+              if (relayPlanSignature(latestRelays) !== expectedSignature) {
+                toast.info(t('plan.toastStaleAction', { key: capturedKeyLabel }));
+                return;
+              }
+              let cancelRes;
+              try {
+                cancelRes = await relaysStore.cancelBroadcastPlan(capturedKeyId);
+              } catch (err) {
+                toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+                // Rethrow so the toast keeps its button and can be retried.
+                throw err;
+              }
+              notifyCancelPlanResult(
+                cancelRes.overrides_cleared,
+                cancelRes.defaults_restored,
+                capturedKeyLabel
+              );
             }
-            toast.success(
-              t('plan.toastCancelled', {
-                cleared: cancelRes.overrides_cleared,
-                restored: cancelRes.defaults_restored
-              })
-            );
-            try {
-              await onchanged?.();
-            } catch {
-              // A refresh failure is surfaced by the page itself.
-            }
-          }
-        }
-      );
+          },
+          toastKey
+        );
+      } else {
+        toast.success(message, 3000, undefined, toastKey);
+      }
       onclose();
       void onapplied?.(res);
-      void onchanged?.();
     } catch (err) {
       submitError = err instanceof Error && err.message ? err.message : t('wizard.applyFailed');
       focusErrorAlert();
@@ -682,7 +814,7 @@
   onclose={handleClose}
 >
   <div
-    class="space-y-5 focus:outline-none"
+    class="space-y-5 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-400/60"
     tabindex="-1"
     data-wizard-step-content
   >
@@ -787,6 +919,68 @@
               {const label = $derived(formatKeyLabel(k))}
               {const planSummary = $derived(getPlanSummary(k))}
               {const hasPlan = $derived(hasPlanSetup(k))}
+              {const isDisabledWithPlan = $derived(!k.is_enabled && hasPlan)}
+              {#if isDisabledWithPlan}
+                <div class="flex flex-col gap-2.5 rounded-xl border border-white/6 bg-zinc-950/40 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <button
+                    type="button"
+                    role="radio"
+                    id={`wizard-key-${k.id}`}
+                    aria-checked={false}
+                    aria-disabled="true"
+                    disabled
+                    tabindex={-1}
+                    class="flex min-w-0 flex-1 cursor-not-allowed items-center gap-3 text-left opacity-65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70"
+                  >
+                    <span
+                      aria-hidden="true"
+                      class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-white/20 bg-zinc-950/70"
+                    ></span>
+
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="truncate text-sm font-semibold text-zinc-100">{label}</span>
+                        <span class="inline-flex shrink-0 items-center rounded-full border border-white/10 bg-zinc-800/80 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-zinc-400">
+                          {t('common.disabled')}
+                        </span>
+                        <span
+                          title={t('plan.hasExistingTooltip', {
+                            pending: planSummary.pending_overrides,
+                            live: planSummary.live_overrides,
+                            defaults: planSummary.revertible_defaults
+                          })}
+                          class="inline-flex shrink-0 items-center rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-amber-300"
+                        >
+                          {t('plan.hasExistingBadge')}
+                        </span>
+                      </div>
+
+                      <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
+                        <span class="font-mono-num text-zinc-300">app: {k.app_name}</span>
+                        {#if authStore.isAdmin}
+                          <span class="text-zinc-600">·</span>
+                          <span>{k.username}</span>
+                        {/if}
+                        <span class="text-zinc-600">·</span>
+                        <span class="text-zinc-500">{t('wizard.keyDisabledHint')}</span>
+                        <span class="text-zinc-600">·</span>
+                        <span class="text-[11px] font-medium text-amber-300/90">
+                          {formatSetupSummaryCounts(
+                            planSummary.pending_overrides + planSummary.live_overrides,
+                            planSummary.revertible_defaults
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                  <CancelPlanButton
+                    busy={cancellingKeyId === k.id || relaysStore.isCancellingPlan(k.id)}
+                    disabled={cancellingLocal || relaysStore.isCancellingPlan(k.id)}
+                    ariaLabel={t('plan.cancelForKeyAria', { key: label })}
+                    onclick={() => handleCancelDisabledPlan(k)}
+                  />
+                </div>
+              {:else}
               <button
                 type="button"
                 role="radio"
@@ -875,9 +1069,19 @@
                     {:else}
                       <span class="text-zinc-500">{t('wizard.keyNoRelaysHint')}</span>
                     {/if}
+                    {#if hasPlan}
+                      <span class="text-zinc-600">·</span>
+                      <span class="text-[11px] font-medium text-amber-300/90">
+                        {formatSetupSummaryCounts(
+                          planSummary.pending_overrides + planSummary.live_overrides,
+                          planSummary.revertible_defaults
+                        )}
+                      </span>
+                    {/if}
                   </div>
                 </div>
               </button>
+              {/if}
             {/each}
           </div>
         {/if}
@@ -908,31 +1112,43 @@
 
         {#if selectedKeyHasSetup}
           <div class="flex flex-col gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
-            <div class="min-w-0 flex-1 space-y-1">
+            <div class="min-w-0 flex-1 space-y-1.5">
               <p class="text-xs leading-relaxed text-amber-100/95">
-                {t('plan.existingStrip')}
+                {selectedKeyIsLive ? t('plan.existingStripLive') : t('plan.existingStrip')}
               </p>
               {#if selectedKeyOverridesCount > 0 || selectedKeyDefaultsCount > 0}
                 <p class="text-[11px] font-medium text-amber-300/90">
                   {formatSetupSummaryCounts(selectedKeyOverridesCount, selectedKeyDefaultsCount)}
                 </p>
               {/if}
-            </div>
-            <button
-              type="button"
-              disabled={cancelPlanBusy || submitting || relaysLoading}
-              aria-label={t('plan.cancelForKeyAria', { key: formatKeyLabel(selectedKey) })}
-              onclick={handleCancelPlanInWizard}
-              class="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:border-amber-300/55 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:min-h-[40px] max-sm:w-full"
-            >
-              {#if cancelPlanBusy}
-                <Icon name="spinner" size={13} />
-                <span>{t('plan.cancelling')}</span>
-              {:else}
-                <Icon name="close" size={13} />
-                <span>{t('plan.cancelButton')}</span>
+              {#if selectedKeyRevertibleRelays.length > 0}
+                <div class="flex flex-wrap gap-1.5 pt-0.5">
+                  {#each selectedKeyRevertibleRelays as relay (relay.id)}
+                    <span class="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/6 px-2 py-0.5 text-[11px] text-amber-200/90">
+                      <PlatformIcon platform={relay.platform} size={12} colored />
+                      <span class="truncate">{relay.name}</span>
+                      <span class="text-amber-300/60" aria-hidden="true">·</span>
+                      <span class="shrink-0 font-medium whitespace-nowrap text-amber-200">
+                        {t('plan.restoreDefaultBadge', {
+                          state: relay.restore_default_to ? t('wizard.stateOn') : t('wizard.stateOff')
+                        })}
+                      </span>
+                    </span>
+                  {/each}
+                </div>
               {/if}
-            </button>
+              {#if draftsDirty}
+                <p class="text-[11px] text-amber-200/80">
+                  {t('plan.cancelKeepsEdits')}
+                </p>
+              {/if}
+            </div>
+            <CancelPlanButton
+              busy={cancelPlanBusy}
+              disabled={submitting || relaysLoading}
+              ariaLabel={t('plan.cancelForKeyAria', { key: formatKeyLabel(selectedKey) })}
+              onclick={handleCancelPlanInWizard}
+            />
           </div>
         {/if}
 
@@ -1245,68 +1461,97 @@
           </p>
         </div>
 
+        {#if actionableRelays.length > 0 && changedRows.length === 0}
+          <div
+            role="status"
+            class="flex items-start gap-2 rounded-xl border border-white/10 bg-zinc-900/70 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-300"
+          >
+            <Icon name="info" size={15} class="mt-0.5 shrink-0 text-zinc-400" />
+            <span>
+              {selectedKeyHasSetup
+                ? t('wizard.noChangesHintWithSetup')
+                : t('wizard.noChangesHint')}
+            </span>
+          </div>
+        {/if}
+
         <div class="space-y-2">
           <h3 class="text-xs font-semibold tracking-wide text-zinc-300">
-            {t('wizard.step3TargetsHeading', { count: actionableRelays.length })}
+            {t('wizard.step3TargetsHeading', { count: changedRows.length })}
           </h3>
-          <ul class="divide-y divide-white/6 overflow-hidden rounded-xl border border-white/10 bg-zinc-900/60">
-            {#each actionableRelays as relay (relay.id)}
-              {const bindingOn = $derived(getBindingEnabled(relay))}
-              {const draft = $derived(getDraft(relay))}
-              {const differs = $derived(draft.enabled !== bindingOn)}
-              {const hadOverride = $derived(
-                selectedKeyIsLive
-                  ? hasExistingLiveOverride(relay)
-                  : hasExistingPendingOverride(relay)
-              )}
-              <li class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-                <div class="flex min-w-0 items-center gap-2.5">
-                  <PlatformIcon platform={relay.platform} size={18} colored />
-                  <span class="truncate text-sm font-medium text-zinc-100">{relay.name}</span>
-                </div>
+          {#if changedRows.length > 0}
+            <ul class="divide-y divide-white/6 overflow-hidden rounded-xl border border-white/10 bg-zinc-900/60">
+              {#each changedRows as row (row.relay.id)}
+                {const relay = $derived(row.relay)}
+                {const bindingOn = $derived(row.bindingOn)}
+                {const draft = $derived(row.draft)}
+                {const differs = $derived(row.differs)}
+                {const hadOverride = $derived(row.existing !== undefined)}
+                <li class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div class="flex min-w-0 items-center gap-2.5">
+                    <PlatformIcon platform={relay.platform} size={18} colored />
+                    <span class="truncate text-sm font-medium text-zinc-100">{relay.name}</span>
+                  </div>
 
-                <div class="flex flex-wrap items-center gap-1.5 sm:justify-end">
-                  <span
-                    class={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${
-                      differs && !draft.rememberDefault
-                        ? 'border-amber-500/35 bg-amber-500/12 text-amber-200'
-                        : draft.enabled
-                          ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-200'
-                          : 'border-white/12 bg-zinc-800/80 text-zinc-300'
-                    }`}
-                  >
-                    {t('wizard.summaryThisBroadcast', { state: stateText(draft.enabled) })}
-                  </span>
+                  <div class="flex flex-wrap items-center gap-1.5 sm:justify-end">
+                    <span
+                      class={`inline-flex shrink-0 items-center rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${
+                        differs && !draft.rememberDefault
+                          ? 'border-amber-500/35 bg-amber-500/12 text-amber-200'
+                          : draft.enabled
+                            ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-200'
+                            : 'border-white/12 bg-zinc-800/80 text-zinc-300'
+                      }`}
+                    >
+                      {t('wizard.summaryThisBroadcast', { state: stateText(draft.enabled) })}
+                    </span>
 
-                  {#if differs && draft.rememberDefault}
-                    <span class="inline-flex shrink-0 items-center rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-emerald-300">
-                      {t('wizard.summaryDefaultChange', { state: stateText(draft.enabled) })}
-                    </span>
-                  {:else if differs}
-                    <span class="inline-flex shrink-0 items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-amber-300">
-                      {t('wizard.summaryTempOverride', { state: stateText(bindingOn) })}
-                    </span>
-                  {:else if hadOverride}
-                    <span class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-sky-200">
-                      {t('wizard.summaryResetDefault')}
-                    </span>
-                  {:else}
-                    <span class="inline-flex shrink-0 items-center rounded-md border border-white/10 bg-zinc-800/70 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-zinc-400">
-                      {t('wizard.summaryFollowingDefault')}
-                    </span>
-                  {/if}
-                </div>
-              </li>
-            {/each}
-          </ul>
+                    {#if differs && draft.rememberDefault}
+                      <span class="inline-flex shrink-0 items-center rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-emerald-300">
+                        {t('wizard.summaryDefaultChange', { state: stateText(draft.enabled) })}
+                      </span>
+                    {:else if differs}
+                      <span class="inline-flex shrink-0 items-center rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-amber-300">
+                        {t('wizard.summaryTempOverride', { state: stateText(bindingOn) })}
+                      </span>
+                    {:else if hadOverride}
+                      <span class="inline-flex shrink-0 items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-sky-200">
+                        {t('wizard.summaryResetDefault')}
+                      </span>
+                    {:else}
+                      <span class="inline-flex shrink-0 items-center rounded-md border border-white/10 bg-zinc-800/70 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-zinc-400">
+                        {t('wizard.summaryFollowingDefault')}
+                      </span>
+                    {/if}
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </div>
 
-        {#if unchangedRelays.length > 0}
+        {#if unchangedRelays.length + unchangedActionableRows.length > 0}
           <div class="space-y-2">
             <h3 class="text-xs font-semibold tracking-wide text-zinc-400">
-              {t('wizard.step3UnchangedHeading', { count: unchangedRelays.length })}
+              {t('wizard.step3UnchangedHeading', {
+                count: unchangedRelays.length + unchangedActionableRows.length
+              })}
             </h3>
             <ul class="divide-y divide-white/6 overflow-hidden rounded-xl border border-white/8 bg-zinc-950/50">
+              {#each unchangedActionableRows as row (row.relay.id)}
+                <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs text-zinc-400">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <PlatformIcon platform={row.relay.platform} size={15} colored />
+                    <span class="truncate text-zinc-200">{row.relay.name}</span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-zinc-500">{t('wizard.unchangedKeepingCurrent')}</span>
+                    <span class="rounded border border-white/10 bg-zinc-800/70 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
+                      {t('wizard.summaryUnchanged')}
+                    </span>
+                  </div>
+                </li>
+              {/each}
               {#each unchangedRelays as relay (relay.id)}
                 <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs text-zinc-400">
                   <div class="flex min-w-0 items-center gap-2">
@@ -1393,7 +1638,9 @@
         </button>
         <button
           type="button"
-          disabled={submitting || actionableRelays.length === 0}
+          disabled={
+            submitting || cancelPlanBusy || actionableRelays.length === 0 || changedRows.length === 0
+          }
           onclick={handleApply}
           class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-60 max-sm:flex-1"
         >

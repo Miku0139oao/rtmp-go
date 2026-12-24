@@ -157,6 +157,8 @@ export interface Relay {
   binding_enabled?: boolean;
   live_override?: boolean;
   pending_override?: boolean;
+  revertible_default?: boolean;
+  restore_default_to?: boolean;
   active_stream_key_id?: number | null;
   preferred_stream_key_id?: number | null;
   platform: Platform;
@@ -186,6 +188,7 @@ export interface BroadcastPlanTarget {
 export interface BroadcastPlanResponse {
   stream_key_id: number;
   live: boolean;
+  broadcast_plan: BroadcastPlanSummary;
   relays: Relay[];
 }
 
@@ -194,6 +197,7 @@ export interface BroadcastPlanCancelResponse {
   live: boolean;
   overrides_cleared: number;
   defaults_restored: number;
+  broadcast_plan: BroadcastPlanSummary;
   relays: Relay[];
 }
 
