@@ -455,3 +455,342 @@ func TestBroadcastPlanAuditTruncatesTargets(t *testing.T) {
 		t.Fatalf("audit leaked relay secret: %s", rawAudit)
 	}
 }
+
+func streamKeyPlanSummary(t *testing.T, e *testEnv, tok string, keyID int64) map[string]any {
+	t.Helper()
+	status, m, _ := e.do("GET", "/api/v1/stream-keys", tok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET stream-keys: status %d body %v", status, m)
+	}
+	list, _ := m["stream_keys"].([]any)
+	for _, kv := range list {
+		km := kv.(map[string]any)
+		if int64(num(t, km, "id")) == keyID {
+			bp, ok := km["broadcast_plan"].(map[string]any)
+			if !ok {
+				t.Fatalf("stream key %d has no broadcast_plan summary: %v", keyID, km)
+			}
+			return bp
+		}
+	}
+	t.Fatalf("stream key %d not found in list: %v", keyID, m)
+	return nil
+}
+
+func TestBroadcastPlanCancelOfflineAndLive(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+	mock := newMockTarget(t)
+
+	k1 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_cancel_1", "title": "Cancel One"})
+	k1ID := numI(t, k1, "id")
+	// Newly created keys carry a zeroed broadcast_plan summary.
+	if bp, ok := k1["broadcast_plan"].(map[string]any); !ok || num(t, bp, "pending_overrides") != 0 || num(t, bp, "live_overrides") != 0 || num(t, bp, "revertible_defaults") != 0 {
+		t.Fatalf("created key broadcast_plan = %v", k1["broadcast_plan"])
+	}
+
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Cancel YT", "rtmp_url": "rtmp://" + mock.addr + "/live",
+		"stream_secret": "cancelTestSecret1", "is_enabled": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create r1: status %d body %v", status, m)
+	}
+	r1 := numI(t, m["relay"].(map[string]any), "id")
+	status, m, _ = e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "twitch", "name": "Cancel Twitch", "rtmp_url": "rtmp://" + mock.addr + "/live2",
+		"stream_secret": "cancelTestSecret2", "is_enabled": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create r2: status %d body %v", status, m)
+	}
+	r2 := numI(t, m["relay"].(map[string]any), "id")
+	// r2 starts with its persistent per-key default off.
+	if status, _, _ := e.do("PUT", "/api/v1/relays/"+itoa(r2)+"/stream-keys/"+itoa(k1ID), e.aliceTok, map[string]any{"enabled": false}); status != http.StatusOK {
+		t.Fatalf("set r2 default off: status %d", status)
+	}
+
+	planURL := "/api/v1/stream-keys/" + itoa(k1ID) + "/broadcast-plan"
+
+	// --- Offline setup: r1 temporary off, r2 remembered on (default flips off->on). ---
+	status, m, _ = e.do("PUT", planURL, e.aliceTok, map[string]any{"targets": []map[string]any{
+		{"relay_id": r1, "enabled": false},
+		{"relay_id": r2, "enabled": true, "remember_default": true},
+	}})
+	if status != http.StatusOK {
+		t.Fatalf("offline plan: status %d body %v", status, m)
+	}
+	bp := streamKeyPlanSummary(t, e, e.aliceTok, k1ID)
+	if num(t, bp, "pending_overrides") != 1 || num(t, bp, "live_overrides") != 0 || num(t, bp, "revertible_defaults") != 1 {
+		t.Fatalf("offline summary = %v, want pending=1 live=0 revertible=1", bp)
+	}
+
+	// Auth and id errors on cancel.
+	if status, _, _ := e.do("DELETE", planURL, e.bobTok, nil); status != http.StatusNotFound {
+		t.Fatalf("bob cancels alice key: status %d, want 404", status)
+	}
+	if status, _, _ := e.do("DELETE", planURL, "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("anonymous cancel: status %d, want 401", status)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/abc/broadcast-plan", e.aliceTok, nil); status != http.StatusBadRequest {
+		t.Fatalf("invalid key id cancel: status %d, want 400", status)
+	}
+	if status, _, _ := e.do("DELETE", "/api/v1/stream-keys/999999/broadcast-plan", e.aliceTok, nil); status != http.StatusNotFound {
+		t.Fatalf("unknown key cancel: status %d, want 404", status)
+	}
+	// The rejected attempts left the setup intact.
+	if bp := streamKeyPlanSummary(t, e, e.aliceTok, k1ID); num(t, bp, "pending_overrides") != 1 || num(t, bp, "revertible_defaults") != 1 {
+		t.Fatalf("summary after rejected cancels = %v", bp)
+	}
+
+	status, m, _ = e.do("DELETE", planURL, e.aliceTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("offline cancel: status %d body %v", status, m)
+	}
+	if m["live"] != false || int64(num(t, m, "stream_key_id")) != k1ID || num(t, m, "overrides_cleared") != 1 || num(t, m, "defaults_restored") != 1 {
+		t.Fatalf("offline cancel response = %v", m)
+	}
+	v1 := planRelaysByID(t, m, r1)
+	if v1["pending_override"] != nil || v1["live_override"] != nil || v1["binding_enabled"] != true || v1["state"] != rtmp.RelayStateOffline {
+		t.Fatalf("r1 after offline cancel = %v", v1)
+	}
+	v2 := planRelaysByID(t, m, r2)
+	if v2["pending_override"] != nil || v2["live_override"] != nil || v2["binding_enabled"] != false || v2["state"] != rtmp.RelayStateDisabled {
+		t.Fatalf("r2 after offline cancel = %v (want default restored off)", v2)
+	}
+	if plans, _ := e.db.ListRelayPlanOverrides(ctx, k1ID); len(plans) != 0 {
+		t.Fatalf("plan rows after offline cancel = %v", plans)
+	}
+	bp = streamKeyPlanSummary(t, e, e.aliceTok, k1ID)
+	if num(t, bp, "pending_overrides") != 0 || num(t, bp, "live_overrides") != 0 || num(t, bp, "revertible_defaults") != 0 {
+		t.Fatalf("summary after offline cancel = %v, want zeros", bp)
+	}
+	// Idempotent: cancelling again reports zero counts.
+	status, m, _ = e.do("DELETE", planURL, e.aliceTok, nil)
+	if status != http.StatusOK || m["live"] != false || num(t, m, "overrides_cleared") != 0 || num(t, m, "defaults_restored") != 0 {
+		t.Fatalf("repeat offline cancel: status %d body %v", status, m)
+	}
+
+	// --- Live setup: r1 temporary off (default on), r2 remembered on (default off->on). ---
+	s1, _ := e.hub.Register(rtmp.PublishInfo{StreamKeyID: k1ID, UserID: e.alice.ID, Username: "alice", App: "live", StreamKey: "alice_cancel_1", Title: "Cancel One", RemoteAddr: "127.0.0.1:6601"}, func() {})
+	t.Cleanup(func() {
+		e.relays.StopStream(s1)
+		e.hub.KickAll()
+	})
+	e.relays.StartStream(s1, func() []rtmp.RelayTargetConfig { return relayTargetConfigs(t, e, k1ID) })
+	waitUntil(t, 3*time.Second, "r1 connected on default", func() bool {
+		return relaySnapState(e.relays, k1ID, r1) == rtmp.RelayStateConnected
+	})
+	if st := <-mock.starts; st.Info().App != "live" {
+		t.Fatalf("initial publish app = %q, want live (r1)", st.Info().App)
+	}
+
+	status, m, _ = e.do("PUT", planURL, e.aliceTok, map[string]any{"targets": []map[string]any{
+		{"relay_id": r1, "enabled": false},
+		{"relay_id": r2, "enabled": true, "remember_default": true},
+	}})
+	if status != http.StatusOK || m["live"] != true {
+		t.Fatalf("live plan: status %d body %v", status, m)
+	}
+	waitUntil(t, 3*time.Second, "r1 stopped by live override, r2 connected", func() bool {
+		return relaySnapState(e.relays, k1ID, r1) == "" && relaySnapState(e.relays, k1ID, r2) == rtmp.RelayStateConnected
+	})
+	select {
+	case st := <-mock.starts:
+		if st.Info().App != "live2" {
+			t.Fatalf("post-plan publish app = %q, want live2 (r2)", st.Info().App)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock platform did not receive the live plan publish")
+	}
+	bp = streamKeyPlanSummary(t, e, e.aliceTok, k1ID)
+	if num(t, bp, "live_overrides") != 1 || num(t, bp, "pending_overrides") != 0 || num(t, bp, "revertible_defaults") != 1 {
+		t.Fatalf("live summary = %v, want live=1 pending=0 revertible=1", bp)
+	}
+
+	status, m, _ = e.do("DELETE", planURL, e.aliceTok, nil)
+	if status != http.StatusOK {
+		t.Fatalf("live cancel: status %d body %v", status, m)
+	}
+	if m["live"] != true || num(t, m, "overrides_cleared") != 1 || num(t, m, "defaults_restored") != 1 {
+		t.Fatalf("live cancel response = %v", m)
+	}
+	v1 = planRelaysByID(t, m, r1)
+	if _, present := v1["live_override"]; present {
+		t.Fatalf("r1 live_override survived cancel: %v", v1)
+	}
+	if v1["binding_enabled"] != true || (v1["state"] != rtmp.RelayStateConnecting && v1["state"] != rtmp.RelayStateConnected) {
+		t.Fatalf("r1 after live cancel = %v, want connecting/connected on restored default", v1)
+	}
+	v2 = planRelaysByID(t, m, r2)
+	if _, present := v2["live_override"]; present {
+		t.Fatalf("r2 live_override survived cancel: %v", v2)
+	}
+	if v2["binding_enabled"] != false || v2["state"] != rtmp.RelayStateDisabled {
+		t.Fatalf("r2 after live cancel = %v, want disabled on restored default", v2)
+	}
+	if ov := e.relays.LiveOverrides(k1ID); len(ov) != 0 {
+		t.Fatalf("manager overrides after live cancel = %v", ov)
+	}
+	waitUntil(t, 3*time.Second, "r1 reconnected on default, r2 stopped", func() bool {
+		return relaySnapState(e.relays, k1ID, r1) == rtmp.RelayStateConnected && relaySnapState(e.relays, k1ID, r2) == ""
+	})
+	select {
+	case st := <-mock.starts:
+		if st.Info().App != "live" {
+			t.Fatalf("post-cancel publish app = %q, want live (r1)", st.Info().App)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("mock platform did not receive the r1 publish after live cancel")
+	}
+	if v := liveRelayByID(t, e, k1ID, r1); v["live_override"] != nil || v["state"] != rtmp.RelayStateConnected {
+		t.Fatalf("live stream view r1 after cancel = %v", v)
+	}
+	if v := keyRelaysByID(t, e, e.aliceTok, k1ID, r2); v["live_override"] != nil || v["binding_enabled"] != false || v["state"] != rtmp.RelayStateDisabled {
+		t.Fatalf("GET key relays r2 after cancel = %v", v)
+	}
+	bp = streamKeyPlanSummary(t, e, e.aliceTok, k1ID)
+	if num(t, bp, "live_overrides") != 0 || num(t, bp, "pending_overrides") != 0 || num(t, bp, "revertible_defaults") != 0 {
+		t.Fatalf("summary after live cancel = %v, want zeros", bp)
+	}
+
+	// Audit details carry counts only and never the relay secret. Both cancels
+	// above (offline and live) must be recorded with their own liveness flag.
+	entries, _, _ := auditEntries(t, e, "?action=stream_key.broadcast_plan_cancel")
+	var offlineHit, liveHit map[string]any
+	for _, entry := range entries {
+		if entry["result"] != "success" || entry["target_id"] != itoa(k1ID) || entry["target_name"] != "Cancel One" {
+			continue
+		}
+		detail, _ := entry["detail"].(map[string]any)
+		if detail == nil || num(t, detail, "overrides_cleared") != 1 || num(t, detail, "defaults_restored") != 1 {
+			continue
+		}
+		isLive, ok := detail["live"].(bool)
+		if !ok {
+			t.Fatalf("cancel audit entry detail.live missing or not a bool: %v", detail)
+		}
+		if isLive {
+			if liveHit == nil {
+				liveHit = entry
+			}
+		} else if offlineHit == nil {
+			offlineHit = entry
+		}
+	}
+	if offlineHit == nil || liveHit == nil {
+		t.Fatalf("cancel audit entries: offline=%v live=%v entries=%v", offlineHit != nil, liveHit != nil, entries)
+	}
+	rawAudit, _ := json.Marshal(entries)
+	if strings.Contains(string(rawAudit), "cancelTestSecret") {
+		t.Fatalf("broadcast_plan_cancel audit leaked relay secret: %s", rawAudit)
+	}
+	// Admin may cancel any key too.
+	if status, _, _ := e.do("DELETE", planURL, e.adminTok, nil); status != http.StatusOK {
+		t.Fatalf("admin cancel: status %d, want 200", status)
+	}
+}
+
+func TestConfigImportRollbackRestoresRelayPlanUndo(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+	k1 := createKey(t, e, e.aliceTok, map[string]any{"app_name": "live", "stream_key": "alice_import_undo", "title": "Import Undo"})
+	k1ID := numI(t, k1, "id")
+	status, m, _ := e.do("POST", "/api/v1/stream-keys/"+itoa(k1ID)+"/relays", e.aliceTok, map[string]any{
+		"platform": "youtube", "name": "Import YT", "rtmp_url": "rtmp://example.com/live",
+		"stream_secret": "importUndoSecret", "is_enabled": true,
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("create relay: status %d body %v", status, m)
+	}
+	r1 := numI(t, m["relay"].(map[string]any), "id")
+	planURL := "/api/v1/stream-keys/" + itoa(k1ID) + "/broadcast-plan"
+	// Wizard: remember off flips the default on->off and records the undo row.
+	status, m, _ = e.do("PUT", planURL, e.aliceTok, map[string]any{"targets": []map[string]any{
+		{"relay_id": r1, "enabled": false, "remember_default": true},
+	}})
+	if status != http.StatusOK {
+		t.Fatalf("apply plan: status %d body %v", status, m)
+	}
+	if bp := streamKeyPlanSummary(t, e, e.aliceTok, k1ID); num(t, bp, "revertible_defaults") != 1 {
+		t.Fatalf("summary after apply = %v, want revertible=1", bp)
+	}
+	// A webhook whose imported update will fail deterministically after the
+	// binding step (its snapshot id is tampered below), forcing a rollback.
+	if _, err := e.db.CreateWebhook(ctx, &db.AlertWebhook{
+		Name: "Rollback Hook", Kind: "generic", URL: "https://example.com/hook",
+		Events: []string{"ingest.disconnected"}, IsEnabled: true,
+	}); err != nil {
+		t.Fatalf("CreateWebhook: %v", err)
+	}
+	rawExport, resp := e.doRaw("GET", "/api/v1/config/export", e.adminTok, nil)
+	if resp.status != http.StatusOK {
+		t.Fatalf("export: status %d body %s", resp.status, rawExport)
+	}
+	var cfg configExport
+	if err := json.Unmarshal(rawExport, &cfg); err != nil {
+		t.Fatalf("decode export: %v", err)
+	}
+	if len(cfg.Bindings) != 1 || len(cfg.Webhooks) != 1 {
+		t.Fatalf("unexpected export shape: bindings=%d webhooks=%d", len(cfg.Bindings), len(cfg.Webhooks))
+	}
+	// Import wants the binding back on (which consumes the undo row) and a
+	// changed webhook.
+	on := true
+	cfg.Bindings[0].IsEnabled = &on
+	cfg.Webhooks[0].IsEnabled = false
+
+	var applyErr error
+	func() {
+		rt := e.router
+		rt.relayMu.Lock()
+		defer rt.relayMu.Unlock()
+		rt.webhookMu.Lock()
+		defer rt.webhookMu.Unlock()
+		keys, err := rt.db.ListStreamKeys(ctx, nil)
+		if err != nil {
+			t.Fatalf("ListStreamKeys: %v", err)
+		}
+		ids := make([]int64, 0, len(keys))
+		for _, k := range keys {
+			ids = append(ids, k.ID)
+		}
+		unlock := rt.lockStreamKeys(ids)
+		defer unlock()
+
+		plan, msg := rt.planConfigImport(ctx, &cfg, false)
+		if msg != "" {
+			t.Fatalf("planConfigImport: %s", msg)
+		}
+		webhookIdx := -1
+		for i, st := range plan.webhookStatus {
+			if st == importStatusUpdate {
+				webhookIdx = i
+			}
+		}
+		if webhookIdx < 0 || plan.bindingStatus[0] != importStatusUpdate {
+			t.Fatalf("unexpected plan: bindings=%v webhooks=%v", plan.bindingStatus, plan.webhookStatus)
+		}
+		// Force the webhook update step (which runs after bindings) to fail.
+		plan.webhookExisting[webhookIdx].ID = 999999
+		applyErr = rt.applyConfigImport(ctx, plan)
+	}()
+	if applyErr == nil {
+		t.Fatal("applyConfigImport succeeded, want failure from the tampered webhook update")
+	}
+	// Rollback restored the binding value and the consumed undo record.
+	if bp := streamKeyPlanSummary(t, e, e.aliceTok, k1ID); num(t, bp, "revertible_defaults") != 1 || num(t, bp, "pending_overrides") != 0 {
+		t.Fatalf("summary after rollback = %v, want revertible=1 pending=0", bp)
+	}
+	if v := keyRelaysByID(t, e, e.aliceTok, k1ID, r1); v["binding_enabled"] != false {
+		t.Fatalf("binding after rollback = %v, want restored off", v)
+	}
+	// Cancel still restores the default the wizard changed.
+	status, m, _ = e.do("DELETE", planURL, e.aliceTok, nil)
+	if status != http.StatusOK || num(t, m, "defaults_restored") != 1 {
+		t.Fatalf("cancel after rollback: status %d body %v", status, m)
+	}
+	if v := keyRelaysByID(t, e, e.aliceTok, k1ID, r1); v["binding_enabled"] != true {
+		t.Fatalf("binding after cancel = %v, want restored on", v)
+	}
+}

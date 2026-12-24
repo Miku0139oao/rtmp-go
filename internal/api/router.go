@@ -295,6 +295,7 @@ func (rt *Router) routes() {
 	m.Handle("PUT /api/v1/relays/{id}/candidate", rt.protect(rt.audited("relay.select_key", rt.handleSetRelayCandidate)))
 	m.Handle("PUT /api/v1/stream-keys/{id}/relays/{relayID}/live", rt.protect(rt.audited("relay.live_toggle", rt.handleSetRelayLiveOverride)))
 	m.Handle("PUT /api/v1/stream-keys/{id}/broadcast-plan", rt.protect(rt.audited("stream_key.broadcast_plan", rt.handleApplyBroadcastPlan)))
+	m.Handle("DELETE /api/v1/stream-keys/{id}/broadcast-plan", rt.protect(rt.audited("stream_key.broadcast_plan_cancel", rt.handleCancelBroadcastPlan)))
 
 	m.Handle("GET /api/v1/users", rt.admin(rt.handleListUsers))
 	m.Handle("POST /api/v1/users", rt.admin(rt.audited("user.create", rt.handleCreateUser)))

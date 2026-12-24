@@ -8,20 +8,32 @@ import (
 	"time"
 )
 
+// BroadcastPlanSummary counts the temporary relay switches and revertible
+// persistent defaults of a stream key's broadcast setup (the state created by
+// the broadcast plan endpoint). PendingOverrides and RevertibleDefaults are
+// read from the database; LiveOverrides is filled by the API layer from the
+// live relay session.
+type BroadcastPlanSummary struct {
+	PendingOverrides   int `json:"pending_overrides"`
+	LiveOverrides      int `json:"live_overrides"`
+	RevertibleDefaults int `json:"revertible_defaults"`
+}
+
 // StreamKey is an ingest credential owned by a user.
 type StreamKey struct {
-	ID                int64     `json:"id"`
-	UserID            int64     `json:"user_id"`
-	Username          string    `json:"username"`
-	AppName           string    `json:"app_name"`
-	StreamKey         string    `json:"stream_key"`
-	Title             string    `json:"title"`
-	IsEnabled         bool      `json:"is_enabled"`
-	RecordEnabled     bool      `json:"record_enabled"`
-	CreatedAt         time.Time `json:"created_at"`
-	IsLive            bool      `json:"is_live"`
-	RelayCount        int       `json:"relay_count"`
-	EnabledRelayCount int       `json:"enabled_relay_count"`
+	ID                int64                `json:"id"`
+	UserID            int64                `json:"user_id"`
+	Username          string               `json:"username"`
+	AppName           string               `json:"app_name"`
+	StreamKey         string               `json:"stream_key"`
+	Title             string               `json:"title"`
+	IsEnabled         bool                 `json:"is_enabled"`
+	RecordEnabled     bool                 `json:"record_enabled"`
+	CreatedAt         time.Time            `json:"created_at"`
+	IsLive            bool                 `json:"is_live"`
+	RelayCount        int                  `json:"relay_count"`
+	EnabledRelayCount int                  `json:"enabled_relay_count"`
+	BroadcastPlan     BroadcastPlanSummary `json:"broadcast_plan"`
 }
 
 // PublishAuth is the joined row used to authorise an RTMP publish.

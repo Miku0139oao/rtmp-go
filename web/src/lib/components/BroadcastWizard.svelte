@@ -8,7 +8,13 @@
   import { statsStore } from '../stores/stats.svelte';
   import { streamsStore } from '../stores/streams.svelte';
   import { toast } from '../stores/toast.svelte';
-  import type { BroadcastPlanResponse, BroadcastPlanTarget, Relay, StreamKey } from '../types';
+  import type {
+    BroadcastPlanResponse,
+    BroadcastPlanSummary,
+    BroadcastPlanTarget,
+    Relay,
+    StreamKey
+  } from '../types';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import PlatformIcon from './PlatformIcon.svelte';
@@ -25,11 +31,13 @@
   let {
     open,
     onclose,
-    onapplied
+    onapplied,
+    onchanged
   }: {
     open: boolean;
     onclose: () => void;
     onapplied?: (result: BroadcastPlanResponse) => void | Promise<void>;
+    onchanged?: () => void | Promise<void>;
   } = $props();
 
   let step = $state<WizardStep>(1);
@@ -51,6 +59,7 @@
 
   // Step 3: submit
   let submitting = $state(false);
+  let cancellingLocal = $state(false);
   let submitError = $state<string | null>(null);
 
   // Focus management: moving between steps replaces the footer buttons, so
@@ -85,6 +94,66 @@
   function formatKeyLabel(k: StreamKey): string {
     return k.title || maskSecret(k.stream_key);
   }
+
+  function getPlanSummary(k: StreamKey): BroadcastPlanSummary {
+    return (
+      k.broadcast_plan ?? {
+        pending_overrides: 0,
+        live_overrides: 0,
+        revertible_defaults: 0
+      }
+    );
+  }
+
+  function hasPlanSetup(k: StreamKey): boolean {
+    const p = getPlanSummary(k);
+    return p.pending_overrides > 0 || p.live_overrides > 0 || p.revertible_defaults > 0;
+  }
+
+  function formatSetupSummaryCounts(overrides: number, defaults: number): string {
+    const parts: string[] = [];
+    if (overrides > 0) {
+      parts.push(tPlural(overrides, 'plan.summaryOverrides_one', 'plan.summaryOverrides_other'));
+    }
+    if (defaults > 0) {
+      parts.push(tPlural(defaults, 'plan.summaryDefaults_one', 'plan.summaryDefaults_other'));
+    }
+    return parts.join(t('plan.summaryCountsSeparator'));
+  }
+
+  const selectedKeyPlanSummary = $derived(selectedKey ? getPlanSummary(selectedKey) : null);
+
+  const selectedKeyOverridesCount = $derived.by(() => {
+    const summaryCount = selectedKeyPlanSummary
+      ? selectedKeyPlanSummary.pending_overrides + selectedKeyPlanSummary.live_overrides
+      : 0;
+    if (summaryCount > 0) return summaryCount;
+    if (selectedKey && loadedRelaysForKeyId === selectedKey.id) {
+      return relays.filter(
+        (r) => typeof r.live_override === 'boolean' || typeof r.pending_override === 'boolean'
+      ).length;
+    }
+    return 0;
+  });
+
+  const selectedKeyDefaultsCount = $derived(
+    selectedKeyPlanSummary ? selectedKeyPlanSummary.revertible_defaults : 0
+  );
+
+  const selectedKeyHasSetup = $derived.by(() => {
+    if (!selectedKey) return false;
+    if (hasPlanSetup(selectedKey)) return true;
+    if (loadedRelaysForKeyId === selectedKey.id) {
+      return relays.some(
+        (r) => typeof r.live_override === 'boolean' || typeof r.pending_override === 'boolean'
+      );
+    }
+    return false;
+  });
+
+  const cancelPlanBusy = $derived(
+    cancellingLocal || (selectedKey ? relaysStore.isCancellingPlan(selectedKey.id) : false)
+  );
 
   function canManageRelay(relay: Relay): boolean {
     return authStore.isAdmin || relay.user_id === (authStore.user?.id ?? -1);
@@ -181,6 +250,7 @@
     serverKeyIsLive = null;
     drafts = {};
     submitting = false;
+    cancellingLocal = false;
     submitError = null;
   }
 
@@ -333,7 +403,7 @@
   }
 
   function goToStep(target: WizardStep) {
-    if (submitting) return;
+    if (submitting || cancelPlanBusy) return;
     if (target === 1) {
       submitError = null;
       step = 1;
@@ -387,8 +457,84 @@
   }
 
   function handleClose() {
-    if (submitting) return;
+    if (submitting || cancelPlanBusy) return;
     onclose();
+  }
+
+  async function handleCancelPlanInWizard() {
+    if (!selectedKey || submitting || relaysStore.isCancellingPlan(selectedKey.id) || cancellingLocal) {
+      return;
+    }
+    const keyId = selectedKey.id;
+    const seq = ++relaysSeq;
+    cancellingLocal = true;
+    submitError = null;
+    try {
+      const res = await relaysStore.cancelBroadcastPlan(keyId);
+      toast.success(
+        t('plan.toastCancelled', {
+          cleared: res.overrides_cleared,
+          restored: res.defaults_restored
+        })
+      );
+
+      const [freshRelaysRes, freshKeysRes] = await Promise.all([
+        api.listRelays(keyId).catch(() => null),
+        api.listStreamKeys().catch(() => null)
+      ]);
+      if (seq === relaysSeq && open && selectedKeyId === keyId) {
+        if (freshKeysRes && Array.isArray(freshKeysRes.stream_keys)) {
+          keys = freshKeysRes.stream_keys;
+        } else {
+          keys = keys.map((k) =>
+            k.id === keyId
+              ? {
+                  ...k,
+                  broadcast_plan: {
+                    pending_overrides: 0,
+                    live_overrides: 0,
+                    revertible_defaults: 0
+                  }
+                }
+              : k
+          );
+        }
+
+        const relayList =
+          freshRelaysRes && Array.isArray(freshRelaysRes.relays)
+            ? freshRelaysRes.relays
+            : Array.isArray(res.relays)
+              ? res.relays
+              : [];
+        const freshKey = keys.find((k) => k.id === keyId);
+        let live = res.live || liveStreamByKeyId.has(keyId) || Boolean(freshKey?.is_live);
+        if (relayList.some((r) => typeof r.live_override === 'boolean')) {
+          live = true;
+        } else if (relayList.some((r) => typeof r.pending_override === 'boolean')) {
+          live = false;
+        } else if (freshKey) {
+          live = freshKey.is_enabled && (liveStreamByKeyId.has(keyId) || freshKey.is_live);
+        }
+
+        serverKeyIsLive = live;
+        relays = relayList;
+        relaysError = null;
+        relaysLoading = false;
+        loadedRelaysForKeyId = keyId;
+        loadedLiveForKey = live;
+        drafts = buildInitialDrafts(relayList, live);
+      }
+
+      void onchanged?.();
+      // Cancelling removes the existing-setup strip (and the focused button
+      // inside it), so move focus back to the step content.
+      void focusSelector('[data-wizard-step-content]');
+    } catch (err) {
+      submitError = err instanceof Error && err.message ? err.message : t('plan.cancelFailed');
+      focusErrorAlert();
+    } finally {
+      cancellingLocal = false;
+    }
   }
 
   async function handleApply() {
@@ -462,7 +608,8 @@
     });
 
     try {
-      const res = await relaysStore.setBroadcastPlan(selectedKey.id, targets);
+      const capturedKeyId = selectedKey.id;
+      const res = await relaysStore.setBroadcastPlan(capturedKeyId, targets);
       toast.success(
         res.live
           ? tPlural(targets.length, 'wizard.toastAppliedLive_one', 'wizard.toastAppliedLive_other')
@@ -470,10 +617,40 @@
               targets.length,
               'wizard.toastAppliedOffline_one',
               'wizard.toastAppliedOffline_other'
-            )
+            ),
+        8000,
+        {
+          // The toast outlives the wizard and the page that opened it, so the
+          // action cancels the key's broadcast setup through the API (the same
+          // as the cancel buttons) and lets the store-wide planVersion signal
+          // refresh whichever page is mounted when it finishes.
+          label: t('plan.toastCancelAction'),
+          run: async () => {
+            let cancelRes;
+            try {
+              cancelRes = await relaysStore.cancelBroadcastPlan(capturedKeyId);
+            } catch (err) {
+              toast.error(err instanceof Error && err.message ? err.message : t('plan.cancelFailed'));
+              // Rethrow so the toast keeps its button and can be retried.
+              throw err;
+            }
+            toast.success(
+              t('plan.toastCancelled', {
+                cleared: cancelRes.overrides_cleared,
+                restored: cancelRes.defaults_restored
+              })
+            );
+            try {
+              await onchanged?.();
+            } catch {
+              // A refresh failure is surfaced by the page itself.
+            }
+          }
+        }
       );
       onclose();
       void onapplied?.(res);
+      void onchanged?.();
     } catch (err) {
       submitError = err instanceof Error && err.message ? err.message : t('wizard.applyFailed');
       focusErrorAlert();
@@ -501,7 +678,7 @@
   title={t('wizard.title')}
   description={t('wizard.desc')}
   size="lg"
-  dismissible={!submitting}
+  dismissible={!submitting && !cancelPlanBusy}
   onclose={handleClose}
 >
   <div
@@ -523,7 +700,7 @@
           <li aria-current={active ? 'step' : undefined} class="min-w-0">
             <button
               type="button"
-              disabled={!completed || submitting}
+              disabled={!completed || submitting || cancelPlanBusy}
               onclick={() => {
                 if (completed) goToStep(item.num);
               }}
@@ -608,6 +785,8 @@
               {const reconnecting = $derived(liveStream?.state === 'reconnecting')}
               {const selected = $derived(selectedKeyId === k.id && k.is_enabled)}
               {const label = $derived(formatKeyLabel(k))}
+              {const planSummary = $derived(getPlanSummary(k))}
+              {const hasPlan = $derived(hasPlanSetup(k))}
               <button
                 type="button"
                 role="radio"
@@ -665,6 +844,19 @@
                         <span>{t('wizard.statusOffline')}</span>
                       </span>
                     {/if}
+
+                    {#if hasPlan}
+                      <span
+                        title={t('plan.hasExistingTooltip', {
+                          pending: planSummary.pending_overrides,
+                          live: planSummary.live_overrides,
+                          defaults: planSummary.revertible_defaults
+                        })}
+                        class="inline-flex shrink-0 items-center rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-amber-300"
+                      >
+                        {t('plan.hasExistingBadge')}
+                      </span>
+                    {/if}
                   </div>
 
                   <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-400">
@@ -713,6 +905,48 @@
             </span>
           {/if}
         </div>
+
+        {#if selectedKeyHasSetup}
+          <div class="flex flex-col gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0 flex-1 space-y-1">
+              <p class="text-xs leading-relaxed text-amber-100/95">
+                {t('plan.existingStrip')}
+              </p>
+              {#if selectedKeyOverridesCount > 0 || selectedKeyDefaultsCount > 0}
+                <p class="text-[11px] font-medium text-amber-300/90">
+                  {formatSetupSummaryCounts(selectedKeyOverridesCount, selectedKeyDefaultsCount)}
+                </p>
+              {/if}
+            </div>
+            <button
+              type="button"
+              disabled={cancelPlanBusy || submitting || relaysLoading}
+              aria-label={t('plan.cancelForKeyAria', { key: formatKeyLabel(selectedKey) })}
+              onclick={handleCancelPlanInWizard}
+              class="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:border-amber-300/55 hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-55 max-sm:min-h-[40px] max-sm:w-full"
+            >
+              {#if cancelPlanBusy}
+                <Icon name="spinner" size={13} />
+                <span>{t('plan.cancelling')}</span>
+              {:else}
+                <Icon name="close" size={13} />
+                <span>{t('plan.cancelButton')}</span>
+              {/if}
+            </button>
+          </div>
+        {/if}
+
+        {#if submitError}
+          <div
+            role="alert"
+            tabindex="-1"
+            data-wizard-error
+            class="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs leading-relaxed text-rose-200 focus:outline-none"
+          >
+            <Icon name="alert" size={15} class="mt-0.5 shrink-0 text-rose-400" />
+            <span class="break-words">{submitError}</span>
+          </div>
+        {/if}
 
         <p class="text-sm font-medium text-zinc-200">{t('wizard.step2Heading')}</p>
 
@@ -1120,8 +1354,9 @@
       {:else if step === 2}
         <button
           type="button"
+          disabled={cancelPlanBusy}
           onclick={() => goToStep(1)}
-          class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:flex-1"
+          class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900 px-4 text-sm font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:flex-1"
         >
           <Icon name="chevron-left" size={16} />
           <span>{t('wizard.back')}</span>
@@ -1129,15 +1364,16 @@
         {#if !relaysLoading && !relaysError && actionableRelays.length === 0}
           <button
             type="button"
+            disabled={cancelPlanBusy}
             onclick={handleClose}
-            class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/12 bg-zinc-800 px-4 text-sm font-medium text-zinc-100 transition-colors hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:flex-1"
+            class="inline-flex min-h-[40px] cursor-pointer items-center justify-center rounded-xl border border-white/12 bg-zinc-800 px-4 text-sm font-medium text-zinc-100 transition-colors hover:bg-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:flex-1"
           >
             {t('wizard.close')}
           </button>
         {:else}
           <button
             type="button"
-            disabled={!canAdvanceFromStep2}
+            disabled={!canAdvanceFromStep2 || cancelPlanBusy}
             onclick={() => goToStep(3)}
             class="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-sm font-semibold text-zinc-950 transition-colors hover:bg-emerald-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 disabled:cursor-not-allowed disabled:opacity-50 max-sm:flex-1"
           >

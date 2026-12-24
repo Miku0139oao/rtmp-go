@@ -494,3 +494,86 @@ func TestSetLiveOverridesAndHasSession(t *testing.T) {
 	}
 	hub.KickAll()
 }
+
+func TestClearLiveOverrides(t *testing.T) {
+	hub, mgr, plat := newSharedTargetTestManager(t)
+	const t1, t2, k1, k2 int64 = 91, 92, 321, 322
+	pub := PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-clear", Title: "Clear"}
+	s1, _ := hub.Register(pub, func() {})
+	// t1 default off (temporary on), t2 default on (temporary off).
+	load := func() []RelayTargetConfig {
+		a := sharedTargetCfg(t1, k1, plat, 0)
+		a.BindingDisabled = true
+		b := sharedTargetCfg(t2, k1, plat, 0)
+		return []RelayTargetConfig{a, b}
+	}
+	mgr.StartStream(s1, load)
+	waitFor(t, 3*time.Second, "t2 connected on default", func() bool {
+		return snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2")
+
+	// Offline key has nothing to clear.
+	if n, ok := mgr.ClearLiveOverrides(k2); n != 0 || ok {
+		t.Fatalf("ClearLiveOverrides offline = (%d, %v), want (0, false)", n, ok)
+	}
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(true), t2: boolPtr(false)}) {
+		t.Fatal("SetLiveOverrides returned false for bound targets")
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 forced on, t2 forced off", func() bool {
+		return snapshotState(mgr, k1, t1) == RelayStateConnected && snapshotState(mgr, k1, t2) == ""
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t1")
+
+	// Clearing removes every override without reconciling on its own; the
+	// previous workers keep running until the caller syncs.
+	n, ok := mgr.ClearLiveOverrides(k1)
+	if !ok || n != 2 {
+		t.Fatalf("ClearLiveOverrides = (%d, %v), want (2, true)", n, ok)
+	}
+	if ov := mgr.LiveOverrides(k1); len(ov) != 0 {
+		t.Fatalf("LiveOverrides after clear = %v, want empty", ov)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := snapshotState(mgr, k1, t1); got != RelayStateConnected {
+		t.Fatalf("t1 state before sync = %q, want connected (no reconcile in ClearLiveOverrides)", got)
+	}
+	mgr.SyncTargetsBatch(map[int64][]RelayTargetConfig{k1: load()})
+	waitFor(t, 3*time.Second, "t1 back off on default, t2 back on default", func() bool {
+		return snapshotState(mgr, k1, t1) == "" && snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2 after clear")
+	if n, ok := mgr.ClearLiveOverrides(k1); n != 0 || !ok {
+		t.Fatalf("second ClearLiveOverrides = (%d, %v), want (0, true)", n, ok)
+	}
+
+	// Overrides parked for a replacement publish are cleared too: a replacement
+	// stream registered before the old session stops must not resurrect them.
+	if !mgr.SetLiveOverrides(k1, map[int64]*bool{t1: boolPtr(true), t2: boolPtr(false)}) {
+		t.Fatal("SetLiveOverrides before replacement returned false")
+	}
+	replacement, replaced := hub.Register(PublishInfo{StreamKeyID: k1, UserID: 1, Username: "u", App: "live", StreamKey: "key-clear", Title: "Clear"}, func() {})
+	if replaced != s1 || replacement == s1 {
+		t.Fatalf("Register replacement = (%p, %p), want a new stream replacing %p", replacement, replaced, s1)
+	}
+	mgr.StopStream(s1) // parks the old session's overrides for the replacement
+	// While the replacement stream is registered in the hub and the reclaim
+	// window is open, the parked switches are still reported as live overrides.
+	if ov := mgr.LiveOverrides(k1); len(ov) != 2 || !ov[t1] || ov[t2] {
+		t.Fatalf("LiveOverrides parked for replacement = %v, want {%d:true %d:false}", ov, t1, t2)
+	}
+	if n, ok := mgr.ClearLiveOverrides(k1); n != 2 || ok {
+		t.Fatalf("ClearLiveOverrides parked = (%d, %v), want (2, false)", n, ok)
+	}
+	mgr.StartStream(replacement, load)
+	waitFor(t, 3*time.Second, "replacement follows persistent defaults", func() bool {
+		return snapshotState(mgr, k1, t1) == "" && snapshotState(mgr, k1, t2) == RelayStateConnected
+	})
+	if ov := mgr.LiveOverrides(k1); len(ov) != 0 {
+		t.Fatalf("replacement inherited parked overrides: %v", ov)
+	}
+	recvStream(t, plat.starts, 3*time.Second, "platform publish from t2 after replacement")
+	mgr.StopStream(replacement)
+	hub.KickAll()
+}

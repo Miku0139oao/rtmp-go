@@ -183,7 +183,8 @@ manages all.
   "id": 3, "user_id": 1, "username": "admin",
   "app_name": "live", "stream_key": "sk_xxx", "title": "Main stream",
   "is_enabled": true, "record_enabled": true, "created_at": "2026-12-22T10:00:00Z",
-  "is_live": true, "relay_count": 2, "enabled_relay_count": 1
+  "is_live": true, "relay_count": 2, "enabled_relay_count": 1,
+  "broadcast_plan": { "pending_overrides": 1, "live_overrides": 0, "revertible_defaults": 2 }
 }
 ```
 
@@ -191,6 +192,20 @@ manages all.
 only takes effect while the server's global `record_enabled` master switch is
 on. Toggling it on a live stream starts or stops (finalizes) its recording
 immediately.
+
+`broadcast_plan` summarizes the stream key's current broadcast setup (the
+temporary switches and remembered defaults created by the broadcast plan
+endpoint below); it is always present, with zero counts when nothing is set:
+
+- `pending_overrides`: scheduled next-broadcast overrides stored for the key
+  (`stream_key_relay_plans` rows; see `pending_override` on per-key views).
+- `live_overrides`: temporary overrides set on the key's current live session
+  (`live_override` on per-key views; `0` when the key is offline).
+- `revertible_defaults`: persistent per-key switches that cancelling the
+  broadcast setup (`DELETE /api/v1/stream-keys/{id}/broadcast-plan`) would now
+  restore to their previous values — defaults changed by a broadcast-plan apply
+  with `remember_default: true` whose current value still equals the value that
+  apply set.
 
 - `GET /api/v1/stream-keys` → `{ "stream_keys": [StreamKey] }`
 - `POST /api/v1/stream-keys` — body `{ "app_name"?: string, "stream_key"?: string, "title"?: string, "is_enabled"?: bool, "record_enabled"?: bool, "user_id"?: number (admin only) }`
@@ -275,6 +290,19 @@ either direction without changing it:
   the binding is removed (unbind, binding-set update, target deletion, key or
   target deletion) and when the persistent default is switched to the value a
   plan row already forces.
+
+A broadcast setup can be cancelled in one action with
+`DELETE /api/v1/stream-keys/{id}/broadcast-plan` (see the endpoint list below):
+it clears every pending plan row and live override of the key and reverts the
+persistent defaults that the last apply changed through `remember_default` when
+they are still unchanged. The revertible defaults are recorded per binding in
+`stream_key_relay_plan_undo` (schema v12) whenever an apply actually changes a
+persistent default; a manual default change (`PUT
+/api/v1/relays/{id}/stream-keys/{keyID}` that actually changes the stored value —
+an idempotent request writing the same value keeps the record), a new apply that
+changes the default again, a binding removal or a cancel replaces/consumes that
+record. A failed config import restores the record it consumed while rolling back
+the binding switch.
 
 Broadcast plan requests (`PUT /api/v1/stream-keys/{id}/broadcast-plan`) are
 normalized so an override only exists when it differs from the persistent
@@ -438,6 +466,7 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
 - `PUT /api/v1/relays/{id}/stream-keys/{keyID}` — body `{ "enabled": bool }` (required); sets the **persistent per-key switch** of an existing binding without changing the target's global switch or other bindings. Caller must own the target and, for non-admins, the stream key (`404` otherwise; admins may toggle any bound key); unbound pair → `404`; invalid ids, malformed JSON, unknown fields or missing `enabled` → `400`; global-disabled targets stay disabled regardless. Hot-applies to every live bound key in one election pass (switching the owner off promotes a standby key, switching a standby key off just removes it from standby). Audited as `relay.binding_toggle` with `detail: { bound_key_id, enabled }`. → `200 { "relay": Relay }` (target-level state).
 - `PUT /api/v1/stream-keys/{id}/relays/{relayID}/live` — body `{ "enabled": bool | null }`; empty body, `{}`, an omitted field or `null` clears the override, `true`/`false` forces the target on/off for this broadcast only. Sets/clears the **temporary per-broadcast override** of the key's live session: it supersedes the persistent per-key switch in either direction without changing it, is carried over to a replacement publish of the same key, and disappears when the broadcast ends (the next broadcast follows the persistent switch) or when the binding is removed (unbind, binding-set update, target deletion). The target's global switch always wins while off. Caller must own both the stream key and the target, or be an admin (`404` otherwise); invalid ids, malformed JSON or unknown fields → `400`; unbound key → `404`; key not live → `409`. Applies immediately (switching the owner off promotes the next eligible live key; switching the candidate on preempts the owner). Audited as `relay.live_toggle` with `detail: { bound_key_id, enabled }` (`enabled` is `null` when cleared). → `200 { "relay": Relay }` (per-key state, including `binding_enabled`/`live_override`).
 - `PUT /api/v1/stream-keys/{id}/broadcast-plan` — one request used by the WebUI "建立本次直播" setup wizard to apply the per-target decisions for one stream key. Body `{ "targets": [{ "relay_id": number, "enabled": bool, "remember_default"?: bool }, ...] }` (`targets` required, may be `[]` → no-op success, max 100 entries, no duplicate `relay_id`, `enabled` required per entry, `remember_default` defaults to `false`; unknown fields → `400`). For each listed target the server first updates the persistent per-key switch when `remember_default` is `true`; the requested `enabled` value then becomes a **temporary override only when it differs from the resulting persistent default** (an equal value clears any existing override/pending row instead). When the key is **live** the choice is applied immediately as live overrides for the current broadcast and the shared-target election runs once (hot failover/promotion happens in the same pass); the temporary overrides are not written to `stream_key_relay_plans`, while any `remember_default: true` decisions still update the persistent per-key switches immediately (and clear redundant plan rows). If the broadcast ends between the liveness check and applying the live overrides, the temporary choices are stored as an offline plan for the next broadcast instead and the response reports `live: false`. When the key is **offline** the overrides are stored in `stream_key_relay_plans` for the next broadcast only and consumed/cleared when that broadcast starts (see the switch section above). Targets not listed are left untouched (e.g. globally disabled or other-owner targets are excluded by the WebUI and keep their stored state). Caller must own the stream key and each listed target, or be an admin (`404` otherwise); unknown key/target → `404`; a target not currently bound to the key → `404`; invalid body/id/duplicate/limit → `400`; storage errors → `500`. Audited as `stream_key.broadcast_plan` (target: the stream key id/title) with `detail: { live, defaults_updated, overrides, targets_total, targets: [{ relay_id, enabled, default, remember_default }], targets_truncated? }` — `targets` lists at most the first 32 entries (`targets_total` is the full number of listed targets and `targets_truncated` is `true` when more than 32 were listed); never the relay URL or secret. → `200 { "stream_key_id": number, "live": bool, "relays": [Relay] }` (per-key views: `pending_override` when offline and scheduled, `live_override` when live and overridden, plus the updated `binding_enabled`/`state`).
+- `DELETE /api/v1/stream-keys/{id}/broadcast-plan` — **cancels the stream key's broadcast setup** (the counterpart of the `PUT` below; used by the WebUI to cancel a previously created setup in one action instead of rebuilding it by hand). Clears every temporary override of the key — all scheduled next-broadcast overrides (`stream_key_relay_plans` rows) and, when the key is live, every temporary override of the current broadcast session (including overrides carried over to a replacement publish) — and reverts persistent per-key switches changed by an earlier broadcast-plan apply with `remember_default: true` back to their previous values. A persistent switch is restored only when its current value still equals the value that apply set (a later manual default change is kept, never overwritten). The target's global master switch, bindings, secrets and other keys are never touched. Clears the revertible-default record for the key as it applies the restore. When the key is live the result hot-applies in one election pass (removing a forced-on override stops the relay or promotes the next eligible live key; removing a forced-off override on a default-on binding starts the relay). If the broadcast ends before the live overrides are cleared, they disappear with the session and the response reports `live: false`. Idempotent: succeeds with zero counts when there is nothing to cancel. No request body is used (a body, if sent, is ignored). Caller must own the stream key or be an admin (`404` otherwise); invalid id → `400`; storage errors → `500`. Audited as `stream_key.broadcast_plan_cancel` (target: the stream key id/title) with `detail: { live, overrides_cleared, defaults_restored }` — counts only, never relay URLs or secrets. → `200 { "stream_key_id": number, "live": bool, "overrides_cleared": number, "defaults_restored": number, "relays": [Relay] }` (`relays` are the per-key views after cancellation: no `pending_override`/`live_override` remains, `binding_enabled` and `state` reflect the restored persistent defaults).
 - `PUT /api/v1/relays/{id}/candidate` — body `{ "stream_key_id": number | null }`; sets the shared target's candidate (preferred) stream key, or clears it with `null` (empty/omitted field also clears). The key must currently be bound to the target (`400` otherwise) and the caller must own the target or be an admin (`404` otherwise). Applies immediately to live streams: if the chosen key is live and eligible (its effective per-key switch on) the publish worker hot-switches to it at once; if it is offline nothing connects and the current owner, if any, is kept; a live but switched-off candidate takes over only once it becomes eligible. Audited as `relay.select_key` with `detail.candidate_key_id` (`0` when cleared). → `200 { "relay": Relay }` (target-level state).
 - `POST /api/v1/relays/{id}/restart` — force reconnect the active owner worker of this target (shared targets run one worker at a time; standby keys have no worker to restart) → `200 { "ok": true, "restarted": true|false }` (`false` when no bound key is live / target disabled / one-time target still `awaiting_secret`).
 

@@ -759,6 +759,34 @@ export const en: Record<MessageKey, string> = {
   'wizard.toastAppliedOffline_one': 'Saved settings for the next broadcast ({count} target)',
   'wizard.toastAppliedOffline_other': 'Saved settings for the next broadcast ({count} targets)',
 
+  // Broadcast Plan Cancellation & Scheduled Setups
+  'plan.cancelButton': 'Cancel broadcast setup',
+  'plan.cancelling': 'Cancelling…',
+  'plan.cancelFailed': 'Failed to cancel broadcast setup.',
+  'plan.cancelForKeyAria': 'Cancel broadcast setup for "{key}"',
+  'plan.toastCancelled':
+    'Cancelled broadcast setup (overrides cleared: {cleared}, defaults restored: {restored})',
+  'plan.toastCancelAction': 'Cancel broadcast setup',
+  'plan.scheduledHeading': 'Scheduled for the next broadcast',
+  'plan.scheduledDesc':
+    'These offline keys have temporary overrides or remembered default changes for the next broadcast. Cancel them here in one click.',
+  'plan.scheduledLoadError': 'Failed to load scheduled broadcast setups.',
+  'plan.scheduledRelaysLoading': 'Loading scheduled targets…',
+  'plan.scheduledRelaysError': 'Unable to load target details',
+  'plan.summaryLabel': 'Broadcast setup',
+  'plan.summaryOverrides_one': '{count} temporary override',
+  'plan.summaryOverrides_other': '{count} temporary overrides',
+  'plan.summaryDefaults_one': '{count} default change',
+  'plan.summaryDefaults_other': '{count} default changes',
+  'plan.summaryCountsSeparator': ' · ',
+  'plan.hasExistingBadge': 'Has broadcast setup',
+  'plan.hasExistingTooltip':
+    'Pending overrides: {pending} · Live overrides: {live} · Revertible defaults: {defaults}',
+  'plan.existingStrip':
+    'This key already has a broadcast setup. Cancelling clears all temporary overrides and restores defaults that have not been changed manually.',
+  'plan.revertibleNote_one': '{count} remembered default change',
+  'plan.revertibleNote_other': '{count} remembered default changes',
+
   // Security (Passkeys)
   'security.title': 'Account Security',
   'security.subtitle':

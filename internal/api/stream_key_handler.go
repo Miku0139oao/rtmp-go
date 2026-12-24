@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log"
 	"net/http"
 	"regexp"
 	"strings"
@@ -64,10 +65,35 @@ func (rt *Router) loadStreamKeyOwned(ctx context.Context, caller *db.User, id in
 	return k, 0, ""
 }
 
-func (rt *Router) streamKeyView(k *db.StreamKey) *db.StreamKey {
+// annotateBroadcastPlan fills the broadcast_plan summary of the given stream
+// key views: scheduled next-broadcast overrides and revertible persistent
+// defaults come from the database, live overrides from the key's live relay
+// session. A lookup failure leaves zero counts (the plan actions report their
+// own errors) and never fails the caller's request.
+func (rt *Router) annotateBroadcastPlan(ctx context.Context, keys []db.StreamKey) {
+	counts, err := rt.db.ListRelayPlanCounts(ctx)
+	if err != nil {
+		log.Printf("api: relay plan counts: %v", err)
+	}
+	for i := range keys {
+		c := counts[keys[i].ID]
+		summary := db.BroadcastPlanSummary{
+			PendingOverrides:   c.PendingOverrides,
+			RevertibleDefaults: c.RevertibleDefaults,
+		}
+		if rt.relays != nil {
+			summary.LiveOverrides = len(rt.relays.LiveOverrides(keys[i].ID))
+		}
+		keys[i].BroadcastPlan = summary
+	}
+}
+
+func (rt *Router) streamKeyView(ctx context.Context, k *db.StreamKey) *db.StreamKey {
 	cp := *k
 	cp.IsLive = rt.hub.FindByStreamKeyID(cp.ID) != nil
-	return &cp
+	views := []db.StreamKey{cp}
+	rt.annotateBroadcastPlan(ctx, views)
+	return &views[0]
 }
 
 func (rt *Router) handleListStreamKeys(w http.ResponseWriter, r *http.Request) {
@@ -88,6 +114,7 @@ func (rt *Router) handleListStreamKeys(w http.ResponseWriter, r *http.Request) {
 	for i := range keys {
 		keys[i].IsLive = rt.hub.FindByStreamKeyID(keys[i].ID) != nil
 	}
+	rt.annotateBroadcastPlan(r.Context(), keys)
 	writeJSON(w, http.StatusOK, map[string]any{"stream_keys": keys})
 }
 
@@ -192,7 +219,7 @@ func (rt *Router) handleCreateStreamKey(w http.ResponseWriter, r *http.Request) 
 		"is_enabled":     created.IsEnabled,
 		"record_enabled": created.RecordEnabled,
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{"stream_key": rt.streamKeyView(created)})
+	writeJSON(w, http.StatusCreated, map[string]any{"stream_key": rt.streamKeyView(r.Context(), created)})
 }
 
 func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) {
@@ -304,7 +331,7 @@ func (rt *Router) handleUpdateStreamKey(w http.ResponseWriter, r *http.Request) 
 	}
 	auditSetTarget(r, updated.ID, updated.Title)
 	auditSetDetail(r, map[string]any{"fields": fields})
-	writeJSON(w, http.StatusOK, map[string]any{"stream_key": rt.streamKeyView(updated)})
+	writeJSON(w, http.StatusOK, map[string]any{"stream_key": rt.streamKeyView(r.Context(), updated)})
 }
 
 func (rt *Router) handleDeleteStreamKey(w http.ResponseWriter, r *http.Request) {

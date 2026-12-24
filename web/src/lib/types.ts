@@ -108,6 +108,12 @@ export interface ServerInfo {
   built_at?: string;
 }
 
+export interface BroadcastPlanSummary {
+  pending_overrides: number;
+  live_overrides: number;
+  revertible_defaults: number;
+}
+
 export interface StreamKey {
   id: number;
   user_id: number;
@@ -121,6 +127,7 @@ export interface StreamKey {
   is_live: boolean;
   relay_count: number;
   enabled_relay_count: number;
+  broadcast_plan: BroadcastPlanSummary;
 }
 
 export type Platform = 'douyin' | 'bilibili' | 'youtube' | 'twitch' | 'facebook' | 'custom';
@@ -179,6 +186,14 @@ export interface BroadcastPlanTarget {
 export interface BroadcastPlanResponse {
   stream_key_id: number;
   live: boolean;
+  relays: Relay[];
+}
+
+export interface BroadcastPlanCancelResponse {
+  stream_key_id: number;
+  live: boolean;
+  overrides_cleared: number;
+  defaults_restored: number;
   relays: Relay[];
 }
 
@@ -354,6 +369,7 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'stream_key.regenerate',
   'stream_key.delete',
   'stream_key.broadcast_plan',
+  'stream_key.broadcast_plan_cancel',
   'relay.create',
   'relay.update',
   'relay.delete',
