@@ -271,6 +271,18 @@ func main() {
 			// logging it every 15 seconds until the port is free.
 			return false
 		}
+		var serveLn net.Listener = ln
+		if cfg.RTMPSProxyProtocol {
+			proxyLn, perr := rtmp.NewProxyProtocolListener(ln, cfg.RTMPSProxyProtocolTrusted)
+			if perr != nil {
+				_ = ln.Close()
+				if logFailure {
+					log.Printf("WARNING: RTMPS disabled for now, invalid RTMPS_PROXY_PROTOCOL_TRUSTED: %v", perr)
+				}
+				return false
+			}
+			serveLn = proxyLn
+		}
 		reloader.OnReloadError = func(err error) {
 			alerts.Notify(tlsReloadFailedEvent("hot_reload", err))
 		}
@@ -281,13 +293,22 @@ func main() {
 		tlsAlerted.Store(false)
 		rtmpsActive.Store(true)
 		go func() {
-			if err := ingest.Serve(tls.NewListener(ln, tlsCfg)); err != nil {
+			if err := ingest.Serve(tls.NewListener(serveLn, tlsCfg)); err != nil {
 				rtmpsActive.Store(false)
 				log.Printf("RTMPS server stopped: %v", err)
 			}
 		}()
-		log.Printf("RTMPS ingest listening on :%d (certificate hot-reload from %s)", cfg.RTMPSPort, cfg.TLSCertFile)
+		proxyNote := ""
+		if cfg.RTMPSProxyProtocol {
+			proxyNote = ", PROXY protocol v1/v2 required from trusted proxies"
+		}
+		log.Printf("RTMPS ingest listening on :%d (certificate hot-reload from %s%s)", cfg.RTMPSPort, cfg.TLSCertFile, proxyNote)
 		return true
+	}
+	if cfg.RTMPSProxyProtocol {
+		if _, perr := rtmp.ParseTrustedProxyCIDRs(cfg.RTMPSProxyProtocolTrusted); perr != nil {
+			log.Fatalf("config: RTMPS_PROXY_PROTOCOL_TRUSTED: %v", perr)
+		}
 	}
 	if cfg.RTMPSEnabled {
 		switch {

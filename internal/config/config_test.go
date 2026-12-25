@@ -11,7 +11,7 @@ func clearEnv(t *testing.T) {
 	for _, k := range []string{
 		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_ALLOW_PLAINTEXT", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
 		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
-		"RTMPS_PUBLIC_HOST", "RTMPS_PUBLIC_PORT",
+		"RTMPS_PUBLIC_HOST", "RTMPS_PUBLIC_PORT", "RTMPS_PROXY_PROTOCOL", "RTMPS_PROXY_PROTOCOL_TRUSTED",
 		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
 		"RECORD_ENABLED", "RECORD_DIR", "RECORD_MAX_SIZE_MB", "RECORD_MAX_TOTAL_GB", "RECORD_RETENTION_DAYS",
 		"RECORD_SEGMENT_MINUTES", "RECORD_SEGMENT_SIZE_MB",
@@ -342,5 +342,23 @@ func TestLoadAuditLog(t *testing.T) {
 		if got := Load().AuditMaxEntries; got != 10000 {
 			t.Fatalf("invalid AUDIT_LOG_MAX_ENTRIES=%q = %d, want default 10000", bad, got)
 		}
+	}
+}
+
+func TestLoadRTMPSProxyProtocol(t *testing.T) {
+	clearEnv(t)
+	cfg := Load()
+	if cfg.RTMPSProxyProtocol || cfg.RTMPSProxyProtocolTrusted != "" {
+		t.Fatalf("proxy protocol defaults = enabled:%v trusted:%q", cfg.RTMPSProxyProtocol, cfg.RTMPSProxyProtocolTrusted)
+	}
+	t.Setenv("RTMPS_PROXY_PROTOCOL", "true")
+	t.Setenv("RTMPS_PROXY_PROTOCOL_TRUSTED", " 127.0.0.0/8, 10.0.0.0/8 ")
+	cfg = Load()
+	if !cfg.RTMPSProxyProtocol || cfg.RTMPSProxyProtocolTrusted != "127.0.0.0/8, 10.0.0.0/8" {
+		t.Fatalf("proxy protocol env = enabled:%v trusted:%q", cfg.RTMPSProxyProtocol, cfg.RTMPSProxyProtocolTrusted)
+	}
+	t.Setenv("RTMPS_PROXY_PROTOCOL", "no")
+	if Load().RTMPSProxyProtocol {
+		t.Fatal("RTMPS_PROXY_PROTOCOL=no parsed as true")
 	}
 }

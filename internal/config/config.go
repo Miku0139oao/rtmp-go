@@ -30,8 +30,16 @@ type Config struct {
 	RTMPSPublicPort int
 	TLSCertFile     string
 	TLSKeyFile      string
-	PublicDomain    string
-	DBPath          string
+	// RTMPSProxyProtocol requires a PROXY protocol v1/v2 header before the TLS
+	// handshake on the RTMPS listener (for example behind HAProxy with
+	// send-proxy-v2). Only peers matching RTMPSProxyProtocolTrusted may
+	// connect; other peers are dropped.
+	RTMPSProxyProtocol bool
+	// RTMPSProxyProtocolTrusted is a comma-separated list of IPs/CIDRs allowed
+	// to supply a PROXY header; empty means loopback only (127.0.0.0/8, ::1/128).
+	RTMPSProxyProtocolTrusted string
+	PublicDomain              string
+	DBPath                    string
 	// IngestGracePeriodSec keeps an unexpectedly disconnected publisher's
 	// stream, subscribers and relay workers alive for this many seconds waiting
 	// for a reconnect (0 disables the grace period).
@@ -126,18 +134,20 @@ type Config struct {
 // Load reads configuration from the environment, applying defaults.
 func Load() *Config {
 	cfg := &Config{
-		HTTPAddr:           env("HTTP_ADDR", "127.0.0.1:8080"),
-		RTMPEnabled:        envBool("RTMP_ENABLED", true),
-		RTMPAllowPlaintext: envBool("RTMP_ALLOW_PLAINTEXT", false),
-		RTMPPort:           envInt("RTMP_PORT", 1935),
-		RTMPSEnabled:       envBool("RTMPS_ENABLED", false),
-		RTMPSPort:          envInt("RTMPS_PORT", 1936),
-		RTMPSPublicHost:    strings.TrimSpace(os.Getenv("RTMPS_PUBLIC_HOST")),
-		RTMPSPublicPort:    envIntInRange("RTMPS_PUBLIC_PORT", 0, 0, 65535),
-		TLSCertFile:        strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
-		TLSKeyFile:         strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
-		PublicDomain:       strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
-		DBPath:             env("DB_PATH", "./data/rtmp-relay.db"),
+		HTTPAddr:                  env("HTTP_ADDR", "127.0.0.1:8080"),
+		RTMPEnabled:               envBool("RTMP_ENABLED", true),
+		RTMPAllowPlaintext:        envBool("RTMP_ALLOW_PLAINTEXT", false),
+		RTMPPort:                  envInt("RTMP_PORT", 1935),
+		RTMPSEnabled:              envBool("RTMPS_ENABLED", false),
+		RTMPSPort:                 envInt("RTMPS_PORT", 1936),
+		RTMPSPublicHost:           strings.TrimSpace(os.Getenv("RTMPS_PUBLIC_HOST")),
+		RTMPSPublicPort:           envIntInRange("RTMPS_PUBLIC_PORT", 0, 0, 65535),
+		TLSCertFile:               strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
+		TLSKeyFile:                strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
+		RTMPSProxyProtocol:        envBool("RTMPS_PROXY_PROTOCOL", false),
+		RTMPSProxyProtocolTrusted: strings.TrimSpace(os.Getenv("RTMPS_PROXY_PROTOCOL_TRUSTED")),
+		PublicDomain:              strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
+		DBPath:                    env("DB_PATH", "./data/rtmp-relay.db"),
 
 		IngestGracePeriodSec: envIntInRange("INGEST_GRACE_PERIOD_SEC", 10, 0, 600),
 
