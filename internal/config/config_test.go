@@ -9,6 +9,7 @@ func clearEnv(t *testing.T) {
 	for _, k := range []string{
 		"HTTP_ADDR", "RTMP_ENABLED", "RTMP_ALLOW_PLAINTEXT", "RTMP_PORT", "RTMPS_ENABLED", "RTMPS_PORT",
 		"TLS_CERT_FILE", "TLS_KEY_FILE", "PUBLIC_DOMAIN", "DB_PATH", "JWT_SECRET",
+		"RTMPS_PUBLIC_HOST", "RTMPS_PUBLIC_PORT",
 		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
 		"RECORD_ENABLED", "RECORD_DIR", "RECORD_MAX_SIZE_MB", "RECORD_MAX_TOTAL_GB", "RECORD_RETENTION_DAYS",
 		"AUDIT_LOG_RETENTION_DAYS", "AUDIT_LOG_MAX_ENTRIES",
@@ -48,6 +49,8 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv("TLS_CERT_FILE", "/etc/caddy/cert.crt")
 	t.Setenv("TLS_KEY_FILE", "/etc/caddy/cert.key")
 	t.Setenv("PUBLIC_DOMAIN", "stream.example.com")
+	t.Setenv("RTMPS_PUBLIC_HOST", "rtmp.example.com")
+	t.Setenv("RTMPS_PUBLIC_PORT", "443")
 	t.Setenv("DB_PATH", "/var/lib/rtmp-relay/db.sqlite")
 	t.Setenv("JWT_SECRET", "fixed-secret")
 	t.Setenv("ADMIN_USERNAME", "root")
@@ -59,6 +62,9 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if cfg.TLSCertFile != "/etc/caddy/cert.crt" || cfg.TLSKeyFile != "/etc/caddy/cert.key" || cfg.PublicDomain != "stream.example.com" {
 		t.Fatalf("TLS/domain overrides not applied: %+v", cfg)
+	}
+	if cfg.RTMPSPublicHost != "rtmp.example.com" || cfg.RTMPSPublicPort != 443 {
+		t.Fatalf("RTMPS public endpoint overrides not applied: %+v", cfg)
 	}
 	if cfg.DBPath != "/var/lib/rtmp-relay/db.sqlite" || cfg.JWTSecret != "fixed-secret" || cfg.JWTSecretGenerated {
 		t.Fatalf("storage/JWT overrides not applied: %+v", cfg)
@@ -72,11 +78,19 @@ func TestLoadInvalidValuesFallBack(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("RTMP_PORT", "not-a-port")
 	t.Setenv("RTMPS_PORT", "70000")
+	t.Setenv("RTMPS_PUBLIC_PORT", "70000")
 	t.Setenv("RTMP_ENABLED", "definitely")
 	t.Setenv("RTMPS_ENABLED", "0")
 	cfg := Load()
 	if cfg.RTMPPort != 1935 || cfg.RTMPSPort != 1936 {
 		t.Fatalf("invalid ports not defaulted: rtmp=%d rtmps=%d", cfg.RTMPPort, cfg.RTMPSPort)
+	}
+	if cfg.RTMPSPublicPort != 0 || cfg.RTMPSPublicHost != "" {
+		t.Fatalf("invalid RTMPS public endpoint not defaulted: host=%q port=%d", cfg.RTMPSPublicHost, cfg.RTMPSPublicPort)
+	}
+	t.Setenv("RTMPS_PUBLIC_PORT", "0")
+	if cfg := Load(); cfg.RTMPSPublicPort != 0 {
+		t.Fatalf("RTMPS_PUBLIC_PORT=0 = %d, want 0 (fall back to RTMPS_PORT)", cfg.RTMPSPublicPort)
 	}
 	if !cfg.RTMPEnabled || cfg.RTMPSEnabled {
 		t.Fatalf("bool parsing wrong: rtmp=%v rtmps=%v", cfg.RTMPEnabled, cfg.RTMPSEnabled)

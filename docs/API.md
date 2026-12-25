@@ -158,7 +158,12 @@ defaults to `dev`/`unknown`).
 
 OBS server URLs are `rtmp://<public_domain>:<rtmp_port>/<app_name>` (when
 `rtmp_enabled`) and `rtmps://<public_domain>:<rtmps_port>/<app_name>` (when
-`rtmps_enabled`). Both flags report the **live listener state**:
+`rtmps_enabled`). When `RTMPS_PUBLIC_HOST` / `RTMPS_PUBLIC_PORT` are
+configured (for example an SNI-routed proxy exposing RTMPS on port 443), the
+response also includes `rtmps_public_host` and `rtmps_public_port`; the
+frontend then shows `rtmps://<rtmps_public_host>:<rtmps_public_port>/<app_name>`
+and falls back to `public_domain` / `rtmps_port` for any omitted field. Both
+flags report the **live listener state**:
 `rtmp_enabled` is `false` when plaintext RTMP is auto-disabled because
 `RTMPS_ENABLED=true` (unless `RTMP_ALLOW_PLAINTEXT=true`), and `rtmps_enabled`
 may start as `false` and flip to `true` once the certificate files appear

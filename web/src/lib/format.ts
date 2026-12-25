@@ -130,7 +130,9 @@ export function buildServerUrls(
   const domain = rawDomain || (typeof window !== 'undefined' ? window.location.hostname : 'localhost');
   const safeApp = appName.trim() || 'live';
   const rtmp = info.rtmp_enabled ? `rtmp://${domain}:${info.rtmp_port}/${safeApp}` : null;
-  const rtmps = info.rtmps_enabled ? `rtmps://${domain}:${info.rtmps_port}/${safeApp}` : null;
+  const rtmpsHost = info.rtmps_public_host?.trim() || domain;
+  const rtmpsPort = info.rtmps_public_port || info.rtmps_port;
+  const rtmps = info.rtmps_enabled ? `rtmps://${rtmpsHost}:${rtmpsPort}/${safeApp}` : null;
   return { rtmp, rtmps, domain };
 }
 

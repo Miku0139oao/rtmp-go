@@ -76,7 +76,7 @@
 4. **建立推流金鑰與轉推目標**：到「轉推目標」頁新增一組轉推目標和一把推流金鑰，再把目標套用到那把金鑰。
 
 5. **設定 OBS 並開播**：
-   - **伺服器**：`rtmp://<domain>:1935/<app_name>`（預設 `RTMPS_ENABLED=false`；啟用 RTMPS 時為 `rtmps://<domain>:1936/<app_name>`）
+   - **伺服器**：`rtmp://<domain>:1935/<app_name>`（預設 `RTMPS_ENABLED=false`；啟用 RTMPS 時為 `rtmps://<domain>:1936/<app_name>`；可用 `RTMPS_PUBLIC_HOST`／`RTMPS_PUBLIC_PORT` 覆寫 WebUI 顯示的對外 RTMPS 位址，例如經 SNI 分流代理的 `rtmps://<domain>:443/<app_name>`）
    - **推流金鑰**：填入剛才那把金鑰的 `stream_key`
 
 ## WebUI 截圖
@@ -117,7 +117,7 @@
 1. **編譯執行檔**：執行 `make build-linux`，把產出的 `bin/rtmp-relay-linux-amd64` 放到 `/opt/rtmp-relay/rtmp-relay`。
 
 2. **建立環境變數檔**：參考 [`deploy/env.example`](deploy/env.example) 建立 `/etc/rtmp-relay/env`，執行 `chmod 600 /etc/rtmp-relay/env`。重點欄位：
-   - `PUBLIC_DOMAIN`：填你的網域；它同時決定 WebUI 顯示的 OBS 網址，以及 Passkey 的 WebAuthn RP ID（固定為 `https://<PUBLIC_DOMAIN>`）。
+   - `PUBLIC_DOMAIN`：填你的網域；它同時決定 WebUI 顯示的 OBS 網址，以及 Passkey 的 WebAuthn RP ID（固定為 `https://<PUBLIC_DOMAIN>`）。RTMPS 對外位址不同時（例如經 SNI 分流代理的 443），另以 `RTMPS_PUBLIC_HOST`／`RTMPS_PUBLIC_PORT` 覆寫 WebUI 顯示值（不影響 Passkey RP ID）。
    - `JWT_SECRET`：建議用 `openssl rand -hex 32` 產生，否則重啟後所有人得重新登入。
    - `ADMIN_PASSWORD`：只在資料庫還沒有任何使用者時套用（8–72 bytes）；留空則會自動產生一組並印在 journal log。
    - `TLS_CERT_FILE`／`TLS_KEY_FILE`：填入 Caddy 簽發的 `.crt`／`.key` 路徑。
@@ -186,6 +186,8 @@ docker compose up -d --build
 |---|---|---|
 | `RTMPS_ENABLED` | `false` | 是否啟用加密 RTMPS 入站；設為 `true` 時會自動停用明文 RTMP |
 | `RTMPS_PORT` | `1936` | 加密 RTMPS 監聽埠 |
+| `RTMPS_PUBLIC_HOST` | `""` | WebUI 顯示的 RTMPS 主機名稱，用於對外經 SNI 分流代理（例如 HAProxy 443 → 本機 1936）的情境；留空時沿用 `PUBLIC_DOMAIN` |
+| `RTMPS_PUBLIC_PORT` | `0` | WebUI 顯示的 RTMPS 埠（例如 `443`）；`0` 表示沿用 `RTMPS_PORT` |
 | `TLS_CERT_FILE` | `""` | TLS 憑證檔路徑（`.crt`） |
 | `TLS_KEY_FILE` | `""` | TLS 私鑰檔路徑（`.key`） |
 | `RTMP_ENABLED` | `true` | 是否啟用明文 RTMP 入站（啟用 RTMPS 時會自動停用） |

@@ -1643,12 +1643,55 @@ func TestServerInfoReportsLiveRTMPSState(t *testing.T) {
 		}
 		return m
 	}
-	if m := get(); m["rtmp_enabled"] != false || m["rtmps_enabled"] != false {
+	m := get()
+	if m["rtmp_enabled"] != false || m["rtmps_enabled"] != false {
 		t.Fatalf("server-info before RTMPS active = %v", m)
+	}
+	if _, ok := m["rtmps_public_host"]; ok {
+		t.Fatalf("server-info should omit rtmps_public_host when unset: %v", m)
+	}
+	if _, ok := m["rtmps_public_port"]; ok {
+		t.Fatalf("server-info should omit rtmps_public_port when unset: %v", m)
 	}
 	active.Store(true)
 	if m := get(); m["rtmps_enabled"] != true || m["rtmp_enabled"] != false {
 		t.Fatalf("server-info after RTMPS active = %v", m)
+	}
+}
+
+func TestServerInfoAdvertisesPublicRTMPSAddress(t *testing.T) {
+	e := newTestEnv(t)
+	rt := NewRouter(Options{
+		PublicDomain: "stream.test", RTMPEnabled: false, RTMPPort: 1935,
+		RTMPSEnabled: true, RTMPSPort: 1936,
+		RTMPSPublicHost: "rtmp.stream.test", RTMPSPublicPort: 443,
+	}, e.db, e.hub, e.relays, e.tokens)
+	defer rt.Close()
+	srv := httptest.NewServer(rt)
+	defer srv.Close()
+
+	req, err := http.NewRequest("GET", srv.URL+"/api/v1/server-info", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+e.aliceTok)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("GET server-info: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("server-info status %d", resp.StatusCode)
+	}
+	var m map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		t.Fatalf("decode server-info: %v", err)
+	}
+	if m["rtmps_public_host"] != "rtmp.stream.test" || num(t, m, "rtmps_public_port") != 443 {
+		t.Fatalf("server-info public RTMPS override = %v", m)
+	}
+	if m["rtmps_enabled"] != true || num(t, m, "rtmps_port") != 1936 || m["public_domain"] != "stream.test" {
+		t.Fatalf("server-info base fields changed: %v", m)
 	}
 }
 
