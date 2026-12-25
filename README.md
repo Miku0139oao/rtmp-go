@@ -118,6 +118,7 @@
 
 2. **建立環境變數檔**：參考 [`deploy/env.example`](deploy/env.example) 建立 `/etc/rtmp-relay/env`，執行 `chmod 600 /etc/rtmp-relay/env`。重點欄位：
    - `PUBLIC_DOMAIN`：填你的網域；它同時決定 WebUI 顯示的 OBS 網址，以及 Passkey 的 WebAuthn RP ID（固定為 `https://<PUBLIC_DOMAIN>`）。RTMPS 對外位址不同時（例如經 SNI 分流代理的 443），另以 `RTMPS_PUBLIC_HOST`／`RTMPS_PUBLIC_PORT` 覆寫 WebUI 顯示值（不影響 Passkey RP ID）。
+   - **反向代理（HAProxy）在 RTMPS 前面時**：HAProxy 的 RTMPS backend 加上 `server rtmps 127.0.0.1:1936 send-proxy-v2`，並在 rtmp-relay 設定 `RTMPS_PROXY_PROTOCOL=true`（同機 HAProxy 免調 `RTMPS_PROXY_PROTOCOL_TRUSTED`）。rtmp-relay 會在 TLS 握手前解析 PROXY protocol v1／v2 標頭，推流來源 IP 顯示真實用戶端位址而不是 `127.0.0.1`；未帶標頭或非信任來源的連線會被拒絕。
    - `JWT_SECRET`：建議用 `openssl rand -hex 32` 產生，否則重啟後所有人得重新登入。
    - `ADMIN_PASSWORD`：只在資料庫還沒有任何使用者時套用（8–72 bytes）；留空則會自動產生一組並印在 journal log。
    - `TLS_CERT_FILE`／`TLS_KEY_FILE`：填入 Caddy 簽發的 `.crt`／`.key` 路徑。
@@ -188,6 +189,8 @@ docker compose up -d --build
 | `RTMPS_PORT` | `1936` | 加密 RTMPS 監聽埠 |
 | `RTMPS_PUBLIC_HOST` | `""` | WebUI 顯示的 RTMPS 主機名稱，用於對外經 SNI 分流代理（例如 HAProxy 443 → 本機 1936）的情境；留空時沿用 `PUBLIC_DOMAIN` |
 | `RTMPS_PUBLIC_PORT` | `0` | WebUI 顯示的 RTMPS 埠（例如 `443`）；`0` 表示沿用 `RTMPS_PORT` |
+| `RTMPS_PROXY_PROTOCOL` | `false` | 設為 `true` 時，RTMPS 監聽在 TLS 握手前要求 PROXY protocol v1／v2 標頭（供本機／內網反向代理如 HAProxy 的 `send-proxy-v2` 使用）；解析出的來源位址會成為推流者的 `remote_addr`（活躍串流的「推流來源 IP」、告警與稽核都會顯示真實用戶端 IP）。Fail-closed：非 `RTMPS_PROXY_PROTOCOL_TRUSTED` 的連線直接關閉、沒有合法標頭的連線 TLS 握手失敗 |
+| `RTMPS_PROXY_PROTOCOL_TRUSTED` | `""`（僅 loopback：`127.0.0.0/8`、`::1/128`） | 允許送出 PROXY 標頭的來源 IP／CIDR 清單（逗號分隔）；HAProxy 與 rtmp-relay 同機時留空即可 |
 | `TLS_CERT_FILE` | `""` | TLS 憑證檔路徑（`.crt`） |
 | `TLS_KEY_FILE` | `""` | TLS 私鑰檔路徑（`.key`） |
 | `RTMP_ENABLED` | `true` | 是否啟用明文 RTMP 入站（啟用 RTMPS 時會自動停用） |

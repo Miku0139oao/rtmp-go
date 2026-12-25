@@ -516,6 +516,11 @@ Endpoints (ownership enforced: owner or admin; non-owned targets/keys → `404` 
 }
 ```
 
+`remote_addr` is the publisher's TCP source address:port. When the RTMPS
+listener runs with `RTMPS_PROXY_PROTOCOL=true` behind a trusted reverse proxy,
+it is the source address from the PROXY protocol header (the real client
+address and port) instead of the proxy's own address.
+
 `video_codec` is `"H.264"`, `"H.265"`, `"AV1"`, `"VP9"` or `""`; `audio_codec` is
 `"AAC"`, `"MP3"`, `"Opus"` or `""`. Enhanced RTMP (FourCC `avc1`, `hvc1`, `hev1`,
 `av01`, `vp09`) packets are passed through unchanged; an unsupported FourCC or
