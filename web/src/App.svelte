@@ -15,6 +15,7 @@
   import AuditLog from './routes/AuditLog.svelte';
   import Dashboard from './routes/Dashboard.svelte';
   import Login from './routes/Login.svelte';
+  import Recordings from './routes/Recordings.svelte';
   import Security from './routes/Security.svelte';
   import StreamKeys from './routes/StreamKeys.svelte';
   import Streams from './routes/Streams.svelte';
@@ -22,7 +23,7 @@
 
   let mobileNavOpen = $state(false);
 
-  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/security', '/access-log', '/audit', '/alerts', '/users', '/login']);
+  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/recordings', '/security', '/access-log', '/audit', '/alerts', '/users', '/login']);
 
   onMount(() => {
     router.init();
@@ -90,6 +91,8 @@
         return t('nav.streams');
       case '/stream-keys':
         return t('nav.streamKeys');
+      case '/recordings':
+        return t('nav.recordings');
       case '/security':
         return t('nav.security');
       case '/access-log':
@@ -246,6 +249,8 @@
           <Streams />
         {:else if router.path === '/stream-keys'}
           <StreamKeys />
+        {:else if router.path === '/recordings'}
+          <Recordings />
         {:else if router.path === '/security'}
           <Security />
         {:else if router.path === '/access-log' && authStore.isAdmin}

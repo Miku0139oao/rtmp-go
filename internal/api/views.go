@@ -22,9 +22,18 @@ type ServerInfo struct {
 	RTMPSPublicHost string `json:"rtmps_public_host,omitempty"`
 	RTMPSPublicPort int    `json:"rtmps_public_port,omitempty"`
 	RecordEnabled   bool   `json:"record_enabled"`
-	Version         string `json:"version,omitempty"`
-	Commit          string `json:"commit,omitempty"`
-	BuiltAt         string `json:"built_at,omitempty"`
+	// RecordCloudEnabled is true when finalized recordings are uploaded to an
+	// rclone remote. RecordCloudRemote (the configured destination base) and
+	// the retention/attempt settings are only returned when cloud recording is
+	// active; RecordCloudRemote itself is admin-only. RecordCloudKeepLocal
+	// reports whether local files are kept after a successful upload.
+	RecordCloudEnabled     bool   `json:"record_cloud_enabled"`
+	RecordCloudRemote      string `json:"record_cloud_remote,omitempty"`
+	RecordCloudKeepLocal   bool   `json:"record_cloud_keep_local,omitempty"`
+	RecordCloudMaxAttempts int    `json:"record_cloud_max_attempts,omitempty"`
+	Version                string `json:"version,omitempty"`
+	Commit                 string `json:"commit,omitempty"`
+	BuiltAt                string `json:"built_at,omitempty"`
 }
 
 // RecordingView describes the local FLV backup recording of a live stream.

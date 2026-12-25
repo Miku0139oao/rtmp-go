@@ -21,6 +21,7 @@ import (
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/flv"
 	"rtmp-relay/internal/record"
+	"rtmp-relay/internal/recordupload"
 	"rtmp-relay/internal/rtmp"
 )
 
@@ -62,6 +63,10 @@ type Options struct {
 	// Recorder, when set and enabled, records live streams to local FLV files
 	// and reports per-stream recording status in the API.
 	Recorder *record.Manager
+	// RecordingUploads, when set and enabled, uploads finalized local
+	// recordings to an rclone remote and exposes the recording upload history
+	// and retry endpoint.
+	RecordingUploads *recordupload.Manager
 	// AuditRetentionDays and AuditMaxEntries configure audit-log pruning after
 	// each recorded write action (0 disables that dimension).
 	AuditRetentionDays int
@@ -160,6 +165,7 @@ type Router struct {
 	oneTimeTrack  LiveOneTimeTracker
 	graceFinalize GraceFinalizer
 	recorder      *record.Manager
+	uploads       *recordupload.Manager
 	alerts        *alert.Manager
 	// webhookMu serialises alert webhook mutations (read-modify-write updates,
 	// the webhook count limit and deletes).
@@ -201,6 +207,7 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		alerts:       opts.Alerts,
 	}
 	rt.recorder = opts.Recorder
+	rt.uploads = opts.RecordingUploads
 	if gf, ok := opts.LiveOneTimeTracker.(GraceFinalizer); ok {
 		rt.graceFinalize = gf
 	}
@@ -278,6 +285,9 @@ func (rt *Router) routes() {
 
 	m.Handle("GET /api/v1/streams", rt.protect(rt.handleListStreams))
 	m.Handle("DELETE /api/v1/streams/{id}", rt.protect(rt.handleKickStream))
+
+	m.Handle("GET /api/v1/recordings", rt.protect(rt.handleListRecordings))
+	m.Handle("POST /api/v1/recordings/{id}/retry", rt.protect(rt.audited("recording.upload_retry", rt.handleRetryRecording)))
 
 	m.Handle("GET /api/v1/stream-keys", rt.protect(rt.handleListStreamKeys))
 	m.Handle("POST /api/v1/stream-keys", rt.protect(rt.audited("stream_key.create", rt.handleCreateStreamKey)))

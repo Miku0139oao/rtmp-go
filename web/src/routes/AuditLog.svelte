@@ -102,6 +102,8 @@
         return t('audit.targetType.relay');
       case 'webhook':
         return t('audit.targetType.webhook');
+      case 'recording':
+        return t('audit.targetType.recording');
       case 'config':
         return t('audit.targetType.config');
       default:

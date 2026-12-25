@@ -45,7 +45,9 @@
     | 'download'
     | 'upload'
     | 'search'
-    | 'chevron-down';
+    | 'chevron-down'
+    | 'video'
+    | 'cloud';
 
   let {
     name,
@@ -250,5 +252,10 @@
     <line x1="21" y1="21" x2="16.65" y2="16.65" />
   {:else if name === 'chevron-down'}
     <polyline points="6 9 12 15 18 9" />
+  {:else if name === 'video'}
+    <path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5" />
+    <rect x="2" y="6" width="14" height="12" rx="2" />
+  {:else if name === 'cloud'}
+    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
   {/if}
 </svg>

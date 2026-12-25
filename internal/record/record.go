@@ -5,6 +5,8 @@
 package record
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -49,10 +51,48 @@ type Options struct {
 	MaxFileBytes  int64
 	MaxTotalBytes int64
 	Retention     time.Duration
-	Logf          func(format string, args ...any)
+	// SegmentDuration and SegmentBytes rotate a continuous recording into a
+	// new local FLV file once the current segment reaches the limit (zero
+	// disables that rotation dimension). Each rotated segment is a standalone
+	// playable FLV that starts at the next video keyframe with the current
+	// onMetaData and sequence headers.
+	SegmentDuration time.Duration
+	SegmentBytes    int64
+	// OnFinalized, when set, is called synchronously from a recording
+	// goroutine after each finalized FLV file is flushed and closed (on
+	// rotation and when the recording ends). It must return quickly and must
+	// not call back into the Manager. The finalized file stays accounted in
+	// MaxTotalBytes until removed from disk (see ForgetLocalFile).
+	OnFinalized func(Finalized)
+	// IsProtected, when set, reports that a recording file must not be
+	// removed by the retention sweeper (for example while a cloud upload is
+	// pending). It is called without Manager locks held and must not call
+	// back into the Manager.
+	IsProtected func(filename string) bool
+	Logf        func(format string, args ...any)
 	// now and slowWrite are test seams.
 	now       func() time.Time
 	slowWrite time.Duration
+}
+
+// Finalized describes one closed recording file (a whole recording or one
+// rotated segment).
+type Finalized struct {
+	StreamKeyID    int64
+	UserID         int64
+	Username       string
+	StreamKeyTitle string
+	AppName        string
+	StreamID       uint64
+	Filename       string
+	FullPath       string
+	Size           int64
+	StartedAt      time.Time
+	EndedAt        time.Time
+	// State is the recording state at finalization: StateRecording for a
+	// normal stop or rotation, StateLimitReached when a size cap stopped the
+	// recording, or StateError when writing failed.
+	State string
 }
 
 // Status is the runtime state of one stream's recording.
@@ -70,6 +110,10 @@ type recording struct {
 	// (non-empty only when recording starts mid-broadcast).
 	init      []rtmp.Packet
 	keyID     int64
+	userID    int64
+	username  string
+	app       string
+	title     string
 	startedAt time.Time
 	stopCh    chan struct{}
 	stopOnce  sync.Once
@@ -142,6 +186,25 @@ func (m *Manager) Dir() string {
 	return m.opts.Dir
 }
 
+// ForgetLocalFile releases bytes that were removed from the recording
+// directory outside the recorder (for example a cloud uploader deleting a
+// local file after a successful upload), so the total storage cap frees up.
+func (m *Manager) ForgetLocalFile(size int64) {
+	if m == nil || size <= 0 {
+		return
+	}
+	for {
+		cur := m.totalBytes.Load()
+		next := cur - size
+		if next < 0 {
+			next = 0
+		}
+		if m.totalBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
 func (m *Manager) logf(format string, args ...any) {
 	if m != nil && m.opts.Logf != nil {
 		m.opts.Logf(format, args...)
@@ -173,6 +236,10 @@ func (m *Manager) Start(stream *rtmp.Stream) {
 		sub:       sub,
 		init:      sub.Init(),
 		keyID:     info.StreamKeyID,
+		userID:    info.UserID,
+		username:  info.Username,
+		app:       info.App,
+		title:     info.Title,
 		startedAt: m.opts.now().UTC(),
 		stopCh:    make(chan struct{}),
 		done:      make(chan struct{}),
@@ -289,7 +356,7 @@ func (m *Manager) Status(streamID uint64) (Status, bool) {
 	}, true
 }
 
-// run writes one recording. It owns the file and the recording goroutine.
+// run writes one recording. It owns the file(s) and the recording goroutine.
 func (m *Manager) run(rec *recording) {
 	sub := rec.sub
 	defer func() {
@@ -325,36 +392,218 @@ func (m *Manager) run(rec *recording) {
 		setState(StateLimitReached)
 		return
 	}
-	f, name, err := m.createFile(rec)
-	if err != nil {
-		m.logf("record: stream %d (key #%d): create recording file: %v", rec.stream.ID, rec.keyID, err)
-		setState(StateError)
-		return
-	}
-	w := &flvWriter{m: m, f: f, rec: rec, awaitingKey: true}
-	removeEmpty := func() { _ = f.Close(); _ = os.Remove(filepath.Join(m.opts.Dir, name)) }
+
 	state := StateRecording
-	if limit, err := w.writeHeader(); err != nil {
-		m.logf("record: stream %d (key #%d): write FLV header: %v", rec.stream.ID, rec.keyID, err)
-		state = StateError
-		removeEmpty()
-		setState(state)
-		return
-	} else if limit {
-		m.logf("record: stream %d (key #%d): total storage limit reached, recording stopped", rec.stream.ID, rec.keyID)
-		state = StateLimitReached
-		removeEmpty()
+	var w *flvWriter
+	var segName string
+	var segStarted time.Time
+	var lastBytes int64
+
+	// Latest onMetaData and sequence headers are carried into each new segment
+	// so a rotated segment is self-contained and playable on its own.
+	var metaPkt, videoSeqPkt, audioSeqPkt rtmp.Packet
+	haveMeta, haveVideoSeq, haveAudioSeq := false, false, false
+	remember := func(pkt rtmp.Packet) {
+		switch {
+		case pkt.TypeID == rtmp.MsgDataAMF0 && isOnMetaDataPayload(pkt.Payload):
+			metaPkt = clonePacket(pkt)
+			haveMeta = true
+		case pkt.TypeID == rtmp.MsgVideo && pkt.IsSeqHeader:
+			videoSeqPkt = clonePacket(pkt)
+			haveVideoSeq = true
+		case pkt.TypeID == rtmp.MsgAudio && pkt.IsSeqHeader:
+			audioSeqPkt = clonePacket(pkt)
+			haveAudioSeq = true
+		}
+	}
+
+	finalizeSegment := func(finalState string) error {
+		if w == nil {
+			return nil
+		}
+		finErr := w.closeAndFinalize()
+		lastBytes = w.written
+		name, written, started, media := segName, w.written, segStarted, w.mediaTags
+		rec.mu.Lock()
+		rec.bytes = written
+		rec.filename = name
+		rec.mu.Unlock()
+		w = nil
+		if name != "" && written > 0 {
+			switch {
+			case media == 0:
+				// A segment with only a header/priming metadata (for example
+				// stop right after a rotation) is useless; delete it and do
+				// not report it to the cloud uploader.
+				if rerr := os.Remove(filepath.Join(m.opts.Dir, name)); rerr == nil {
+					m.ForgetLocalFile(written)
+					rec.mu.Lock()
+					rec.filename = ""
+					rec.bytes = 0
+					rec.mu.Unlock()
+					lastBytes = 0
+				} else {
+					m.logf("record: stream %d (key #%d): remove empty recording %s: %v", rec.stream.ID, rec.keyID, name, rerr)
+				}
+				m.logf("record: stream %d (key #%d): discarded empty recording %s (%d bytes, state %s)", rec.stream.ID, rec.keyID, name, written, finalState)
+			case m.opts.OnFinalized != nil:
+				// Write errors are reported too (with State=StateError) so the
+				// uploader can record a failed history row and never adopt the
+				// kept-for-inspection file as an automatic upload later.
+				evState := finalState
+				if finErr != nil || finalState == StateError {
+					evState = StateError
+				}
+				m.opts.OnFinalized(Finalized{
+					StreamKeyID:    rec.keyID,
+					UserID:         rec.userID,
+					Username:       rec.username,
+					StreamKeyTitle: rec.title,
+					AppName:        rec.app,
+					StreamID:       rec.stream.ID,
+					Filename:       name,
+					FullPath:       filepath.Join(m.opts.Dir, name),
+					Size:           written,
+					StartedAt:      started,
+					EndedAt:        m.opts.now().UTC(),
+					State:          evState,
+				})
+			}
+		}
+		if finErr != nil {
+			m.logf("record: stream %d (key #%d): finalize %s failed: %v", rec.stream.ID, rec.keyID, name, finErr)
+		}
+		m.logf("record: stream %d (key #%d): finalized %s (%d bytes, state %s)", rec.stream.ID, rec.keyID, name, written, finalState)
+		return finErr
+	}
+
+	// openSegment creates the next local FLV file and writes its header. When
+	// primeCarry is true the latest metadata and sequence headers are copied
+	// into the new file and the writer waits for the next video keyframe.
+	openSegment := func(startedAt time.Time, primeCarry bool) bool {
+		if m.opts.MaxTotalBytes > 0 && m.totalBytes.Load() >= m.opts.MaxTotalBytes {
+			m.logf("record: stream %d (key #%d): total storage limit reached, recording stopped", rec.stream.ID, rec.keyID)
+			state = StateLimitReached
+			return false
+		}
+		f, name, err := m.createFile(rec, startedAt)
+		if err != nil {
+			m.logf("record: stream %d (key #%d): create recording file: %v", rec.stream.ID, rec.keyID, err)
+			state = StateError
+			return false
+		}
+		nw := &flvWriter{m: m, f: f, rec: rec, awaitingKey: true}
+		discard := func() {
+			_ = f.Close()
+			if rerr := os.Remove(filepath.Join(m.opts.Dir, name)); rerr == nil || errors.Is(rerr, os.ErrNotExist) {
+				if nw.written > 0 {
+					m.ForgetLocalFile(nw.written)
+				}
+			}
+		}
+		if limit, err := nw.writeHeader(); err != nil {
+			m.logf("record: stream %d (key #%d): write FLV header: %v", rec.stream.ID, rec.keyID, err)
+			state = StateError
+			discard()
+			return false
+		} else if limit {
+			m.logf("record: stream %d (key #%d): total storage limit reached, recording stopped", rec.stream.ID, rec.keyID)
+			state = StateLimitReached
+			discard()
+			return false
+		}
+		if primeCarry {
+			carry := make([]rtmp.Packet, 0, 3)
+			if haveMeta {
+				carry = append(carry, metaPkt)
+			}
+			if haveVideoSeq {
+				carry = append(carry, videoSeqPkt)
+			}
+			if haveAudioSeq {
+				carry = append(carry, audioSeqPkt)
+			}
+			for _, pkt := range carry {
+				if limit, err := nw.writeTag(pkt); err != nil {
+					m.logf("record: stream %d (key #%d): write segment headers: %v", rec.stream.ID, rec.keyID, err)
+					state = StateError
+					discard()
+					return false
+				} else if limit {
+					m.logf("record: stream %d (key #%d): total storage limit reached, recording stopped", rec.stream.ID, rec.keyID)
+					state = StateLimitReached
+					discard()
+					return false
+				}
+			}
+		}
+		w = nw
+		segName = name
+		segStarted = startedAt
+		rec.mu.Lock()
+		rec.filename = name
+		rec.bytes = nw.written
+		rec.mu.Unlock()
+		m.logf("record: stream %d (key #%d): recording to %s", rec.stream.ID, rec.keyID, name)
+		return true
+	}
+
+	if !openSegment(rec.startedAt, false) {
 		setState(state)
 		return
 	}
-	// Only expose the filename once the header was written, so an error status
-	// never points at a deleted file.
-	rec.mu.Lock()
-	rec.filename = name
-	rec.mu.Unlock()
-	m.logf("record: stream %d (key #%d): recording to %s", rec.stream.ID, rec.keyID, name)
+
+	// rotateAtBytes is the segment size threshold. When segmentation is
+	// active and MaxFileBytes is smaller, the file cap becomes the segment
+	// size so a continuous recording keeps rotating instead of stopping with
+	// limit_reached (e.g. RECORD_MAX_SIZE_MB equal to the 512 MiB cloud
+	// segment default).
+	rotateAtBytes := func() int64 {
+		seg := m.opts.SegmentBytes
+		segmented := m.opts.SegmentDuration > 0 || m.opts.SegmentBytes > 0
+		switch {
+		case seg > 0 && m.opts.MaxFileBytes > 0 && m.opts.MaxFileBytes < seg:
+			return m.opts.MaxFileBytes
+		case seg > 0:
+			return seg
+		case segmented && m.opts.MaxFileBytes > 0:
+			return m.opts.MaxFileBytes
+		default:
+			return 0
+		}
+	}
+	rotateDue := func(nextSize int64) bool {
+		headerLen := int64(len(flv.Header(true, true)))
+		if w == nil || w.mediaTags == 0 || w.written <= headerLen {
+			return false
+		}
+		if m.opts.SegmentDuration > 0 && m.opts.now().Sub(segStarted) >= m.opts.SegmentDuration {
+			return true
+		}
+		if at := rotateAtBytes(); at > 0 && (w.written >= at || (nextSize > 0 && w.written+nextSize > at)) {
+			return true
+		}
+		return false
+	}
 
 	process := func(pkt rtmp.Packet) (done bool) {
+		if state != StateRecording || w == nil {
+			return true
+		}
+		// FLV tag header (11 bytes) + previous tag size (4 bytes) + payload.
+		nextTagSize := int64(len(pkt.Payload)) + 15
+		if rotateDue(nextTagSize) {
+			prevName, prevBytes := segName, w.written
+			if err := finalizeSegment(StateRecording); err != nil {
+				state = StateError
+				return true
+			}
+			nextStarted := m.opts.now().UTC()
+			if !openSegment(nextStarted, true) {
+				return true
+			}
+			m.logf("record: stream %d (key #%d): rotated segment %s (%d bytes) -> %s", rec.stream.ID, rec.keyID, prevName, prevBytes, segName)
+		}
 		limit, err := w.writeTag(pkt)
 		if err != nil {
 			m.logf("record: stream %d (key #%d): write failed, stopping recording: %v", rec.stream.ID, rec.keyID, err)
@@ -366,6 +615,7 @@ func (m *Manager) run(rec *recording) {
 			state = StateLimitReached
 			return true
 		}
+		remember(pkt)
 		rec.mu.Lock()
 		rec.bytes = w.written
 		rec.mu.Unlock()
@@ -413,22 +663,30 @@ loop:
 		}
 	}
 
-	w.closeAndFinalize()
+	if err := finalizeSegment(state); err != nil && state == StateRecording {
+		state = StateError
+	}
 	if dropped := sub.Dropped(); dropped > 0 {
 		m.logf("record: stream %d (key #%d): %d packet(s) dropped because the recording queue was full (disk too slow)", rec.stream.ID, rec.keyID, dropped)
 	}
 	rec.mu.Lock()
 	rec.state = state
-	rec.bytes = w.written
+	rec.bytes = lastBytes
 	rec.mu.Unlock()
-	m.logf("record: stream %d (key #%d): finalized %s (%d bytes, state %s)", rec.stream.ID, rec.keyID, name, w.written, state)
 }
 
 // createFile allocates a unique file name that never contains the raw stream
-// key or any user-controlled text: key row id, UTC start time and runtime
-// stream id only.
-func (m *Manager) createFile(rec *recording) (*os.File, string, error) {
-	base := fmt.Sprintf("key%d_%s_s%d", rec.keyID, rec.startedAt.Format("20060102-150405Z"), rec.stream.ID)
+// key or any user-controlled text: key row id, UTC segment start time, runtime
+// stream id and a random suffix. The suffix makes names unique even when a
+// previous file with the same timestamp was already uploaded and deleted (or
+// across process restarts, where stream ids restart), so recording_uploads'
+// UNIQUE filename constraint can never collide with a new recording.
+func (m *Manager) createFile(rec *recording, startedAt time.Time) (*os.File, string, error) {
+	var nonce [4]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		nonce = [4]byte{byte(time.Now().UnixNano()), byte(time.Now().UnixNano() >> 8), byte(time.Now().UnixNano() >> 16), byte(time.Now().UnixNano() >> 24)}
+	}
+	base := fmt.Sprintf("key%d_%s_s%d_%s", rec.keyID, startedAt.UTC().Format("20060102-150405Z"), rec.stream.ID, hex.EncodeToString(nonce[:]))
 	for i := 0; i < 100; i++ {
 		name := base + ".flv"
 		if i > 0 {
@@ -460,6 +718,7 @@ type flvWriter struct {
 	haveTS      bool
 	hasAudio    bool
 	hasVideo    bool
+	mediaTags   int
 	written     int64
 }
 
@@ -578,25 +837,38 @@ func (w *flvWriter) writeTag(pkt rtmp.Packet) (limit bool, err error) {
 		return false, werr
 	}
 	w.written += size
+	if pkt.IsMedia() && !pkt.IsSeqHeader {
+		w.mediaTags++
+	}
 	return false, nil
 }
 
 // closeAndFinalize patches the FLV header flags to the tracks actually
 // recorded, syncs and closes the file.
-func (w *flvWriter) closeAndFinalize() {
+func (w *flvWriter) closeAndFinalize() error {
+	var firstErr error
+	note := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	flags := byte(0x05)
 	if w.hasAudio || w.hasVideo {
 		flags = flv.Header(w.hasAudio, w.hasVideo)[4]
 	}
 	if _, err := w.f.WriteAt([]byte{flags}, 4); err != nil {
 		w.m.logf("record: stream %d (key #%d): patch FLV header: %v", w.rec.stream.ID, w.rec.keyID, err)
+		note(fmt.Errorf("patch FLV header: %w", err))
 	}
 	if err := w.f.Sync(); err != nil {
 		w.m.logf("record: stream %d (key #%d): sync recording: %v", w.rec.stream.ID, w.rec.keyID, err)
+		note(fmt.Errorf("sync recording: %w", err))
 	}
 	if err := w.f.Close(); err != nil {
 		w.m.logf("record: stream %d (key #%d): close recording: %v", w.rec.stream.ID, w.rec.keyID, err)
+		note(fmt.Errorf("close recording: %w", err))
 	}
+	return firstErr
 }
 
 // scanDirSize returns the total size of the *.flv files directly inside dir.
@@ -615,6 +887,25 @@ func scanDirSize(dir string) int64 {
 		}
 	}
 	return total
+}
+
+// isOnMetaDataPayload reports whether an AMF0 data payload starts with the
+// "onMetaData" command, matching the hub's metadata cache rule.
+func isOnMetaDataPayload(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	first, _, err := rtmp.DecodeAMF0(payload)
+	if err != nil {
+		return false
+	}
+	s, ok := first.(string)
+	return ok && s == "onMetaData"
+}
+
+func clonePacket(pkt rtmp.Packet) rtmp.Packet {
+	pkt.Payload = append([]byte(nil), pkt.Payload...)
+	return pkt
 }
 
 func (m *Manager) sweepLoop() {
@@ -660,6 +951,9 @@ func (m *Manager) sweepExpired(now time.Time) int {
 			continue
 		}
 		if _, active := activeNames[e.Name()]; active {
+			continue
+		}
+		if m.opts.IsProtected != nil && m.opts.IsProtected(e.Name()) {
 			continue
 		}
 		info, err := e.Info()

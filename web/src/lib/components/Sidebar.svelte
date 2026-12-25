@@ -26,6 +26,7 @@
     { path: '/', labelKey: 'nav.overview', icon: 'dashboard' },
     { path: '/streams', labelKey: 'nav.streams', icon: 'streams' },
     { path: '/stream-keys', labelKey: 'nav.streamKeys', icon: 'keys' },
+    { path: '/recordings', labelKey: 'nav.recordings', icon: 'video' },
     { path: '/security', labelKey: 'nav.security', icon: 'shield' },
     { path: '/access-log', labelKey: 'nav.accessLog', icon: 'log', adminOnly: true },
     { path: '/audit', labelKey: 'nav.auditLog', icon: 'clipboard-list', adminOnly: true },

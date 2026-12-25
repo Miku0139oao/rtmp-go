@@ -18,6 +18,9 @@ import type {
   Platform,
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
+  RecordingUpload,
+  RecordingUploadList,
+  RecordingUploadState,
   Relay,
   ServerInfo,
   Stream,
@@ -189,6 +192,29 @@ export const api = {
   // Server info
   getServerInfo(): Promise<ServerInfo> {
     return request<ServerInfo>('/server-info');
+  },
+
+  // Recordings (cloud upload)
+  listRecordings(
+    params: { limit?: number; offset?: number; state?: RecordingUploadState | '' } = {}
+  ): Promise<RecordingUploadList> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) {
+      query.set('limit', String(params.limit));
+    }
+    if (params.offset !== undefined) {
+      query.set('offset', String(params.offset));
+    }
+    if (params.state) {
+      query.set('state', params.state);
+    }
+    const qs = query.toString();
+    return request<RecordingUploadList>(qs ? `/recordings?${qs}` : '/recordings');
+  },
+  retryRecording(id: number): Promise<{ recording: RecordingUpload }> {
+    return request<{ recording: RecordingUpload }>(`/recordings/${id}/retry`, {
+      method: 'POST'
+    });
   },
 
   // Streams

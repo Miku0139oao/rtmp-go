@@ -105,6 +105,10 @@ export interface ServerInfo {
   rtmps_public_host?: string;
   rtmps_public_port?: number;
   record_enabled: boolean;
+  record_cloud_enabled: boolean;
+  record_cloud_remote?: string;
+  record_cloud_keep_local?: boolean;
+  record_cloud_max_attempts?: number;
   version?: string;
   commit?: string;
   built_at?: string;
@@ -270,6 +274,42 @@ export interface Recording {
   filename?: string;
 }
 
+export type RecordingUploadState = 'pending' | 'uploading' | 'uploaded' | 'failed';
+
+export interface RecordingUploadCounts {
+  pending: number;
+  uploading: number;
+  uploaded: number;
+  failed: number;
+}
+
+export interface RecordingUpload {
+  id: number;
+  stream_key_id: number;
+  stream_key_title: string;
+  app_name: string;
+  username: string;
+  filename: string;
+  size_bytes: number;
+  started_at: string;
+  ended_at: string;
+  state: RecordingUploadState;
+  remote_path?: string;
+  error?: string;
+  attempts: number;
+  uploaded_at?: string;
+  local_deleted: boolean;
+  created_at: string;
+}
+
+export interface RecordingUploadList {
+  recordings: RecordingUpload[];
+  total: number;
+  limit: number;
+  offset: number;
+  counts: RecordingUploadCounts;
+}
+
 export interface Stream {
   id: number;
   stream_key_id: number;
@@ -391,6 +431,7 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'webhook.update',
   'webhook.delete',
   'webhook.test',
+  'recording.upload_retry',
   'config.import'
 ];
 
@@ -400,6 +441,7 @@ export const AUDIT_TARGET_TYPES: readonly string[] = [
   'stream_key',
   'relay',
   'webhook',
+  'recording',
   'config'
 ];
 
