@@ -956,3 +956,93 @@ func TestRecordSweepSkipsProtectedAndForgetsBytes(t *testing.T) {
 		t.Fatalf("totalBytes went negative or changed: %d", got)
 	}
 }
+
+func TestRecordApplySettingsHotEnableDisableAndRetention(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	oldPath := filepath.Join(dir, "key1_expired_before_enable.flv")
+	if err := os.WriteFile(oldPath, bytes.Repeat([]byte{0xAB}, 100), 0o640); err != nil {
+		t.Fatalf("write old file: %v", err)
+	}
+	oldTS := base.Add(-48 * time.Hour)
+	if err := os.Chtimes(oldPath, oldTS, oldTS); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	var mu sync.Mutex
+	var events []Finalized
+	m := NewManager(hub, Options{
+		Enabled: false,
+		Dir:     dir,
+		OnFinalized: func(ev Finalized) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+		now: func() time.Time { return base },
+	})
+	defer m.Close()
+	if m.Enabled() {
+		t.Fatal("recorder enabled before ApplySettings")
+	}
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "sk_hot_settings", StreamKeyID: 4, UserID: 1, Username: "alice"}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+	if _, ok := m.Status(stream.ID); ok {
+		t.Fatal("disabled recorder started a recording")
+	}
+
+	// Enabling at runtime starts recording and applies retention immediately.
+	m.ApplySettings(LiveSettings{Enabled: true, Retention: 24 * time.Hour})
+	if !m.Enabled() {
+		t.Fatal("recorder not enabled after ApplySettings")
+	}
+	waitForRecord(t, 2*time.Second, func() bool {
+		_, err := os.Stat(oldPath)
+		return os.IsNotExist(err)
+	})
+	m.Start(stream)
+	meta, _ := rtmp.EncodeAMF0("onMetaData", rtmp.ECMAArray{"width": float64(640)})
+	vseq := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}
+	key := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x11, 0x22}
+	audio := []byte{0xAF, 0x01, 0x00, 0x00, 0x33}
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgDataAMF0, Payload: meta})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: vseq, IsSeqHeader: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 100, Payload: key, IsKeyFrame: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: 120, Payload: audio})
+	waitForRecord(t, 2*time.Second, func() bool {
+		st, ok := m.Status(stream.ID)
+		return ok && st.Filename != "" && st.Bytes > 40
+	})
+	if st, _ := m.Status(stream.ID); !m.IsRecordingFile(st.Filename) {
+		t.Fatalf("IsRecordingFile(%q) = false for an active recording", st.Filename)
+	}
+	if m.IsRecordingFile("key1_not_active.flv") {
+		t.Fatal("IsRecordingFile reported an unrelated file as active")
+	}
+
+	// Disabling at runtime finalizes the active recording through OnFinalized.
+	m.ApplySettings(LiveSettings{Enabled: false, Retention: 24 * time.Hour})
+	if m.Enabled() {
+		t.Fatal("recorder still enabled after disabling ApplySettings")
+	}
+	waitForRecord(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) == 1 && events[0].State == StateRecording && events[0].Size > 0
+	})
+	if _, ok := m.Status(stream.ID); ok {
+		t.Fatal("status still present after runtime disable")
+	}
+	mu.Lock()
+	ev := events[0]
+	mu.Unlock()
+	if _, err := os.Stat(filepath.Join(dir, ev.Filename)); err != nil {
+		t.Fatalf("finalized segment missing: %v", err)
+	}
+	// Starting while disabled is a no-op.
+	m.Start(stream)
+	if _, ok := m.Status(stream.ID); ok {
+		t.Fatal("disabled recorder restarted recording")
+	}
+}

@@ -2,6 +2,8 @@ package config
 
 import (
 	"testing"
+
+	"rtmp-relay/internal/recsettings"
 )
 
 func clearEnv(t *testing.T) {
@@ -257,6 +259,56 @@ func TestLoadRecordingCloud(t *testing.T) {
 	clearEnv(t)
 	if got := Load().RecordSegmentMinutes; got != 0 {
 		t.Fatalf("local-only default segment minutes = %d, want 0", got)
+	}
+}
+
+func TestRecordingDefaultsWithWebUIOverrides(t *testing.T) {
+	clearEnv(t)
+	cfg := Load()
+	d := cfg.RecordingDefaults()
+	if d.Enabled || d.CloudEnabled || d.SegmentMinutes != 0 || d.SegmentSizeMB != 0 || d.SegmentMinutesSet || d.SegmentSizeSet || d.RcloneBin != "rclone" || d.Concurrency != 1 || d.MaxAttempts != 5 || d.MaxTotalGB != 10 {
+		t.Fatalf("local defaults = %+v", d)
+	}
+	// Env cloud enabled without segment variables: Config bakes 10m/512MiB,
+	// but RecordingDefaults keeps segments raw so Effective recomputes them
+	// from the effective cloud_enabled (turning cloud off drops them).
+	t.Setenv("RECORD_ENABLED", "true")
+	t.Setenv("RECORD_CLOUD_ENABLED", "true")
+	t.Setenv("RECORD_CLOUD_REMOTE", "gdrive:recs")
+	cfg = Load()
+	if cfg.RecordSegmentMinutes != 10 || cfg.RecordSegmentSizeMB != 512 {
+		t.Fatalf("env cloud defaults not baked: %dm/%dMiB", cfg.RecordSegmentMinutes, cfg.RecordSegmentSizeMB)
+	}
+	d = cfg.RecordingDefaults()
+	if !d.Enabled || !d.CloudEnabled || d.CloudRemote != "gdrive:recs" || d.SegmentMinutes != 0 || d.SegmentSizeMB != 0 || d.SegmentMinutesSet || d.SegmentSizeSet {
+		t.Fatalf("cloud defaults raw = %+v", d)
+	}
+	on := recsettings.Effective(d, recsettings.Overrides{})
+	if on.SegmentMinutes != 10 || on.SegmentSizeMB != 512 {
+		t.Fatalf("effective with cloud on = %dm/%dMiB, want 10/512", on.SegmentMinutes, on.SegmentSizeMB)
+	}
+	off := false
+	offEff := recsettings.Effective(d, recsettings.Overrides{CloudEnabled: &off})
+	if offEff.CloudEnabled || offEff.SegmentMinutes != 0 || offEff.SegmentSizeMB != 0 {
+		t.Fatalf("effective with cloud off = %+v", offEff)
+	}
+	// Explicit environment segment values are flagged and honoured.
+	t.Setenv("RECORD_SEGMENT_MINUTES", "0")
+	cfg = Load()
+	d = cfg.RecordingDefaults()
+	if !d.SegmentMinutesSet || d.SegmentMinutes != 0 || d.SegmentSizeMB != 0 || d.SegmentSizeSet {
+		t.Fatalf("explicit env zero = %+v", d)
+	}
+	if got := recsettings.Effective(d, recsettings.Overrides{}); got.SegmentMinutes != 0 || got.SegmentSizeMB != 0 {
+		t.Fatalf("explicit env zero effective = %+v", got)
+	}
+	t.Setenv("RECORD_SEGMENT_MINUTES", "15")
+	t.Setenv("RECORD_SEGMENT_SIZE_MB", "256")
+	cfg = Load()
+	d = cfg.RecordingDefaults()
+	on = recsettings.Effective(d, recsettings.Overrides{})
+	if !d.SegmentMinutesSet || !d.SegmentSizeSet || on.SegmentMinutes != 15 || on.SegmentSizeMB != 256 {
+		t.Fatalf("explicit env segments = %+v (effective %+v)", d, on)
 	}
 }
 

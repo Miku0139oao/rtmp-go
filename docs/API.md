@@ -678,6 +678,121 @@ finalized, so history survives stream key deletion):
     row id, target name = filename; detail: `filename`, `previous_attempts`,
     `state`; never the remote path, error text or stream key).
 
+## Recording settings (admin only; non-admin → `403`)
+
+Admins can view and change recording / cloud upload settings from the WebUI
+(`/settings`, 「系統設定」 → 錄影與雲端上傳) without editing the environment
+file or restarting. Environment variables provide the defaults; values saved
+here are stored as overrides in SQLite (`recording_settings`, row id `1`) and
+take precedence over the environment. Changes apply at runtime: the recorder's
+enable switch / size caps / retention / segment rotation update immediately
+(active recordings follow size and segment changes on the next packet and are
+gracefully finalized if recording is disabled), and cloud option changes
+replace the upload manager (in-flight rclone is cancelled and the rows resume
+with the new settings). `server-info`'s `record_enabled`,
+`record_cloud_enabled`, `record_cloud_keep_local`, `record_cloud_max_attempts`
+and (admin-only) `record_cloud_remote` reflect the live values.
+
+`RecordingSettings`:
+
+```json
+{
+  "enabled": true,
+  "max_size_mb": 0,
+  "max_total_gb": 4,
+  "retention_days": 7,
+  "segment_minutes": 10,
+  "segment_size_mb": 512,
+  "cloud_enabled": true,
+  "cloud_remote": "gdrive:rtmp-recordings",
+  "rclone_bin": "rclone",
+  "rclone_config": "/var/lib/rtmp-relay/rclone/rclone.conf",
+  "keep_local": false,
+  "concurrency": 1,
+  "max_attempts": 5,
+  "bwlimit": ""
+}
+```
+
+- `enabled`: DVR recording master switch (`RECORD_ENABLED`). `cloud_enabled`
+  requires `enabled` and a valid `cloud_remote`; saving `cloud_enabled: true`
+  while `enabled` is false → 400 `cloud upload requires recording to be enabled`.
+  When cloud upload is only *inherited* from the environment while recording
+  is disabled it is inert: resolved views show `cloud_enabled: false` (and no
+  automatic cloud segment defaults) with `adjusted: true`.
+- Segment defaults: when `cloud_enabled` is true and neither
+  `segment_minutes` nor `segment_size_mb` was set by environment or override,
+  the effective values are 10 minutes / 512 MiB. An explicit `0` (override or
+  environment) disables that automatic rotation.
+- Ranges: `max_size_mb` 0–1048576, `max_total_gb` 0–1024, `retention_days`
+  0–3650, `segment_minutes` 0–1440, `segment_size_mb` 0–1048576, `concurrency`
+  1–8, `max_attempts` 1–100; `rclone_bin`/`rclone_config` ≤ 1024 chars and no
+  leading `-` or control characters; `bwlimit` ≤ 256 chars (`--bwlimit`
+  syntax); `cloud_remote` follows the same rules as `RECORD_CLOUD_REMOTE`
+  (named remote or local path, no inline `key=value` parameters, no `..`).
+- `rclone_config` is passed to rclone as `--config`; when non-empty it must be
+  an absolute path ending in `.conf` without `..` segments or control
+  characters (the same rule applies to the environment value; invalid
+  environment cloud configuration is sanitized as described below).
+
+`GET /api/v1/recordings/settings` →
+`200 { "settings": RecordingSettings, "defaults": RecordingSettings, "overrides": {…only overridden fields…}, "updated_at"?: RFC3339, "status": RecordingSettingsStatus, "adjusted"?: true }`
+
+- `defaults` is the environment-derived effective baseline (same shape as
+  `settings`, after the same sanitizing below); `overrides` contains only
+  fields saved from the WebUI. A field omitted from `overrides` inherits the
+  environment value.
+- Resolution rules (shared with startup, so the reported `settings` match what
+  the server runs): cloud upload is disabled when recording is disabled; if
+  the merged settings are otherwise invalid (invalid stored override values,
+  or an invalid environment cloud configuration) the server falls back to
+  sanitized environment defaults rather than failing open (local recording is
+  kept, invalid cloud fields are cleared) and `adjusted: true` is returned.
+  Startup logs a warning when this happens.
+- `status`: `{ "rclone_bin", "rclone_available", "rclone_version"?, "rclone_error"?, "rclone_config", "rclone_config_exists", "rclone_config_writable", "record_dir", "recording_active", "cloud_active" }` — probes the configured rclone binary (`rclone version`, ~3 s timeout) and config path permissions; `rclone_error` is sanitized. `rclone_config` is always present (empty string when unset).
+
+`PUT /api/v1/recordings/settings` — body `{ "overrides": { …nullable fields… } }`
+(the `overrides` member is required; a missing or `null` member → 400; unknown
+fields → 400; an omitted or `null` field inside it removes that override; `{}`
+resets everything to the environment defaults). Text fields are trimmed and
+`rclone_config` is cleaned before validation, persistence and echo. Concurrent
+saves, retries and settings reads are serialized (last save wins atomically);
+cross-origin requests are rejected (403).
+
+- Validation → 400 `{ "error": "<field> …" }`; success persists the overrides,
+  applies the effective settings at runtime and returns the same body as `GET`
+  (200). If applying fails after persisting, the previous overrides are
+  restored (with a detached context so a client disconnect cannot skip the
+  rollback) and 400 is returned.
+- Audited as `recording.settings_update` (target type `recording`, target name
+  `recording settings`; detail: `fields` — the sorted names of supplied
+  override keys — plus `enabled`, `cloud_enabled`, `max_attempts`,
+  `keep_local`; never the remote value or rclone config content).
+
+`POST /api/v1/recordings/settings/test` — no body. Runs `rclone mkdir` against
+the saved effective `cloud_remote` (creates the destination directory if
+needed) to verify the binary, config and credentials; ~45 s timeout.
+
+- `200 { "ok": true, "message": "destination is reachable" }` or
+  `200 { "ok": false, "error": "<sanitized rclone error>" }`; 400
+  `cloud remote is not configured` / invalid `cloud_remote`.
+- Audited as `recording.settings_test` (detail: `ok`; a failed test is
+  recorded with result `failure` even though the HTTP status is 200).
+
+`POST /api/v1/recordings/settings/rclone-config` — body `{ "content": "<rclone.conf text>" }`
+(write-only; the content is never returned by any endpoint). Atomically writes
+the saved effective `rclone_config` file with mode `0600` (the parent
+directory must exist and be writable by the service user; over SSH this is
+typically `/var/lib/rtmp-relay/rclone/` owned by `caddy`).
+
+- 400 when `rclone_config` is empty, the path is not absolute / does not end
+  with `.conf` / contains `..` or control characters, or the content is empty,
+  contains NUL bytes or exceeds 256 KiB; 500 with a sanitized message on write
+  failure.
+- Success: `200 { "ok": true, "path": "<rclone_config>", "bytes": n }`.
+- Audited as `recording.rclone_config_update` (detail: `path`, `bytes`; never
+  the content).
+
 ## Access Log & HTTP Latency (admin only; non-admin → `403`)
 
 The server records every completed HTTP request into an in-memory ring buffer of

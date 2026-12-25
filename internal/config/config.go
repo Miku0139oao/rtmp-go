@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"rtmp-relay/internal/recsettings"
 )
 
 // Config holds all runtime configuration, loaded from environment variables.
@@ -75,6 +77,12 @@ type Config struct {
 	// cap RECORD_MAX_SIZE_MB still hard-stops a recording. When cloud upload is
 	// enabled and neither segment limit is set, Load defaults this to 512.
 	RecordSegmentSizeMB int
+	// RecordSegmentMinutesSet/RecordSegmentSizeMBSet record whether the
+	// corresponding environment variable was set explicitly (including 0), so
+	// the WebUI settings layer can recompute the cloud rotation defaults when
+	// cloud upload is toggled at runtime.
+	RecordSegmentMinutesSet bool
+	RecordSegmentSizeMBSet  bool
 
 	// RecordCloudEnabled uploads finalized recordings to an rclone remote.
 	// Requires RECORD_ENABLED and RecordCloudRemote.
@@ -168,7 +176,9 @@ func Load() *Config {
 	// 512 MiB segments so each finished FLV can upload and be removed while the
 	// next segment records. Explicitly setting either segment variable
 	// (including 0) keeps the configured value.
-	if cfg.RecordCloudEnabled && strings.TrimSpace(os.Getenv("RECORD_SEGMENT_MINUTES")) == "" && strings.TrimSpace(os.Getenv("RECORD_SEGMENT_SIZE_MB")) == "" {
+	cfg.RecordSegmentMinutesSet = strings.TrimSpace(os.Getenv("RECORD_SEGMENT_MINUTES")) != ""
+	cfg.RecordSegmentSizeMBSet = strings.TrimSpace(os.Getenv("RECORD_SEGMENT_SIZE_MB")) != ""
+	if cfg.RecordCloudEnabled && !cfg.RecordSegmentMinutesSet && !cfg.RecordSegmentSizeMBSet {
 		cfg.RecordSegmentMinutes = 10
 		cfg.RecordSegmentSizeMB = 512
 	}
@@ -190,6 +200,42 @@ func Load() *Config {
 		cfg.AdminPasswordGenerated = true
 	}
 	return cfg
+}
+
+// RecordingDefaults returns the environment-provided recording and cloud
+// upload settings (before any WebUI overrides stored in the database). The
+// automatic cloud segment defaults are left to recsettings.Effective so they
+// only apply while cloud upload is actually enabled.
+func (c *Config) RecordingDefaults() recsettings.Defaults {
+	if c == nil {
+		return recsettings.Defaults{}
+	}
+	segMin, segSize := c.RecordSegmentMinutes, c.RecordSegmentSizeMB
+	if c.RecordCloudEnabled && !c.RecordSegmentMinutesSet && !c.RecordSegmentSizeMBSet {
+		// Config.Load baked in the 10m/512MiB cloud defaults; Effective
+		// recomputes them from the effective cloud_enabled value.
+		segMin, segSize = 0, 0
+	}
+	return recsettings.Defaults{
+		Settings: recsettings.Settings{
+			Enabled:        c.RecordEnabled,
+			MaxSizeMB:      c.RecordMaxSizeMB,
+			MaxTotalGB:     c.RecordMaxTotalGB,
+			RetentionDays:  c.RecordRetentionDays,
+			SegmentMinutes: segMin,
+			SegmentSizeMB:  segSize,
+			CloudEnabled:   c.RecordCloudEnabled,
+			CloudRemote:    c.RecordCloudRemote,
+			RcloneBin:      c.RecordCloudRcloneBin,
+			RcloneConfig:   c.RecordCloudRcloneConfig,
+			KeepLocal:      c.RecordCloudKeepLocal,
+			Concurrency:    c.RecordCloudConcurrency,
+			MaxAttempts:    c.RecordCloudMaxAttempts,
+			BWLimit:        c.RecordCloudBWLimit,
+		},
+		SegmentMinutesSet: c.RecordSegmentMinutesSet,
+		SegmentSizeSet:    c.RecordSegmentSizeMBSet,
+	}
 }
 
 // PlaintextRTMPEnabled reports whether the plaintext RTMP listener should be

@@ -22,6 +22,7 @@ import (
 	"rtmp-relay/internal/flv"
 	"rtmp-relay/internal/record"
 	"rtmp-relay/internal/recordupload"
+	"rtmp-relay/internal/recsettings"
 	"rtmp-relay/internal/rtmp"
 )
 
@@ -65,8 +66,10 @@ type Options struct {
 	Recorder *record.Manager
 	// RecordingUploads, when set and enabled, uploads finalized local
 	// recordings to an rclone remote and exposes the recording upload history
-	// and retry endpoint.
+	// and retry endpoint. RecordingRuntime, when set, supersedes it so the
+	// upload manager can be replaced at runtime by the admin settings API.
 	RecordingUploads *recordupload.Manager
+	RecordingRuntime RecordingRuntime
 	// AuditRetentionDays and AuditMaxEntries configure audit-log pruning after
 	// each recorded write action (0 disables that dimension).
 	AuditRetentionDays int
@@ -76,6 +79,16 @@ type Options struct {
 	Version   string
 	Commit    string
 	BuildTime string
+}
+
+// RecordingRuntime exposes the live recording/cloud runtime to the admin
+// settings handlers: the environment-provided defaults, the current upload
+// manager (swapped when cloud settings change) and applying validated
+// effective settings without restarting the server.
+type RecordingRuntime interface {
+	Defaults() recsettings.Defaults
+	CurrentUploads() *recordupload.Manager
+	Apply(recsettings.Settings) error
 }
 
 // LiveOneTimeTracker records a one-time relay secret that became active on an
@@ -159,14 +172,15 @@ type Router struct {
 	webauthns  map[string]*webauthn.WebAuthn
 	// passkeyAuthMu serialises assertion verification + sign-count update so
 	// concurrent logins with one credential cannot lose a clone warning.
-	passkeyAuthMu sync.Mutex
-	bcryptSem     chan struct{}
-	keyLocks      *StreamKeyLocker
-	oneTimeTrack  LiveOneTimeTracker
-	graceFinalize GraceFinalizer
-	recorder      *record.Manager
-	uploads       *recordupload.Manager
-	alerts        *alert.Manager
+	passkeyAuthMu    sync.Mutex
+	bcryptSem        chan struct{}
+	keyLocks         *StreamKeyLocker
+	oneTimeTrack     LiveOneTimeTracker
+	graceFinalize    GraceFinalizer
+	recorder         *record.Manager
+	uploads          *recordupload.Manager
+	recordingRuntime RecordingRuntime
+	alerts           *alert.Manager
 	// webhookMu serialises alert webhook mutations (read-modify-write updates,
 	// the webhook count limit and deletes).
 	webhookMu sync.Mutex
@@ -175,6 +189,10 @@ type Router struct {
 	// SyncTargets calls. Key stripes (keyLocks) are taken after relayMu when
 	// needed to serialise with the ingest lifecycle for the bound keys.
 	relayMu sync.Mutex
+	// recordingMu serialises recording-settings updates (DB overrides + runtime
+	// Apply) against each other (Lock) and against upload-manager actions that
+	// must not race a manager swap such as retry and the settings view (RLock).
+	recordingMu sync.RWMutex
 
 	cancel    context.CancelFunc
 	statsDone chan struct{}
@@ -207,6 +225,7 @@ func NewRouter(opts Options, database *db.DB, hub *rtmp.Hub, relays *rtmp.RelayM
 		alerts:       opts.Alerts,
 	}
 	rt.recorder = opts.Recorder
+	rt.recordingRuntime = opts.RecordingRuntime
 	rt.uploads = opts.RecordingUploads
 	if gf, ok := opts.LiveOneTimeTracker.(GraceFinalizer); ok {
 		rt.graceFinalize = gf
@@ -239,6 +258,15 @@ func (rt *Router) Close() {
 		<-rt.statsDone
 	}
 	rt.ws.closeAll()
+}
+
+// uploadsManager returns the live upload manager (dynamic when a recording
+// runtime is wired, otherwise the static option used by tests).
+func (rt *Router) uploadsManager() *recordupload.Manager {
+	if rt.recordingRuntime != nil {
+		return rt.recordingRuntime.CurrentUploads()
+	}
+	return rt.uploads
 }
 
 func (rt *Router) protect(h http.HandlerFunc) http.Handler {
@@ -288,6 +316,10 @@ func (rt *Router) routes() {
 
 	m.Handle("GET /api/v1/recordings", rt.protect(rt.handleListRecordings))
 	m.Handle("POST /api/v1/recordings/{id}/retry", rt.protect(rt.audited("recording.upload_retry", rt.handleRetryRecording)))
+	m.Handle("GET /api/v1/recordings/settings", rt.admin(rt.handleGetRecordingSettings))
+	m.Handle("PUT /api/v1/recordings/settings", rt.admin(rt.audited("recording.settings_update", rt.handleUpdateRecordingSettings)))
+	m.Handle("POST /api/v1/recordings/settings/test", rt.admin(rt.audited("recording.settings_test", rt.handleTestRecordingDestination)))
+	m.Handle("POST /api/v1/recordings/settings/rclone-config", rt.admin(rt.audited("recording.rclone_config_update", rt.handleWriteRcloneConfig)))
 
 	m.Handle("GET /api/v1/stream-keys", rt.protect(rt.handleListStreamKeys))
 	m.Handle("POST /api/v1/stream-keys", rt.protect(rt.audited("stream_key.create", rt.handleCreateStreamKey)))

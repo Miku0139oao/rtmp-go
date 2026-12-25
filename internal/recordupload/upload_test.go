@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -937,5 +938,110 @@ func TestCleanErrorRedactsCredentialsAndOldRemote(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("cleanError missing %s: %s", want, out)
 		}
+	}
+}
+
+func TestRcloneConfigWriteValidationAndPermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rclone.conf")
+	if err := WriteRcloneConfig(path, "[gdrive]\ntype = drive\n"); err != nil {
+		t.Fatalf("WriteRcloneConfig: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", info.Mode().Perm())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "[gdrive]\ntype = drive\n" {
+		t.Fatalf("content = %q err=%v", got, err)
+	}
+	// Overwrite replaces atomically.
+	if err := WriteRcloneConfig(path, "[s3]\ntype = s3\n"); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "[s3]\ntype = s3\n" {
+		t.Fatalf("overwritten content = %q", got)
+	}
+	badPaths := []string{"", "relative/rclone.conf", "-x.conf", "/tmp/../etc/x.conf", "/tmp/notconf.txt", "/tmp/conf\n.conf", "/tmp/rclone.conf\x00"}
+	for _, p := range badPaths {
+		if err := ValidateRcloneConfigPath(p); err == nil {
+			t.Errorf("ValidateRcloneConfigPath(%q) = nil, want error", p)
+		}
+	}
+	if err := WriteRcloneConfig(path, ""); err == nil {
+		t.Fatal("empty content accepted")
+	}
+	if err := WriteRcloneConfig(path, "   \n"); err == nil {
+		t.Fatal("whitespace content accepted")
+	}
+	if err := WriteRcloneConfig(path, "a\x00b"); err == nil {
+		t.Fatal("NUL content accepted")
+	}
+	if err := WriteRcloneConfig(path, strings.Repeat("x", (256<<10)+1)); err == nil {
+		t.Fatal("oversized content accepted")
+	}
+	missingDir := filepath.Join(dir, "nope", "rclone.conf")
+	if err := WriteRcloneConfig(missingDir, "[x]\ntype = local\n"); err == nil {
+		t.Fatal("missing parent directory accepted")
+	}
+	// A failed write must not leave temporary files behind.
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("temporary file left behind: %s", e.Name())
+		}
+	}
+}
+
+func TestSanitizeMessageAndValidateOptions(t *testing.T) {
+	out := SanitizeMessage(`mkdir gdrive:recs failed access_token=abc123 "secret":"zzz" Bearer tok.en https://u:p@host/x`, "gdrive:recs", "/etc/rclone.conf", "/usr/bin/rclone", "/var/lib/rec")
+	for _, leak := range []string{"gdrive", "abc123", "zzz", "tok.en", "u:p", "/etc/rclone.conf", "/usr/bin/rclone", "/var/lib/rec"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("SanitizeMessage leaked %q: %s", leak, out)
+		}
+	}
+	valid := Options{Enabled: true, Dir: "/x", Remote: "gdrive:recs", RcloneBin: "rclone", RcloneConfig: "/var/lib/rtmp-relay/rclone/rclone.conf", BWLimit: "10M", Concurrency: 1, MaxAttempts: 5}
+	if err := ValidateOptions(valid); err != nil {
+		t.Fatalf("valid options rejected: %v", err)
+	}
+	bad := []Options{
+		{Remote: "", RcloneBin: "rclone"},
+		{Remote: "gdrive:../x", RcloneBin: "rclone"},
+		{Remote: "gdrive:recs", RcloneBin: "-x"},
+		{Remote: "gdrive:recs", RcloneBin: "rclone", RcloneConfig: "-c"},
+		{Remote: "gdrive:recs", RcloneBin: "rclone", BWLimit: "1M\n"},
+	}
+	for i, o := range bad {
+		if err := ValidateOptions(o); err == nil {
+			t.Errorf("bad options[%d] accepted: %+v", i, o)
+		}
+	}
+}
+
+func TestVersionAndCheckDestinationRealRclone(t *testing.T) {
+	bin, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone binary not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ver, err := Version(ctx, bin)
+	if err != nil || !strings.Contains(ver, "rclone v") {
+		t.Fatalf("Version = %q err=%v", ver, err)
+	}
+	dest := filepath.Join(t.TempDir(), "cloud-out")
+	msg, err := CheckDestination(ctx, dest, bin, "", "")
+	if err != nil || msg == "" {
+		t.Fatalf("CheckDestination local = %q err=%v", msg, err)
+	}
+	if st, err := os.Stat(dest); err != nil || !st.IsDir() {
+		t.Fatalf("destination directory not created: err=%v", err)
+	}
+	// Missing binary yields a sanitized error, not a panic.
+	if _, err := CheckDestination(ctx, dest, filepath.Join(t.TempDir(), "no-such-rclone"), "", ""); err == nil {
+		t.Fatal("missing binary accepted")
 	}
 }

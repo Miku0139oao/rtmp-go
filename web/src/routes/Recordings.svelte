@@ -448,6 +448,14 @@
     router.navigate('/streams');
   }
 
+  function goToSettings(event: MouseEvent) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    router.navigate('/settings');
+  }
+
   onMount(() => {
     void loadServerInfo();
     void loadRecordings({ nextOffset: 0, nextState: '' });
@@ -514,6 +522,17 @@
         </span>
       {/if}
 
+      {#if isAdmin}
+        <a
+          href="/settings"
+          onclick={goToSettings}
+          class="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/80 px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 max-sm:min-h-[40px]"
+        >
+          <Icon name="settings" size={14} />
+          <span>{t('recordings.settingsBtn')}</span>
+        </a>
+      {/if}
+
       <button
         type="button"
         onclick={handleRefresh}
@@ -530,15 +549,28 @@
   {#if cloudDisabledBanner}
     <div
       role="status"
-      class="flex items-start gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3.5 text-sm text-amber-100 sm:px-5"
+      class="flex flex-col gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3.5 text-sm text-amber-100 sm:flex-row sm:items-center sm:justify-between sm:px-5"
     >
-      <Icon name="info" size={18} class="mt-0.5 shrink-0 text-amber-400" />
-      <div class="min-w-0 space-y-0.5">
-        <div class="font-medium text-amber-100">{t('recordings.cloudDisabledTitle')}</div>
-        <p class="text-xs leading-relaxed text-amber-200/90">
-          {t('recordings.cloudDisabledDesc')}
-        </p>
+      <div class="flex min-w-0 items-start gap-3">
+        <Icon name="info" size={18} class="mt-0.5 shrink-0 text-amber-400" />
+        <div class="min-w-0 space-y-0.5">
+          <div class="font-medium text-amber-100">{t('recordings.cloudDisabledTitle')}</div>
+          <p class="text-xs leading-relaxed text-amber-200/90">
+            {t('recordings.cloudDisabledDesc')}
+          </p>
+        </div>
       </div>
+
+      {#if isAdmin}
+        <a
+          href="/settings"
+          onclick={goToSettings}
+          class="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/15 px-3.5 text-xs font-medium whitespace-nowrap text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 max-sm:min-h-[40px] max-sm:w-full"
+        >
+          <Icon name="settings" size={14} />
+          <span>{t('recordings.goToSettings')}</span>
+        </a>
+      {/if}
     </div>
   {:else if cloudEnabled && serverInfo}
     <div

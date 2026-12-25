@@ -274,6 +274,58 @@ export interface Recording {
   filename?: string;
 }
 
+export interface RecordingSettings {
+  enabled: boolean;
+  max_size_mb: number;
+  max_total_gb: number;
+  retention_days: number;
+  segment_minutes: number;
+  segment_size_mb: number;
+  cloud_enabled: boolean;
+  cloud_remote: string;
+  rclone_bin: string;
+  rclone_config: string;
+  keep_local: boolean;
+  concurrency: number;
+  max_attempts: number;
+  bwlimit: string;
+}
+
+export type RecordingSettingsOverrides = Partial<RecordingSettings>;
+
+export interface RecordingSettingsStatus {
+  rclone_bin: string;
+  rclone_available: boolean;
+  rclone_version?: string;
+  rclone_error?: string;
+  rclone_config?: string;
+  rclone_config_exists: boolean;
+  rclone_config_writable: boolean;
+  record_dir: string;
+  recording_active: boolean;
+  cloud_active: boolean;
+}
+
+export interface RecordingSettingsView {
+  settings: RecordingSettings;
+  defaults: RecordingSettings;
+  overrides: RecordingSettingsOverrides;
+  updated_at?: string;
+  status: RecordingSettingsStatus;
+}
+
+export interface RecordingDestinationTestResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface RcloneConfigWriteResult {
+  ok: boolean;
+  path: string;
+  bytes: number;
+}
+
 export type RecordingUploadState = 'pending' | 'uploading' | 'uploaded' | 'failed';
 
 export interface RecordingUploadCounts {
@@ -432,6 +484,9 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'webhook.delete',
   'webhook.test',
   'recording.upload_retry',
+  'recording.settings_update',
+  'recording.settings_test',
+  'recording.rclone_config_update',
   'config.import'
 ];
 

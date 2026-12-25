@@ -16,6 +16,7 @@ var spaRoutes = map[string]struct{}{
 	"streams":     {},
 	"stream-keys": {},
 	"recordings":  {},
+	"settings":    {},
 	"security":    {},
 	"access-log":  {},
 	"audit":       {},
