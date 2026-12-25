@@ -497,7 +497,7 @@
                 </td>
 
                 <td class="max-w-[420px] px-3 py-3">
-                  <div class="font-mono-num min-w-0 break-all text-xs leading-relaxed" title={fullPath}>
+                  <div class="font-mono-num line-clamp-2 min-w-0 break-all text-xs leading-relaxed" title={fullPath}>
                     <span class="text-zinc-100">{entry.path}</span>{#if entry.query}<span class="text-zinc-500">?{entry.query}</span>{/if}
                   </div>
                 </td>
@@ -574,7 +574,7 @@
               </span>
             </div>
 
-            <div class="font-mono-num min-w-0 break-all text-xs leading-relaxed" title={fullPath}>
+            <div class="font-mono-num line-clamp-2 min-w-0 break-all text-xs leading-relaxed" title={fullPath}>
               <span class="text-zinc-100">{entry.path}</span>{#if entry.query}<span class="text-zinc-500">?{entry.query}</span>{/if}
             </div>
 

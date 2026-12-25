@@ -7,6 +7,22 @@ import (
 	"strings"
 )
 
+// spaRoutes mirrors the client-side routes rendered by web/src/App.svelte
+// (knownPaths). Only these paths fall back to index.html: arbitrary
+// extension-less paths (scanner probes such as /ui/@id/__vite-browser-...)
+// get a real 404 instead of a 200 copy of the app shell.
+var spaRoutes = map[string]struct{}{
+	"":            {},
+	"streams":     {},
+	"stream-keys": {},
+	"security":    {},
+	"access-log":  {},
+	"audit":       {},
+	"alerts":      {},
+	"users":       {},
+	"login":       {},
+}
+
 // newStaticHandler serves the embedded Svelte SPA with history-API fallback.
 func newStaticHandler() http.Handler {
 	sub, err := fs.Sub(distFS, "dist")
@@ -40,12 +56,13 @@ func newStaticHandler() http.Handler {
 				return
 			}
 		}
-		// Missing asset-like paths are real 404s; extension-less paths are SPA routes.
-		if path.Ext(clean) != "" {
-			http.NotFound(w, r)
+		// Extension-less paths that match a client-side route fall back to the
+		// SPA shell; anything else is a real 404.
+		if _, ok := spaRoutes[clean]; ok {
+			serveIndexHTML(w, r, sub)
 			return
 		}
-		serveIndexHTML(w, r, sub)
+		http.NotFound(w, r)
 	})
 }
 
