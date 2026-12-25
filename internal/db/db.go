@@ -281,6 +281,16 @@ CREATE TABLE IF NOT EXISTS recording_uploads (
 CREATE INDEX IF NOT EXISTS idx_recording_uploads_user_id ON recording_uploads(user_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_recording_uploads_state ON recording_uploads(state);
 `,
+	// v14: WebUI recording/cloud settings overrides. Single row (id = 1) whose
+	// data column is a JSON object with nullable override fields; an absent or
+	// null field inherits the value computed from the environment.
+	`
+CREATE TABLE IF NOT EXISTS recording_settings (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    data       TEXT NOT NULL DEFAULT '{}',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

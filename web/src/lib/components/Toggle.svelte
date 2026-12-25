@@ -6,6 +6,7 @@
     label,
     id,
     size = 'md',
+    ariaDescribedby,
     onchange
   }: {
     checked: boolean;
@@ -14,6 +15,7 @@
     label: string;
     id?: string;
     size?: 'sm' | 'md';
+    ariaDescribedby?: string;
     onchange: (next: boolean) => void;
   } = $props();
 
@@ -35,6 +37,7 @@
   role="switch"
   aria-checked={checked}
   aria-label={label}
+  aria-describedby={ariaDescribedby}
   disabled={disabled || loading}
   onclick={() => onchange(!checked)}
   class={`relative inline-flex shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950 disabled:cursor-not-allowed disabled:opacity-50 ${trackClass} ${

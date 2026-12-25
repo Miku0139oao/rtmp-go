@@ -25,6 +25,7 @@ import (
 
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/record"
+	"rtmp-relay/internal/recsettings"
 )
 
 // Errors returned by Retry and validation.
@@ -92,6 +93,12 @@ type Options struct {
 	// file (KeepLocal=false and upload succeeded) so the recorder can release
 	// the bytes from its total storage accounting.
 	OnLocalRemoved func(filename string, size int64)
+	// IsActive, when set, reports that filename is currently being written (or
+	// finalized) by the recorder. Startup adoption (reconcileDir) skips such
+	// files so a runtime manager swap never uploads an in-progress segment; it
+	// is called without Manager locks held and must not call back into the
+	// Manager.
+	IsActive func(filename string) bool
 
 	// Run and RetryBase are test seams. Run executes rclone with args and
 	// returns its exit code and combined output; err is only for failures to
@@ -156,17 +163,8 @@ func NewManager(store *db.DB, opts Options) (*Manager, error) {
 		opts.Logf = func(string, ...any) {}
 	}
 	if opts.Enabled {
-		if err := ValidateRemote(opts.Remote); err != nil {
+		if err := ValidateOptions(opts); err != nil {
 			return nil, err
-		}
-		if err := validateOptionText("RECORD_CLOUD_RCLONE_CONFIG", opts.RcloneConfig, 1024); err != nil {
-			return nil, err
-		}
-		if err := validateOptionText("RECORD_CLOUD_BWLIMIT", opts.BWLimit, 256); err != nil {
-			return nil, err
-		}
-		if strings.Contains(opts.RcloneBin, "\n") || strings.ContainsRune(opts.RcloneBin, 0) {
-			return nil, errors.New("RECORD_CLOUD_RCLONE_BIN contains control characters")
 		}
 	}
 	m := &Manager{
@@ -262,6 +260,23 @@ func (m *Manager) releaseProtection(id int64, filename string) {
 		return
 	}
 	delete(m.protected, filename)
+}
+
+// releaseConflictProtection drops protection added by a duplicate Enqueue
+// only when no active (pending/uploading) row owns the filename; an active row
+// stays protected until its upload reaches a terminal state.
+func (m *Manager) releaseConflictProtection(filename string) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
+	row, err := m.store.GetRecordingUploadByFilename(ctx, filename)
+	cancel()
+	if err == nil && (row.State == db.RecordingUploadPending || row.State == db.RecordingUploadUploading) {
+		return
+	}
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		// Unknown state: keep protection rather than risk deleting the file.
+		return
+	}
+	m.unprotect(filename)
 }
 
 // resetInterrupted resets rows left in the uploading state to pending (even
@@ -360,6 +375,9 @@ func (m *Manager) cleanupUploadedLocal() {
 				if err := m.updateRow(row); err != nil {
 					m.logf("upload: mark %s local_deleted: %v", row.Filename, err)
 				}
+				if cb := m.opts.OnLocalRemoved; cb != nil {
+					cb(row.Filename, row.SizeBytes)
+				}
 			}
 			continue
 		}
@@ -373,6 +391,9 @@ func (m *Manager) cleanupUploadedLocal() {
 		row.LocalDeleted = true
 		if err := m.updateRow(row); err != nil {
 			m.logf("upload: persist local_deleted for %s: %v", row.Filename, err)
+		}
+		if cb := m.opts.OnLocalRemoved; cb != nil {
+			cb(row.Filename, row.SizeBytes)
 		}
 		m.logf("upload: removed already-uploaded local file %s", row.Filename)
 	}
@@ -411,6 +432,11 @@ func (m *Manager) reconcileDir() {
 		}
 		if err := validateFilename(name); err != nil {
 			m.logf("upload: ignoring unsafe recording file name %q: %v", name, err)
+			continue
+		}
+		if m.opts.IsActive != nil && m.opts.IsActive(name) {
+			// Still being written/finalized by the live recorder; its finalize
+			// callback enqueues it when the file is closed.
 			continue
 		}
 		info, err := e.Info()
@@ -638,7 +664,7 @@ func (m *Manager) persistAndQueue(ev record.Finalized) {
 	if err != nil {
 		if errors.Is(err, db.ErrConflict) {
 			m.logf("upload: recording %s is already tracked", ev.Filename)
-			m.unprotect(ev.Filename)
+			m.releaseConflictProtection(ev.Filename)
 			return
 		}
 		// Keep the file protected so the retention sweeper cannot delete a
@@ -1240,66 +1266,34 @@ func rowErrorExtras(row *db.RecordingUpload) []string {
 	return out
 }
 
-// ValidateRemote checks RECORD_CLOUD_REMOTE: a non-empty rclone destination
-// base (named remote "name:path" or a local path) that cannot be mistaken for
-// a flag, contain inline remote credentials/parameters, or escape with "..".
-func ValidateRemote(remote string) error {
-	remote = strings.TrimSpace(remote)
-	if remote == "" {
-		return errors.New("RECORD_CLOUD_REMOTE is empty")
+// ValidateRemote checks a cloud destination base (see recsettings.ValidateRemote).
+func ValidateRemote(remote string) error { return recsettings.ValidateRemote(remote) }
+
+// ValidateOptions validates the rclone-related options used when cloud
+// uploading is enabled. The receiver has already trimmed the fields and
+// applied defaults.
+func ValidateOptions(opts Options) error {
+	if err := ValidateRemote(opts.Remote); err != nil {
+		return err
 	}
-	if len(remote) > 1024 {
-		return errors.New("RECORD_CLOUD_REMOTE is too long")
+	if err := validateOptionText("RECORD_CLOUD_RCLONE_CONFIG", opts.RcloneConfig, 1024); err != nil {
+		return err
 	}
-	if strings.HasPrefix(remote, "-") {
-		return errors.New("RECORD_CLOUD_REMOTE must not start with '-'")
+	if err := validateOptionText("RECORD_CLOUD_BWLIMIT", opts.BWLimit, 256); err != nil {
+		return err
 	}
-	for _, r := range remote {
-		if unicode.IsControl(r) {
-			return errors.New("RECORD_CLOUD_REMOTE contains control characters")
-		}
-	}
-	for _, seg := range strings.FieldsFunc(remote, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if seg == ".." {
-			return errors.New("RECORD_CLOUD_REMOTE must not contain '..' path segments")
-		}
-	}
-	if colon := strings.IndexByte(remote, ':'); colon >= 0 {
-		// A Windows drive path such as C:\dir or C:/dir is a local path, not an
-		// rclone remote name.
-		isDrive := colon == 1 && len(remote) > 2 && (remote[2] == '/' || remote[2] == '\\') && isASCIILetter(remote[0])
-		if !isDrive {
-			name := remote[:colon]
-			if err := validateRemoteName(name); err != nil {
-				return err
-			}
-			for _, seg := range strings.FieldsFunc(remote[colon+1:], func(r rune) bool { return r == '/' || r == '\\' }) {
-				if seg == ".." {
-					return errors.New("RECORD_CLOUD_REMOTE must not contain '..' path segments")
-				}
-			}
-		}
+	if err := validateOptionText("RECORD_CLOUD_RCLONE_BIN", opts.RcloneBin, 1024); err != nil {
+		return err
 	}
 	return nil
 }
 
-func validateRemoteName(name string) error {
-	if name == "" {
-		return errors.New("RECORD_CLOUD_REMOTE has an empty remote name")
-	}
-	if strings.ContainsAny(name, ",") {
-		return errors.New("RECORD_CLOUD_REMOTE must name a configured rclone remote; inline connection-string parameters are not allowed")
-	}
-	if strings.HasPrefix(name, "-") || strings.HasPrefix(name, " ") || strings.HasSuffix(name, " ") {
-		return errors.New("RECORD_CLOUD_REMOTE has an invalid remote name")
-	}
-	for _, r := range name {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("_-+.@ ", r) {
-			continue
-		}
-		return fmt.Errorf("RECORD_CLOUD_REMOTE has an invalid character %q in the remote name", r)
-	}
-	return nil
+// SanitizeMessage strips control sequences and redacts remote/config/binary/
+// directory paths and credential-looking values from an rclone message. It is
+// used for messages produced outside a Manager (connection test, version).
+func SanitizeMessage(msg, remote, configPath, bin, dir string, extras ...string) string {
+	m := &Manager{opts: Options{Remote: remote, RcloneConfig: configPath, RcloneBin: bin, Dir: dir}}
+	return m.cleanError(msg, extras...)
 }
 
 func validateOptionText(name, value string, maxLen int) error {
@@ -1367,4 +1361,78 @@ func truncateError(s string) string {
 		s = string(runes[len(runes)-maxErrorRunes:])
 	}
 	return s
+}
+
+// Version runs "<bin> version" with a short timeout and returns the first
+// line (for example "rclone v1.76.0").
+func Version(ctx context.Context, bin string) (string, error) {
+	if strings.TrimSpace(bin) == "" {
+		bin = defaultRcloneBin
+	}
+	code, out, err := runRclone(ctx, bin, []string{"version"})
+	if err != nil {
+		return "", err
+	}
+	if code != 0 {
+		msg := fmt.Sprintf("rclone exited with code %d", code)
+		if tail := strings.TrimSpace(out); tail != "" {
+			msg += ": " + tail
+		}
+		return "", errors.New(msg)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			return line, nil
+		}
+	}
+	return "", errors.New("rclone version output was empty")
+}
+
+// CheckDestination verifies that the rclone destination is usable by running
+// "rclone mkdir" on the configured remote base (creating the destination
+// directory if needed). Errors are sanitized before being returned.
+func CheckDestination(ctx context.Context, remote, bin, configPath, bwlimit string) (string, error) {
+	remote = strings.TrimSpace(remote)
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		bin = defaultRcloneBin
+	}
+	configPath = strings.TrimSpace(configPath)
+	bwlimit = strings.TrimSpace(bwlimit)
+	if err := ValidateRemote(remote); err != nil {
+		return "", err
+	}
+	args := []string{
+		"mkdir",
+		"--retries=1",
+		"--contimeout=15s",
+		"--timeout=30s",
+		"--stats=0",
+		"--log-level=ERROR",
+	}
+	if configPath != "" {
+		args = append(args, "--config="+configPath)
+	}
+	if bwlimit != "" {
+		args = append(args, "--bwlimit="+bwlimit)
+	}
+	args = append(args, "--", remote)
+	code, out, err := runRclone(ctx, bin, args)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", errors.New("connection test timed out")
+		}
+		return "", errors.New(SanitizeMessage(err.Error(), remote, configPath, bin, "", bwlimit))
+	}
+	if ctx.Err() != nil {
+		return "", errors.New("connection test timed out")
+	}
+	if code != 0 {
+		msg := fmt.Sprintf("rclone exited with code %d", code)
+		if tail := strings.TrimSpace(out); tail != "" {
+			msg += ": " + tail
+		}
+		return "", errors.New(SanitizeMessage(msg, remote, configPath, bin, "", bwlimit))
+	}
+	return "destination is reachable", nil
 }

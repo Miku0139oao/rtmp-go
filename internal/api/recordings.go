@@ -162,11 +162,15 @@ func (rt *Router) handleRetryRecording(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "recording not found")
 		return
 	}
-	if rt.uploads == nil || !rt.uploads.Enabled() {
+	rt.recordingMu.RLock()
+	uploads := rt.uploadsManager()
+	if uploads == nil || !uploads.Enabled() {
+		rt.recordingMu.RUnlock()
 		writeErr(w, http.StatusConflict, "cloud recording is not enabled")
 		return
 	}
-	updated, err := rt.uploads.Retry(r.Context(), id)
+	updated, err := uploads.Retry(r.Context(), id)
+	rt.recordingMu.RUnlock()
 	switch {
 	case err == nil:
 	case errors.Is(err, recordupload.ErrNotRetryable):

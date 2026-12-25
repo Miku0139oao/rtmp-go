@@ -17,13 +17,14 @@
   import Login from './routes/Login.svelte';
   import Recordings from './routes/Recordings.svelte';
   import Security from './routes/Security.svelte';
+  import Settings from './routes/Settings.svelte';
   import StreamKeys from './routes/StreamKeys.svelte';
   import Streams from './routes/Streams.svelte';
   import Users from './routes/Users.svelte';
 
   let mobileNavOpen = $state(false);
 
-  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/recordings', '/security', '/access-log', '/audit', '/alerts', '/users', '/login']);
+  const knownPaths = new Set(['/', '/streams', '/stream-keys', '/recordings', '/security', '/settings', '/access-log', '/audit', '/alerts', '/users', '/login']);
 
   onMount(() => {
     router.init();
@@ -72,7 +73,7 @@
       return;
     }
 
-    if ((router.path === '/users' || router.path === '/access-log' || router.path === '/audit' || router.path === '/alerts') && !authStore.isAdmin) {
+    if ((router.path === '/users' || router.path === '/settings' || router.path === '/access-log' || router.path === '/audit' || router.path === '/alerts') && !authStore.isAdmin) {
       router.navigate('/', { replace: true });
     }
   });
@@ -95,6 +96,8 @@
         return t('nav.recordings');
       case '/security':
         return t('nav.security');
+      case '/settings':
+        return t('nav.settings');
       case '/access-log':
         return t('nav.accessLog');
       case '/audit':
@@ -253,6 +256,8 @@
           <Recordings />
         {:else if router.path === '/security'}
           <Security />
+        {:else if router.path === '/settings' && authStore.isAdmin}
+          <Settings />
         {:else if router.path === '/access-log' && authStore.isAdmin}
           <AccessLog />
         {:else if router.path === '/audit' && authStore.isAdmin}

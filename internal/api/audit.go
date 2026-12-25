@@ -21,12 +21,13 @@ const (
 type auditCaptureKey struct{}
 
 type auditCapture struct {
-	action     string
-	targetType string
-	targetID   string
-	targetName string
-	detail     map[string]any
-	skip       bool
+	action       string
+	targetType   string
+	targetID     string
+	targetName   string
+	detail       map[string]any
+	skip         bool
+	forceFailure bool
 }
 
 func auditFrom(r *http.Request) *auditCapture {
@@ -68,6 +69,14 @@ func auditSetDetail(r *http.Request, detail map[string]any) {
 	}
 	for k, v := range detail {
 		c.detail[k] = v
+	}
+}
+
+// auditSetFailure marks the audit outcome as failure even when the handler
+// answers with a 2xx status (for example a connectivity test reporting ok:false).
+func auditSetFailure(r *http.Request) {
+	if c := auditFrom(r); c != nil {
+		c.forceFailure = true
 	}
 }
 
@@ -141,7 +150,7 @@ func (rt *Router) audited(action string, next http.HandlerFunc) http.HandlerFunc
 			return
 		}
 		result := db.AuditResultSuccess
-		if status >= 400 {
+		if status >= 400 || cap.forceFailure {
 			result = db.AuditResultFailure
 		}
 		rt.recordAudit(r, cap.action, auditTargetType(cap.action), cap.targetID, cap.targetName, cap.detail, result, status)

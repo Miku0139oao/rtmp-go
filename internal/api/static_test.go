@@ -33,6 +33,7 @@ func TestStaticHandlerSPARoutesAndUnknownPaths(t *testing.T) {
 		{"streams trailing slash", http.MethodGet, "/streams/", http.StatusOK, true},
 		{"stream keys", http.MethodGet, "/stream-keys", http.StatusOK, true},
 		{"recordings", http.MethodGet, "/recordings", http.StatusOK, true},
+		{"settings", http.MethodGet, "/settings", http.StatusOK, true},
 		{"security", http.MethodGet, "/security", http.StatusOK, true},
 		{"access log", http.MethodGet, "/access-log", http.StatusOK, true},
 		{"audit", http.MethodGet, "/audit", http.StatusOK, true},

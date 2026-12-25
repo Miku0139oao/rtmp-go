@@ -117,6 +117,11 @@ func (d *DB) CreateRecordingUpload(ctx context.Context, u *RecordingUpload) erro
 	return nil
 }
 
+// GetRecordingUploadByFilename returns the upload row for filename.
+func (d *DB) GetRecordingUploadByFilename(ctx context.Context, filename string) (*RecordingUpload, error) {
+	return scanRecordingUpload(d.sql.QueryRowContext(ctx, `SELECT `+recordingUploadCols+` FROM recording_uploads WHERE filename = ?`, filename))
+}
+
 // GetRecordingUpload returns one upload row by id.
 func (d *DB) GetRecordingUpload(ctx context.Context, id int64) (*RecordingUpload, error) {
 	return scanRecordingUpload(d.sql.QueryRowContext(ctx, `SELECT `+recordingUploadCols+` FROM recording_uploads WHERE id = ?`, id))

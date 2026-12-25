@@ -190,6 +190,7 @@ func (rt *Router) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 	if rt.opts.RTMPSActive != nil {
 		rtmpsEnabled = rt.opts.RTMPSActive()
 	}
+	uploads := rt.uploadsManager()
 	info := ServerInfo{
 		PublicDomain:       rt.opts.PublicDomain,
 		RTMPEnabled:        rt.opts.RTMPEnabled,
@@ -199,17 +200,17 @@ func (rt *Router) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 		RTMPSPublicHost:    rt.opts.RTMPSPublicHost,
 		RTMPSPublicPort:    rt.opts.RTMPSPublicPort,
 		RecordEnabled:      rt.recorder.Enabled(),
-		RecordCloudEnabled: rt.uploads.Enabled(),
+		RecordCloudEnabled: uploads.Enabled(),
 		Version:            rt.opts.Version,
 		Commit:             rt.opts.Commit,
 		BuiltAt:            rt.opts.BuildTime,
 	}
-	if rt.uploads.Enabled() {
-		info.RecordCloudKeepLocal = rt.uploads.KeepLocal()
-		info.RecordCloudMaxAttempts = rt.uploads.MaxAttempts()
+	if uploads.Enabled() {
+		info.RecordCloudKeepLocal = uploads.KeepLocal()
+		info.RecordCloudMaxAttempts = uploads.MaxAttempts()
 		// The remote/account name is host configuration; only admins see it.
 		if caller := auth.UserFromContext(r.Context()); auth.IsAdmin(caller) {
-			info.RecordCloudRemote = rt.uploads.Destination()
+			info.RecordCloudRemote = uploads.Destination()
 		}
 	}
 	writeJSON(w, http.StatusOK, info)

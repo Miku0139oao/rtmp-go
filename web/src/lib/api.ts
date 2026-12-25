@@ -18,6 +18,10 @@ import type {
   Platform,
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
+  RcloneConfigWriteResult,
+  RecordingDestinationTestResult,
+  RecordingSettingsOverrides,
+  RecordingSettingsView,
   RecordingUpload,
   RecordingUploadList,
   RecordingUploadState,
@@ -214,6 +218,30 @@ export const api = {
   retryRecording(id: number): Promise<{ recording: RecordingUpload }> {
     return request<{ recording: RecordingUpload }>(`/recordings/${id}/retry`, {
       method: 'POST'
+    });
+  },
+
+  // Recording settings (admin only)
+  getRecordingSettings(): Promise<RecordingSettingsView> {
+    return request<RecordingSettingsView>('/recordings/settings');
+  },
+  updateRecordingSettings(
+    overrides: RecordingSettingsOverrides
+  ): Promise<RecordingSettingsView> {
+    return request<RecordingSettingsView>('/recordings/settings', {
+      method: 'PUT',
+      body: { overrides }
+    });
+  },
+  testRecordingDestination(): Promise<RecordingDestinationTestResult> {
+    return request<RecordingDestinationTestResult>('/recordings/settings/test', {
+      method: 'POST'
+    });
+  },
+  writeRcloneConfig(content: string): Promise<RcloneConfigWriteResult> {
+    return request<RcloneConfigWriteResult>('/recordings/settings/rclone-config', {
+      method: 'POST',
+      body: { content }
     });
   },
 

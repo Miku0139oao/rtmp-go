@@ -196,6 +196,7 @@ export const en: Record<MessageKey, string> = {
   'nav.streamKeys': 'Relay Targets',
   'nav.recordings': 'Recordings',
   'nav.security': 'Account Security',
+  'nav.settings': 'Settings',
   'nav.accessLog': 'Access Log',
   'nav.auditLog': 'Audit Log',
   'nav.alerts': 'Alert Webhooks',
@@ -1208,5 +1209,184 @@ export const en: Record<MessageKey, string> = {
   'recordings.paginationRange': '{start}–{end} of {total}',
   'recordings.paginationEmpty': '0 of 0',
   'recordings.prevPage': 'Previous',
-  'recordings.nextPage': 'Next'
+  'recordings.nextPage': 'Next',
+  'recordings.settingsBtn': 'Settings',
+  'recordings.goToSettings': 'Go to recording settings',
+
+  // Settings (Recording & Cloud Upload)
+  'settings.title': 'Settings',
+  'settings.subtitle':
+    'Manage global recording behavior, cloud upload options, and rclone config (admin only).',
+  'settings.loading': 'Loading recording and cloud upload settings…',
+  'settings.errLoad': 'Failed to load recording settings.',
+  'settings.staleSuffix': ' (showing previous data)',
+  'settings.lastSaved': 'Last saved: {time}',
+  'settings.neverSaved': 'Never saved from WebUI (using env)',
+  'settings.sectionTitle': 'Recording & Cloud Upload',
+  'settings.sectionSubtitle':
+    'Changes apply immediately to recording and background uploads without restarting the server.',
+
+  'settings.status.title': 'Runtime status',
+  'settings.status.recordingLabel': 'Local recording',
+  'settings.status.recordingActive': 'Active',
+  'settings.status.recordingInactive': 'Inactive',
+  'settings.status.cloudLabel': 'Cloud upload',
+  'settings.status.cloudActive': 'Active',
+  'settings.status.cloudInactive': 'Inactive',
+  'settings.status.recordDirLabel': 'Recording directory',
+  'settings.status.recordDirCopyAria': 'Copy recording directory path',
+  'settings.status.rcloneBinLabel': 'rclone binary',
+  'settings.status.rcloneFound': 'Available',
+  'settings.status.rcloneMissing': 'Unavailable',
+  'settings.status.rcloneMissingCloudWarnTitle': 'rclone binary not found or failed',
+  'settings.status.rcloneMissingCloudWarnDesc':
+    'Cloud recording uploads will fail until rclone is installed or the binary path is fixed.',
+  'settings.status.rcloneConfigLabel': 'rclone config',
+  'settings.status.configExists': 'Exists',
+  'settings.status.configMissing': 'Missing',
+  'settings.status.configWritable': 'Writable',
+  'settings.status.configNotWritable': 'Not writable',
+  'settings.status.configPathUnset': 'Path not set',
+  'settings.status.updatedAtLabel': 'Last saved',
+
+  'settings.badge.override': 'WebUI override',
+  'settings.badge.inherit': 'Env',
+  'settings.resetToEnv': 'Follow env default',
+  'settings.resetFieldAria': 'Reset "{field}" to follow env default',
+  'settings.envDefaultHint': 'Env default: {value}',
+  'settings.envValueOn': 'Enabled',
+  'settings.envValueOff': 'Disabled',
+  'settings.envValueEmpty': '(empty)',
+  'settings.dirtyBadge': 'Unsaved changes',
+  'settings.cleanBadge': 'Synced with server',
+
+  'settings.group.local.title': 'Local recording',
+  'settings.group.local.subtitle':
+    'Control the global recording switch, size limits, retention period, and automatic segmentation.',
+  'settings.group.cloud.title': 'Cloud upload',
+  'settings.group.cloud.subtitle':
+    'Upload finalized recording segments automatically to cloud storage using rclone.',
+
+  'settings.field.enabled.label': 'Enable local recording',
+  'settings.field.enabled.desc':
+    'Global master switch; when off, no stream key records even if its per-key toggle is on.',
+  'settings.field.max_size_mb.label': 'Max file size (MiB)',
+  'settings.field.max_size_mb.help': '0 = unlimited. Range: 0–1,048,576.',
+  'settings.field.max_total_gb.label': 'Max total storage (GiB)',
+  'settings.field.max_total_gb.help': '0 = unlimited. Range: 0–1,024.',
+  'settings.field.retention_days.label': 'Local retention (days)',
+  'settings.field.retention_days.help': '0 = keep forever. Range: 0–3,650.',
+  'settings.field.segment_minutes.label': 'Segment duration (minutes)',
+  'settings.field.segment_minutes.help': '0 = off. Range: 0–1,440.',
+  'settings.field.segment_size_mb.label': 'Segment size (MiB)',
+  'settings.field.segment_size_mb.help': '0 = off. Range: 0–1,048,576.',
+  'settings.segment.cloudDefaultNote':
+    'Segment default rule: when cloud upload is enabled and neither segment field was set by env or WebUI override, the server applies 10 minutes / 512 MiB automatically. Set an explicit 0 to disable that rotation.',
+
+  'settings.field.cloud_enabled.label': 'Enable cloud upload',
+  'settings.field.cloud_enabled.desc':
+    'Queue finalized recording segments and ended streams for background upload.',
+  'settings.field.cloud_enabled.requiresEnabledHint':
+    'Turn on "Enable local recording" first to enable cloud upload.',
+  'settings.field.cloud_enabled.autoDisabledNote':
+    'Cloud upload was turned off automatically because local recording was disabled. Both changes apply on save.',
+  'settings.field.cloud_remote.label': 'Cloud destination (rclone remote)',
+  'settings.field.cloud_remote.placeholder': 'e.g. gdrive:rtmp-recordings or s3:bucket/prefix',
+  'settings.field.cloud_remote.help':
+    'Name of a configured rclone remote and path (no inline connection parameters or ".." segments).',
+  'settings.field.rclone_bin.label': 'rclone binary path',
+  'settings.field.rclone_bin.placeholder': 'rclone',
+  'settings.field.rclone_bin.help':
+    'Defaults to rclone; empty on save is treated as rclone. Must not start with "-".',
+  'settings.field.rclone_config.label': 'rclone config path',
+  'settings.field.rclone_config.placeholder': '/var/lib/rtmp-relay/rclone/rclone.conf',
+  'settings.field.rclone_config.help':
+    'Optional absolute path (e.g. /var/lib/rtmp-relay/rclone/rclone.conf). Leave empty to use the env or rclone default.',
+  'settings.field.keep_local.label': 'Keep local files after upload',
+  'settings.field.keep_local.desc':
+    'When enabled, local FLV files are preserved after a successful upload.',
+  'settings.field.concurrency.label': 'Upload concurrency',
+  'settings.field.concurrency.help': 'Concurrent upload jobs. Range: 1–8.',
+  'settings.field.max_attempts.label': 'Max attempts',
+  'settings.field.max_attempts.help': 'Total attempts per recording file. Range: 1–100.',
+  'settings.field.bwlimit.label': 'Bandwidth limit',
+  'settings.field.bwlimit.placeholder': 'e.g. 10M or 500k (leave blank for unlimited)',
+  'settings.field.bwlimit.help':
+    'Optional value passed to rclone --bwlimit. Max 256 chars; must not start with "-".',
+
+  'settings.validation.integerRequired': 'Enter a whole number',
+  'settings.validation.range': 'Must be between {min} and {max}',
+  'settings.validation.maxLength': 'Must be {max} characters or fewer',
+  'settings.validation.noLeadingDash': 'Must not start with "-"',
+  'settings.validation.noControlChars': 'Must not contain control characters',
+  'settings.validation.cloudRequiresEnabled': 'Cloud upload requires local recording to be enabled',
+  'settings.validation.remoteRequired': 'Cloud destination is required when cloud upload is enabled',
+  'settings.validation.remoteNoDotDot': 'Must not contain ".." path segments',
+  'settings.validation.remoteEmptyName': 'Remote name must not be empty',
+  'settings.validation.remoteNoComma':
+    'Use a configured rclone remote name; inline connection parameters are not allowed',
+  'settings.validation.remoteInvalidName':
+    'Invalid remote name (cannot start with "-" or have leading/trailing spaces)',
+  'settings.validation.remoteInvalidChar': 'Remote name contains invalid character "{char}"',
+
+  'settings.actions.aria': 'Settings save and test actions',
+  'settings.actions.overrideSummary_one': '{count} field overridden',
+  'settings.actions.overrideSummary_other': '{count} fields overridden',
+  'settings.actions.noOverrides': 'All fields currently follow env defaults',
+  'settings.actions.save': 'Save settings',
+  'settings.actions.saving': 'Saving…',
+  'settings.actions.saveSuccess': 'Recording settings saved and applied',
+  'settings.actions.saveFailed': 'Failed to save recording settings.',
+  'settings.actions.reset': 'Reset to env defaults',
+  'settings.actions.resetting': 'Resetting…',
+  'settings.actions.resetSuccess': 'All fields reset to environment defaults',
+  'settings.actions.resetFailed': 'Failed to reset settings.',
+  'settings.actions.confirmResetTitle': 'Reset to environment defaults',
+  'settings.actions.confirmResetMsg':
+    'Clear all WebUI overrides and revert every field to the server environment defaults? Changes apply immediately to recording and cloud uploads.',
+  'settings.actions.confirmResetBtn': 'Reset all',
+  'settings.actions.validationBlocked': 'Fix the highlighted validation errors before saving.',
+
+  'settings.test.btn': 'Test destination',
+  'settings.test.testing': 'Testing (up to ~45s)…',
+  'settings.test.unsavedHint': 'Save settings before testing',
+  'settings.test.noRemoteHint': 'Configure and save a cloud destination first',
+  'settings.test.timeoutHint':
+    'Runs rclone mkdir against the saved destination (timeout ~45s).',
+  'settings.test.successTitle': 'Destination test succeeded',
+  'settings.test.defaultSuccess': 'Cloud destination is reachable and writable via rclone.',
+  'settings.test.failedTitle': 'Destination test failed',
+  'settings.test.failedGeneric':
+    'Could not verify the cloud destination. Check rclone, config, and permissions.',
+
+  'settings.rcloneConfig.title': 'rclone config file',
+  'settings.rcloneConfig.writeOnlyBadge': 'Write-only',
+  'settings.rcloneConfig.subtitle':
+    'Write rclone.conf content directly to the saved config path. For security, existing file content is never read back or prefilled.',
+  'settings.rcloneConfig.pathLabel': 'Target path (saved setting)',
+  'settings.rcloneConfig.unsavedPathNote':
+    'The "rclone config path" field above has unsaved changes; writing uses the currently saved path.',
+  'settings.rcloneConfig.pathEmptyWarn':
+    'No rclone config path is configured yet. Set an absolute path (e.g. /var/lib/rtmp-relay/rclone/rclone.conf) under Cloud upload and save first.',
+  'settings.rcloneConfig.pathInvalidWarn':
+    'The saved path is not writable by this endpoint: it must be absolute, end with .conf, contain no ".." or control characters, and not start with "-".',
+  'settings.rcloneConfig.pathNotWritableWarn':
+    'This path or its parent directory appears non-writable. Ensure the directory exists and is writable by the service user (e.g. /var/lib/rtmp-relay/rclone/ owned by caddy). You can still try writing to see the actual server error.',
+  'settings.rcloneConfig.contentLabel': 'rclone.conf content',
+  'settings.rcloneConfig.contentPlaceholder': '[gdrive]\ntype = drive\nscope = drive.file\n...',
+  'settings.rcloneConfig.sizeCounter': '{bytes} / {max}',
+  'settings.rcloneConfig.errTooLarge': 'Content exceeds the 256 KiB limit.',
+  'settings.rcloneConfig.errNulByte': 'Content must not contain NUL (\\0) bytes.',
+  'settings.rcloneConfig.securityNote':
+    'Sensitive credentials warning: rclone.conf may contain OAuth tokens or access keys. It is written atomically with mode 0600, and this field is cleared after success.',
+  'settings.rcloneConfig.parentDirHint':
+    'The parent directory must already exist and be writable by the service user (e.g. /var/lib/rtmp-relay/rclone/ owned by caddy).',
+  'settings.rcloneConfig.writeBtn': 'Write rclone config',
+  'settings.rcloneConfig.writingBtn': 'Writing…',
+  'settings.rcloneConfig.confirmTitle': 'Overwrite rclone config file',
+  'settings.rcloneConfig.confirmMsg':
+    'Overwrite "{path}" with the pasted content? The existing file will be replaced atomically with mode 0600.',
+  'settings.rcloneConfig.confirmBtn': 'Overwrite file',
+  'settings.rcloneConfig.writeSuccess': 'Wrote {path} ({bytes} bytes)',
+  'settings.rcloneConfig.writeFailed': 'Failed to write rclone config.'
 };

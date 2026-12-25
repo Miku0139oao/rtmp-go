@@ -75,6 +75,18 @@ type Options struct {
 	slowWrite time.Duration
 }
 
+// LiveSettings are the recorder options that can be changed at runtime from
+// the WebUI without restarting. The recording directory and callbacks stay
+// fixed for the lifetime of the Manager.
+type LiveSettings struct {
+	Enabled         bool
+	MaxFileBytes    int64
+	MaxTotalBytes   int64
+	Retention       time.Duration
+	SegmentDuration time.Duration
+	SegmentBytes    int64
+}
+
 // Finalized describes one closed recording file (a whole recording or one
 // rotated segment).
 type Finalized struct {
@@ -129,6 +141,9 @@ type recording struct {
 type Manager struct {
 	hub  *rtmp.Hub
 	opts Options
+	// liveCfg holds the mutable settings (see ApplySettings); always non-nil
+	// after NewManager.
+	liveCfg atomic.Pointer[LiveSettings]
 
 	totalBytes atomic.Int64
 
@@ -140,6 +155,7 @@ type Manager struct {
 
 	stopSweep chan struct{}
 	sweepDone chan struct{}
+	sweepNow  chan struct{}
 	closeOnce sync.Once
 }
 
@@ -163,20 +179,94 @@ func NewManager(hub *rtmp.Hub, opts Options) *Manager {
 		active:   make(map[uint64]*recording),
 		stopping: make(map[*recording]struct{}),
 	}
-	if opts.Enabled {
-		m.totalBytes.Store(scanDirSize(opts.Dir))
-		if opts.Retention > 0 {
-			m.sweepExpired(opts.now())
-			m.stopSweep = make(chan struct{})
-			m.sweepDone = make(chan struct{})
-			go m.sweepLoop()
-		}
+	live := LiveSettings{
+		Enabled:         opts.Enabled,
+		MaxFileBytes:    opts.MaxFileBytes,
+		MaxTotalBytes:   opts.MaxTotalBytes,
+		Retention:       opts.Retention,
+		SegmentDuration: opts.SegmentDuration,
+		SegmentBytes:    opts.SegmentBytes,
 	}
+	m.liveCfg.Store(&live)
+	m.totalBytes.Store(scanDirSize(opts.Dir))
+	if opts.Retention > 0 {
+		m.sweepExpired(opts.now())
+	}
+	// The sweeper runs for the lifetime of the manager so retention and the
+	// enable switch can be changed at runtime; each tick is a no-op when no
+	// retention period is configured.
+	m.stopSweep = make(chan struct{})
+	m.sweepDone = make(chan struct{})
+	m.sweepNow = make(chan struct{}, 1)
+	go m.sweepLoop()
 	return m
 }
 
+// liveSettings returns a snapshot of the current mutable settings.
+func (m *Manager) liveSettings() LiveSettings {
+	if m == nil {
+		return LiveSettings{}
+	}
+	if p := m.liveCfg.Load(); p != nil {
+		return *p
+	}
+	return LiveSettings{}
+}
+
+// ApplySettings replaces the live recording settings (enable switch, size
+// caps, retention and segment rotation). It is safe to call while recordings
+// are active: size and segment changes apply to the next packet, enabling
+// rescans the recording directory for storage accounting, and disabling stops
+// active recordings gracefully so each flushes and finalizes through the
+// normal OnFinalized path. The recording directory and callbacks are fixed at
+// construction.
+func (m *Manager) ApplySettings(s LiveSettings) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	prev := m.liveSettings()
+	m.liveCfg.Store(&s)
+	m.mu.Unlock()
+	if s.Enabled && !prev.Enabled {
+		m.totalBytes.Store(scanDirSize(m.opts.Dir))
+	}
+	if s.Retention > 0 {
+		select {
+		case m.sweepNow <- struct{}{}:
+		default:
+		}
+	}
+	if prev.Enabled && !s.Enabled {
+		m.stopActive()
+	}
+}
+
+// stopActive signals every active recording to finalize without waiting and
+// removes them from the active set.
+func (m *Manager) stopActive() {
+	m.mu.Lock()
+	for id, rec := range m.active {
+		delete(m.active, id)
+		select {
+		case <-rec.done:
+		default:
+			m.stopping[rec] = struct{}{}
+			rec.stopOnce.Do(func() { close(rec.stopCh) })
+		}
+	}
+	for rec := range m.stopping {
+		rec.stopOnce.Do(func() { close(rec.stopCh) })
+	}
+	m.mu.Unlock()
+}
+
 // Enabled reports whether recording is enabled globally.
-func (m *Manager) Enabled() bool { return m != nil && m.opts.Enabled }
+func (m *Manager) Enabled() bool { return m != nil && m.liveSettings().Enabled }
 
 // Dir returns the configured recording directory.
 func (m *Manager) Dir() string {
@@ -184,6 +274,34 @@ func (m *Manager) Dir() string {
 		return ""
 	}
 	return m.opts.Dir
+}
+
+// IsRecordingFile reports whether filename is the current file of an active
+// or still-finalizing recording. The cloud uploader uses it while adopting
+// untracked files during a runtime settings swap so it never uploads a
+// segment that is still being written.
+func (m *Manager) IsRecordingFile(filename string) bool {
+	if m == nil || filename == "" {
+		return false
+	}
+	m.mu.Lock()
+	recs := make([]*recording, 0, len(m.active)+len(m.stopping))
+	for _, rec := range m.active {
+		recs = append(recs, rec)
+	}
+	for rec := range m.stopping {
+		recs = append(recs, rec)
+	}
+	m.mu.Unlock()
+	for _, rec := range recs {
+		rec.mu.Lock()
+		name := rec.filename
+		rec.mu.Unlock()
+		if name == filename {
+			return true
+		}
+	}
+	return false
 }
 
 // ForgetLocalFile releases bytes that were removed from the recording
@@ -215,13 +333,13 @@ func (m *Manager) logf(format string, args ...any) {
 // already being recorded (including one that stopped on a size limit or
 // write error) and never blocks the caller on disk I/O.
 func (m *Manager) Start(stream *rtmp.Stream) {
-	if m == nil || stream == nil || !m.opts.Enabled {
+	if m == nil || stream == nil || !m.Enabled() {
 		return
 	}
 	info := stream.Info()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
+	if m.closed || !m.Enabled() {
 		return
 	}
 	if _, exists := m.active[stream.ID]; exists {
@@ -387,7 +505,7 @@ func (m *Manager) run(rec *recording) {
 		setState(StateError)
 		return
 	}
-	if m.opts.MaxTotalBytes > 0 && m.totalBytes.Load() >= m.opts.MaxTotalBytes {
+	if maxTotal := m.liveSettings().MaxTotalBytes; maxTotal > 0 && m.totalBytes.Load() >= maxTotal {
 		m.logf("record: stream %d (key #%d): total storage limit reached, not recording", rec.stream.ID, rec.keyID)
 		setState(StateLimitReached)
 		return
@@ -481,7 +599,7 @@ func (m *Manager) run(rec *recording) {
 	// primeCarry is true the latest metadata and sequence headers are copied
 	// into the new file and the writer waits for the next video keyframe.
 	openSegment := func(startedAt time.Time, primeCarry bool) bool {
-		if m.opts.MaxTotalBytes > 0 && m.totalBytes.Load() >= m.opts.MaxTotalBytes {
+		if maxTotal := m.liveSettings().MaxTotalBytes; maxTotal > 0 && m.totalBytes.Load() >= maxTotal {
 			m.logf("record: stream %d (key #%d): total storage limit reached, recording stopped", rec.stream.ID, rec.keyID)
 			state = StateLimitReached
 			return false
@@ -559,15 +677,16 @@ func (m *Manager) run(rec *recording) {
 	// limit_reached (e.g. RECORD_MAX_SIZE_MB equal to the 512 MiB cloud
 	// segment default).
 	rotateAtBytes := func() int64 {
-		seg := m.opts.SegmentBytes
-		segmented := m.opts.SegmentDuration > 0 || m.opts.SegmentBytes > 0
+		live := m.liveSettings()
+		seg := live.SegmentBytes
+		segmented := live.SegmentDuration > 0 || live.SegmentBytes > 0
 		switch {
-		case seg > 0 && m.opts.MaxFileBytes > 0 && m.opts.MaxFileBytes < seg:
-			return m.opts.MaxFileBytes
+		case seg > 0 && live.MaxFileBytes > 0 && live.MaxFileBytes < seg:
+			return live.MaxFileBytes
 		case seg > 0:
 			return seg
-		case segmented && m.opts.MaxFileBytes > 0:
-			return m.opts.MaxFileBytes
+		case segmented && live.MaxFileBytes > 0:
+			return live.MaxFileBytes
 		default:
 			return 0
 		}
@@ -577,7 +696,7 @@ func (m *Manager) run(rec *recording) {
 		if w == nil || w.mediaTags == 0 || w.written <= headerLen {
 			return false
 		}
-		if m.opts.SegmentDuration > 0 && m.opts.now().Sub(segStarted) >= m.opts.SegmentDuration {
+		if segDur := m.liveSettings().SegmentDuration; segDur > 0 && m.opts.now().Sub(segStarted) >= segDur {
 			return true
 		}
 		if at := rotateAtBytes(); at > 0 && (w.written >= at || (nextSize > 0 && w.written+nextSize > at)) {
@@ -724,13 +843,14 @@ type flvWriter struct {
 
 // reserve accounts n bytes against the total storage cap.
 func (w *flvWriter) reserve(n int64) bool {
-	if w.m.opts.MaxTotalBytes <= 0 {
+	maxTotal := w.m.liveSettings().MaxTotalBytes
+	if maxTotal <= 0 {
 		w.m.totalBytes.Add(n)
 		return true
 	}
 	for {
 		cur := w.m.totalBytes.Load()
-		if cur+n > w.m.opts.MaxTotalBytes {
+		if cur+n > maxTotal {
 			return false
 		}
 		if w.m.totalBytes.CompareAndSwap(cur, cur+n) {
@@ -808,7 +928,7 @@ func (w *flvWriter) writeTag(pkt rtmp.Packet) (limit bool, err error) {
 		return false, err
 	}
 	size := int64(len(buf))
-	if w.m.opts.MaxFileBytes > 0 && w.written+size > w.m.opts.MaxFileBytes {
+	if maxFile := w.m.liveSettings().MaxFileBytes; maxFile > 0 && w.written+size > maxFile {
 		return true, nil
 	}
 	if !w.reserve(size) {
@@ -918,6 +1038,8 @@ func (m *Manager) sweepLoop() {
 			return
 		case now := <-ticker.C:
 			m.sweepExpired(now)
+		case <-m.sweepNow:
+			m.sweepExpired(m.opts.now())
 		}
 	}
 }
@@ -925,24 +1047,34 @@ func (m *Manager) sweepLoop() {
 // sweepExpired removes *.flv files in the recording directory older than the
 // configured retention period and returns how many were removed.
 func (m *Manager) sweepExpired(now time.Time) int {
-	if m == nil || m.opts.Retention <= 0 {
+	if m == nil {
+		return 0
+	}
+	retention := m.liveSettings().Retention
+	if retention <= 0 {
 		return 0
 	}
 	entries, err := os.ReadDir(m.opts.Dir)
 	if err != nil {
 		return 0
 	}
-	cutoff := now.Add(-m.opts.Retention)
+	cutoff := now.Add(-retention)
 	// Never delete a file that is currently being recorded, even if a stalled
 	// publisher has kept it unmodified past the retention age.
 	m.mu.Lock()
-	activeNames := make(map[string]struct{}, len(m.active))
-	for _, rec := range m.active {
+	activeNames := make(map[string]struct{}, len(m.active)+len(m.stopping))
+	collect := func(rec *recording) {
 		rec.mu.Lock()
 		if rec.filename != "" {
 			activeNames[rec.filename] = struct{}{}
 		}
 		rec.mu.Unlock()
+	}
+	for _, rec := range m.active {
+		collect(rec)
+	}
+	for rec := range m.stopping {
+		collect(rec)
 	}
 	m.mu.Unlock()
 	removed := 0
@@ -964,7 +1096,7 @@ func (m *Manager) sweepExpired(now time.Time) int {
 			continue
 		}
 		removed++
-		m.totalBytes.Add(-info.Size())
+		m.ForgetLocalFile(info.Size())
 		m.logf("record: removed expired recording %s", e.Name())
 	}
 	return removed
