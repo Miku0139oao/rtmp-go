@@ -5,6 +5,7 @@
   import ConfirmDialog from '../lib/components/ConfirmDialog.svelte';
   import CopyButton from '../lib/components/CopyButton.svelte';
   import Icon from '../lib/components/Icon.svelte';
+  import RcloneWizard from '../lib/components/RcloneWizard.svelte';
   import Toggle from '../lib/components/Toggle.svelte';
   import { formatBytes, formatDateTime } from '../lib/format';
   import { t, tPlural, type MessageKey } from '../lib/i18n/index.svelte';
@@ -195,6 +196,7 @@
   let configWriteConfirmOpen = $state(false);
   let configWriteError = $state<string | null>(null);
   let lastConfigWrite = $state<{ path: string; bytes: number } | null>(null);
+  let wizardOpen = $state(false);
 
   let requestSeq = 0;
   let destroyed = false;
@@ -693,6 +695,16 @@
         writingConfig = false;
       }
     }
+  }
+
+  function handleWizardConfigured(view: RecordingSettingsView) {
+    applyView(view, false);
+    saveError = null;
+    testResult = null;
+    testHttpError = null;
+    configWriteError = null;
+    lastConfigWrite = null;
+    wizardOpen = false;
   }
 
   function describedBy(id: string, hasError: boolean, hasHelp = true): string | undefined {
@@ -1579,6 +1591,16 @@
             </p>
           </div>
         </div>
+
+        <button
+          type="button"
+          disabled={loading || formBusy || writingConfig}
+          onclick={() => (wizardOpen = true)}
+          class="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3.5 text-xs font-semibold whitespace-nowrap text-emerald-200 transition-colors hover:border-emerald-400/50 hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[40px] max-sm:w-full"
+        >
+          <Icon name="sparkles" size={14} />
+          <span>{t('settings.rcloneConfig.wizardBtn')}</span>
+        </button>
       </div>
 
       <!-- Target path display -->
@@ -1628,10 +1650,21 @@
       {#if !savedConfigPath}
         <div
           role="alert"
-          class="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+          class="flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
         >
-          <Icon name="alert" size={16} class="mt-0.5 shrink-0 text-amber-400" />
-          <span class="min-w-0 leading-relaxed">{t('settings.rcloneConfig.pathEmptyWarn')}</span>
+          <div class="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon name="alert" size={16} class="mt-0.5 shrink-0 text-amber-400" />
+            <span class="min-w-0 leading-relaxed">{t('settings.rcloneConfig.pathEmptyWarn')}</span>
+          </div>
+          <button
+            type="button"
+            disabled={loading || formBusy || writingConfig}
+            onclick={() => (wizardOpen = true)}
+            class="inline-flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 text-[11px] font-semibold whitespace-nowrap text-amber-100 transition-colors hover:bg-amber-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 disabled:cursor-not-allowed disabled:opacity-50 max-sm:min-h-[40px]"
+          >
+            <Icon name="sparkles" size={12} />
+            <span>{t('settings.rcloneConfig.wizardInlineHint')}</span>
+          </button>
         </div>
       {:else if !savedConfigPathValid}
         <div
@@ -1778,3 +1811,13 @@
     if (!writingConfig) configWriteConfirmOpen = false;
   }}
 />
+
+<!-- rclone Setup Wizard -->
+{#if savedView}
+  <RcloneWizard
+    open={wizardOpen}
+    settings={savedView.settings}
+    onclose={() => (wizardOpen = false)}
+    onconfigured={handleWizardConfigured}
+  />
+{/if}

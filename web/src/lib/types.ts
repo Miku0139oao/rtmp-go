@@ -326,6 +326,31 @@ export interface RcloneConfigWriteResult {
   bytes: number;
 }
 
+export type RcloneRemoteProvider =
+  | 'gdrive'
+  | 'onedrive'
+  | 'dropbox'
+  | 's3'
+  | 'r2'
+  | 's3compat'
+  | 'webdav'
+  | 'local';
+
+export interface RcloneRemoteSpec {
+  provider: RcloneRemoteProvider;
+  remote_name?: string;
+  path: string;
+  config_path?: string;
+  options?: Record<string, string>;
+  enable_cloud?: boolean;
+}
+
+export interface RcloneRemoteTestResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
+
 export type RecordingUploadState = 'pending' | 'uploading' | 'uploaded' | 'failed';
 
 export interface RecordingUploadCounts {
@@ -487,6 +512,8 @@ export const AUDIT_ACTIONS: readonly string[] = [
   'recording.settings_update',
   'recording.settings_test',
   'recording.rclone_config_update',
+  'recording.rclone_remote_test',
+  'recording.rclone_remote_configure',
   'config.import'
 ];
 

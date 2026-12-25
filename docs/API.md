@@ -793,6 +793,111 @@ typically `/var/lib/rtmp-relay/rclone/` owned by `caddy`).
 - Audited as `recording.rclone_config_update` (detail: `path`, `bytes`; never
   the content).
 
+### rclone setup wizard (admin only)
+
+Two endpoints back the WebUI rclone setup wizard: they validate a provider
+description, render the rclone config section server-side (whitelisted keys
+only, never accepting raw config text), optionally test it against the
+provider, and merge it into the existing rclone config file while preserving
+other sections and comments. Secrets are write-only and never echoed.
+
+Request body (both endpoints):
+
+```json
+{
+  "provider": "s3compat",
+  "remote_name": "s3c",
+  "path": "bucket/rtmp-recordings",
+  "config_path": "/var/lib/rtmp-relay/rclone/rclone.conf",
+  "options": { "endpoint": "https://s3.example.com", "access_key_id": "…", "secret_access_key": "…", "region": "us-east-1" },
+  "enable_cloud": true
+}
+```
+
+- `provider` (required): `gdrive`, `onedrive`, `dropbox`, `s3`, `r2`,
+  `s3compat`, `webdav` or `local`. Supported options per provider (unknown
+  keys → 400; all values are trimmed, length-limited and must not contain
+  control characters):
+  - `gdrive`: `token` (required; JSON object printed by
+    `rclone authorize "drive"`, pretty-printed JSON is compacted),
+    `client_id` + `client_secret` (optional, must be provided together).
+    Section: `type = drive`, `scope = drive`. `path` = optional folder.
+  - `onedrive`: `token` (required), `client_id` + `client_secret` (optional
+    pair), `drive_type` (`personal` | `business`, optional). `path` = optional
+    folder.
+  - `dropbox`: `token` (required), `client_id` + `client_secret` (optional
+    pair). `path` = optional folder.
+  - `s3` (Amazon S3): `access_key_id`, `secret_access_key` (required),
+    `region` (default `us-east-1`). Fixed `provider = AWS`, `env_auth = false`.
+    `path` = required `bucket` or `bucket/prefix`.
+  - `r2` (Cloudflare R2): `access_key_id`, `secret_access_key`, `endpoint`
+    (required, `https://<account>.r2.cloudflarestorage.com`). Fixed
+    `provider = Cloudflare`, `env_auth = false`. `path` = required
+    `bucket[/prefix]`.
+  - `s3compat` (MinIO, Wasabi, Backblaze B2 S3, …): `access_key_id`,
+    `secret_access_key`, `endpoint` (required http(s) URL), `region`
+    (default `us-east-1`), `force_path_style` (`true`/`false`, optional).
+    Fixed `provider = Other`, `env_auth = false`. `path` = required
+    `bucket[/prefix]`.
+  - `webdav` (Nextcloud, OwnCloud, …): `url` (required http(s) URL), `user`,
+    `pass` (required; stored obscured using `rclone obscure` — the plaintext
+    password is passed to rclone on stdin and never written), `vendor`
+    (`nextcloud` | `owncloud` | `sharepoint` | `other`, optional). `path` =
+    optional folder.
+  - `local`: absolute directory in `path` (required; no `options`, no config
+    section is written). `cloud_remote` becomes the directory path itself.
+- `remote_name` (required for config-based providers): rclone section name
+  (`[name]`; letters, digits and `_-+.@ `, max 64 chars, no comma, no leading
+  `-`/space). `path` is trimmed of leading/trailing `/` for remote providers;
+  the final destination `name:path` must satisfy the `cloud_remote` rules.
+- `config_path` (config-based providers): absolute `.conf` path; defaults to
+  the saved effective `rclone_config` (an override is stored when supplied).
+  Required (400 `rclone config path is required`) when neither is set.
+  Ignored for `local`.
+- `enable_cloud` (optional bool, apply endpoint only; tri-state): omitted or
+  `null` leaves `cloud_enabled` unchanged; `true` stores `cloud_enabled: true`
+  (needs effective `enabled: true`, otherwise 400 `cloud upload requires
+  recording to be enabled`); `false` stores `cloud_enabled: false` (turns
+  cloud upload off explicitly).
+
+`POST /api/v1/recordings/settings/rclone-remote/test` — builds the section
+(or validates the local directory) and runs `rclone mkdir` against the
+destination using the configured rclone binary: for config-based providers the
+section is written to a private temporary `rclone.conf` (0600, deleted before
+returning; WebDAV passwords are obscured through the configured rclone
+binary). Nothing is saved.
+
+- `200 { "ok": true, "message": "destination is reachable" }` or
+  `200 { "ok": false, "error": "<sanitized rclone error>" }`; malformed or
+  invalid provider/options/name/path → 400 `{ "error": "…" }`.
+- Audited as `recording.rclone_remote_test` (target type `recording`, target
+  name `rclone setup wizard`; detail `provider`, `ok`; a failed test is
+  recorded with result `failure`).
+
+`POST /api/v1/recordings/settings/rclone-remote` — applies the wizard
+configuration:
+
+1. Validates the provider/options/path and (when needed) `config_path`,
+   effective settings and the cloud/recording rule before touching anything.
+2. For config-based providers reads the existing config file (≤ 256 KiB),
+   replaces the `[remote_name]` section or appends it (other sections,
+   comments and formatting are preserved) and writes the result atomically
+   with mode 0600. `local` writes no config file.
+3. Stores overrides: `cloud_remote = name:path` (or the local directory),
+   `rclone_config = config_path` when applicable, and `cloud_enabled` when
+   `enable_cloud` is supplied (see above); existing unrelated overrides are
+   preserved.
+4. Applies the effective settings at runtime; on any failure the previous
+   overrides, runtime and config file content are restored.
+
+- `200` with the same body as `GET /api/v1/recordings/settings` (the
+  configured remote is visible in `settings.cloud_remote` /
+  `settings.rclone_config`; secrets are never returned).
+- Audited as `recording.rclone_remote_configure` (target type `recording`,
+  target name `rclone remote`; detail: `provider`, `remote_name`,
+  `config_updated`, `cloud_enabled`, `enable_cloud` (whether the request
+  supplied the flag); never credentials, endpoints or paths).
+
 ## Access Log & HTTP Latency (admin only; non-admin → `403`)
 
 The server records every completed HTTP request into an in-memory ring buffer of

@@ -19,6 +19,8 @@ import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
   RcloneConfigWriteResult,
+  RcloneRemoteSpec,
+  RcloneRemoteTestResult,
   RecordingDestinationTestResult,
   RecordingSettingsOverrides,
   RecordingSettingsView,
@@ -242,6 +244,18 @@ export const api = {
     return request<RcloneConfigWriteResult>('/recordings/settings/rclone-config', {
       method: 'POST',
       body: { content }
+    });
+  },
+  testRcloneRemote(spec: RcloneRemoteSpec): Promise<RcloneRemoteTestResult> {
+    return request<RcloneRemoteTestResult>('/recordings/settings/rclone-remote/test', {
+      method: 'POST',
+      body: spec
+    });
+  },
+  configureRcloneRemote(spec: RcloneRemoteSpec): Promise<RecordingSettingsView> {
+    return request<RecordingSettingsView>('/recordings/settings/rclone-remote', {
+      method: 'POST',
+      body: spec
     });
   },
 
