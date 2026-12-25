@@ -29,7 +29,7 @@ func TestBuildRemoteProviders(t *testing.T) {
 	if b.Remote != "gdrive:rtmp" || !b.NeedsConfig {
 		t.Fatalf("gdrive built = %+v", b)
 	}
-	for _, want := range []string{"[gdrive]\n", "type = drive\n", "scope = drive\n", `token = {"access_token":"a","refresh_token":"r"}`} {
+	for _, want := range []string{"[gdrive]\n", "type = drive\n", "scope = drive.file\n", `token = {"access_token":"a","refresh_token":"r"}`} {
 		if !strings.Contains(b.Section, want) {
 			t.Fatalf("gdrive section missing %q:\n%s", want, b.Section)
 		}

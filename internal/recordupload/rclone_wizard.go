@@ -71,7 +71,11 @@ type wizardProvider struct {
 var wizardProviders = map[string]wizardProvider{
 	"gdrive": {
 		id: "gdrive", rcloneType: "drive", needsConfig: true, oauthPair: true,
-		fixed: []string{"scope = drive"},
+		// drive.file is a non-sensitive scope: the app can create and manage
+		// its own files/folders (including the recording folder it creates)
+		// without Google OAuth verification, and can be published to
+		// production with long-lived refresh tokens.
+		fixed: []string{"scope = drive.file"},
 		options: []wizardOption{
 			{key: "client_id", kind: optText, maxLen: 256},
 			{key: "client_secret", kind: optSecret, maxLen: 256},
