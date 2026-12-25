@@ -299,6 +299,17 @@ func Validate(s Settings) error {
 	return nil
 }
 
+// ValidateRcloneConfigRaw validates an rclone_config override before it is
+// trimmed/cleaned, so raw ".." segments or trailing separators are rejected
+// instead of silently normalized.
+func ValidateRcloneConfigRaw(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	return validateRcloneConfigPath(v)
+}
+
 // validateRcloneConfigPath checks the rclone config path: empty is allowed
 // (rclone's own default resolution), otherwise it must be an absolute path
 // ending in ".conf" without ".." segments or control characters.

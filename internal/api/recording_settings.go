@@ -166,6 +166,12 @@ func (rt *Router) handleUpdateRecordingSettings(w http.ResponseWriter, r *http.R
 		writeErr(w, http.StatusBadRequest, "overrides object is required (send {} to reset to environment defaults)")
 		return
 	}
+	if req.Overrides.RcloneConfig != nil {
+		if err := recsettings.ValidateRcloneConfigRaw(*req.Overrides.RcloneConfig); err != nil {
+			writeErr(w, http.StatusBadRequest, "rclone_config: "+err.Error())
+			return
+		}
+	}
 	ov := req.Overrides.Normalized()
 
 	rt.recordingMu.Lock()
