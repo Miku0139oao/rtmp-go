@@ -148,7 +148,7 @@ passkeys.
 - `GET /api/v1/server-info` (any logged-in user) →
 
 ```json
-{ "public_domain": "stream.example.com", "rtmp_enabled": true, "rtmp_port": 1935, "rtmps_enabled": false, "rtmps_port": 1936, "record_enabled": false, "version": "v1.0.0", "commit": "abc1234", "built_at": "2026-12-23T05:00:00Z" }
+{ "public_domain": "stream.example.com", "rtmp_enabled": true, "rtmp_port": 1935, "rtmps_enabled": false, "rtmps_port": 1936, "record_enabled": false, "record_cloud_enabled": false, "version": "v1.0.0", "commit": "abc1234", "built_at": "2026-12-23T05:00:00Z" }
 ```
 
 `version`, `commit` and `built_at` are injected at build time via
@@ -175,6 +175,18 @@ to `window.location.hostname`.
 `false`). When it is `false`, nothing is recorded regardless of per-key
 settings; when `true`, each stream key with `record_enabled: true` is written
 to a local FLV file while live.
+
+`record_cloud_enabled` is `true` when cloud recording upload is active
+(`RECORD_ENABLED=true`, `RECORD_CLOUD_ENABLED=true` and a valid
+`RECORD_CLOUD_REMOTE`). While it is `true` the response also includes
+`record_cloud_keep_local` (present and `true` only when `RECORD_CLOUD_KEEP_LOCAL=true`;
+omitted/false means the local file is deleted after a successful upload) and
+`record_cloud_max_attempts` (configured attempts per file), plus
+`record_cloud_remote` (the configured rclone destination base) **for admins
+only**. Normal users never receive `record_cloud_remote`; they still receive
+the other non-secret fields so the Recordings page can show its status. When
+cloud recording is inactive all four cloud fields are omitted except
+`record_cloud_enabled: false`.
 
 ## Stream Keys
 
@@ -543,21 +555,128 @@ is bound to.
   off). While present:
 
 ```json
-{ "state": "recording", "bytes": 52428800, "started_at": "2026-12-22T10:00:01Z", "filename": "key3_20261222-100001Z_s12.flv" }
+{ "state": "recording", "bytes": 52428800, "started_at": "2026-12-22T10:00:01Z", "filename": "key3_20261222-100001Z_s12_3fa9c2d1.flv" }
 ```
 
   - `state`: `"recording"` while writing; `"limit_reached"` when
     `RECORD_MAX_SIZE_MB` / `RECORD_MAX_TOTAL_GB` stopped the recording;
     `"error"` when the file could not be written. A stopped recording stays
     visible (with its last byte count) until the broadcast ends.
-  - `filename` is the base name inside `RECORD_DIR`: key row id, UTC start
-    time and runtime stream id only — it never contains the stream key.
+  - `filename` is the base name inside `RECORD_DIR`: key row id, UTC segment
+    start time, runtime stream id and a short random suffix only — it never
+    contains the stream key.
+  - When segment rotation is enabled (`RECORD_SEGMENT_MINUTES` /
+    `RECORD_SEGMENT_SIZE_MB`) the broadcaster continues recording into a new
+    file; `filename` and `bytes` then describe the **current segment** (bytes
+    resets when a new segment starts) while `started_at` stays the session
+    start. Each rotated segment is a standalone playable FLV (onMetaData,
+    audio/video sequence headers, starts at the next video keyframe, timestamps
+    rebased to 0).
   - During the ingest grace period the same recording continues across a
     resume; it is finalized when the broadcast ends or the grace window
     expires. Reconnecting FLV preview clients do not affect the recording.
+  - Rotated segments that never received a media frame (for example stop right
+    after a rotation while waiting for a keyframe) are deleted and do not
+    produce an upload row. A recording that stopped in `error` state (or whose
+    final close/sync failed) is kept locally for inspection and is not
+    uploaded automatically: when cloud upload is active it is recorded as a
+    `failed` row with an explanatory `error` (so the startup directory scan
+    skips it) and never auto-deleted.
 
 - `GET /api/v1/streams` → `{ "streams": [Stream] }` (admin: all; user: own only)
 - `DELETE /api/v1/streams/{id}` → `200 { "ok": true }` — kick the publisher (closes RTMP connection and all relays).
+
+## Recordings (cloud upload)
+
+When `RECORD_CLOUD_ENABLED=true` (requires `RECORD_ENABLED=true` and an rclone
+remote in `RECORD_CLOUD_REMOTE`), every finalized local FLV recording — or
+every rotated segment when segmentation is enabled — is uploaded with the
+external `rclone copyto` CLI in the background. Pending uploads survive
+restarts; the local file is deleted only after the upload succeeded and the
+`uploaded` state was persisted, unless `RECORD_CLOUD_KEEP_LOCAL=true`. When
+cloud upload is enabled and neither `RECORD_SEGMENT_MINUTES` nor
+`RECORD_SEGMENT_SIZE_MB` is set, recordings are segmented by default every 10
+minutes or 512 MiB (whichever comes first) so local disk usage stays bounded
+while the previous segment uploads. `RECORD_MAX_SIZE_MB` caps each segment
+when segmentation is active (reaching it rotates instead of stopping), and
+stops the recording with `limit_reached` when segmentation is off.
+
+`RecordingUpload` (stream key identity is snapshotted when the recording is
+finalized, so history survives stream key deletion):
+
+```json
+{
+  "id": 12,
+  "stream_key_id": 2,
+  "stream_key_title": "Main Show",
+  "app_name": "live",
+  "username": "alice",
+  "filename": "key2_20261226-013000Z_s12_3fa9c2d1.flv",
+  "size_bytes": 314572800,
+  "started_at": "2026-12-26T01:30:00Z",
+  "ended_at": "2026-12-26T01:42:17Z",
+  "state": "uploaded",
+  "remote_path": "gdrive:rtmp-recordings/key2_20261226-013000Z_s12_3fa9c2d1.flv",
+  "attempts": 1,
+  "uploaded_at": "2026-12-26T01:42:31Z",
+  "local_deleted": true,
+  "created_at": "2026-12-26T01:42:17Z"
+}
+```
+
+- `state`: `"pending"` (queued, or waiting for a retry after a failed attempt),
+  `"uploading"` (rclone is running), `"uploaded"` (remote copy succeeded) or
+  `"failed"` (all configured attempts failed, or the local file is gone). When
+  `state` is `"pending"` and `attempts > 0`, `error` holds the last failure and
+  a retry is scheduled with exponential backoff.
+- `attempts`: number of upload attempts made for the current try (reset to `0`
+  by a manual retry); compare with `record_cloud_max_attempts` from
+  `server-info`.
+- `remote_path`: full rclone destination (`<RECORD_CLOUD_REMOTE>/<filename>`);
+  **only present for admins**. It is omitted for normal users. Rows that are
+  not `uploaded` yet always upload to the currently configured
+  `RECORD_CLOUD_REMOTE`; rows that already reached `uploaded` keep the
+  destination they were uploaded to.
+- `error`: sanitized, bounded (≤ 500 runes) tail of the last rclone failure;
+  omitted when empty. Configured paths, the remote base, credential-looking
+  values and URL userinfo are redacted before storage.
+- `local_deleted`: `true` once the local recording file has been removed after
+  a successful upload (or was already gone). It stays `false` when
+  `RECORD_CLOUD_KEEP_LOCAL=true` or when deleting the local file failed. Rows
+  uploaded while keep-local was enabled keep their local file even if the
+  setting is later switched to `false` (the retention sweeper still expires
+  them like any other unprotected recording).
+- `uploaded_at`: omitted until the upload succeeds.
+- `started_at` / `ended_at`: segment start and finalization time (RFC3339
+  UTC). For an untracked pre-existing recording adopted at startup these are
+  the file's modification time.
+
+- `GET /api/v1/recordings?limit=50&offset=0&state=` (any logged-in user) →
+  `200 { "recordings": [RecordingUpload], "total": number, "limit": number, "offset": number, "counts": { "pending": n, "uploading": n, "uploaded": n, "failed": n } }`
+  - Admins see every row and the `remote_path` field. Normal users only see
+    rows whose snapshotted `user_id` is their own (including rows whose stream
+    key was later deleted), and never receive `remote_path`.
+  - `limit` 1–200 (default 50); `offset` ≥ 0 (default 0); `state` optional and
+    one of `pending`, `uploading`, `uploaded`, `failed`. Invalid values → 400.
+    Unauthenticated → 401.
+  - `recordings` is ordered newest first (`id DESC`) and is `[]` (never
+    `null`) when empty. `total` counts rows matching the owner and `state`
+    filter; `counts` always summarizes all states for the same owner (it is
+    not narrowed by `state`).
+- `POST /api/v1/recordings/{id}/retry` (owner or admin; no body) re-queues a
+  `failed` upload whose local file is still present.
+  - Validation order: invalid id → 400; row missing or owned by another user
+    (non-admin) → 404 (same body, no existence oracle); cloud recording not
+    active → 409 `{ "error": "cloud recording is not enabled" }`; row is not
+    in `failed` state → 409 `{ "error": "only failed uploads can be retried" }`
+    (the `failed → pending` transition is atomic, so concurrent retries cannot
+    start duplicate uploads); local file missing → 409
+    `{ "error": "local recording file is missing" }` (row stays failed).
+  - Success → `200 { "recording": RecordingUpload }` with `state: "pending"`,
+    `attempts: 0`, `error` cleared; `remote_path` is included only for admins.
+  - Audited as `recording.upload_retry` (target type `recording`, target id =
+    row id, target name = filename; detail: `filename`, `previous_attempts`,
+    `state`; never the remote path, error text or stream key).
 
 ## Access Log & HTTP Latency (admin only; non-admin → `403`)
 

@@ -20,7 +20,7 @@
 - **直播中熱切換**：正在直播時也能直接開關目標、新增目標、套用到金鑰或強制重連，不必中斷 OBS 推流。
 - **開播前設定精靈（建立本次直播）**：在「活躍串流」或「轉推目標」頁開啟三步驟精靈——選推流金鑰 → 逐一勾選這次要推送到哪些平台（可一併勾「記住成預設」）→ 確認套用。直播中會立即熱套用成「僅本次直播」的臨時覆蓋；離線金鑰則排程到下一次開播，且只在該場生效、播完自動恢復預設。
 - **推流端斷線緩衝（Grace Period）**：OBS 因網路瞬斷而斷線時，預設保留推流工作階段與所有平台轉推連線 `10` 秒（`INGEST_GRACE_PERIOD_SEC`）；時限內重新推流會接回同一個工作階段並自動對齊時間戳，不會重連下游平台。超過時限才關閉轉推、觸發告警並清除一次性串流碼。
-- **本地 FLV 備份錄影（DVR，選配）**：設 `RECORD_ENABLED=true` 後，每把推流金鑰（可在「轉推目標」頁逐把開關）的直播會直接寫成一個 FLV 檔備份，不做轉碼、不增加顯著 CPU 負擔；獨立佇列與背景 goroutine 寫檔，磁碟慢或滿時只丟錄影封包、絕不卡住推流與轉推。
+- **本地 FLV 備份錄影與雲端歸檔（DVR，選配）**：設 `RECORD_ENABLED=true` 後，每把推流金鑰（可在「轉推目標」頁逐把開關）的直播會直接寫成一個 FLV 檔備份，不做轉碼、不增加顯著 CPU 負擔；獨立佇列與背景 goroutine 寫檔，磁碟慢或滿時只丟錄影封包、絕不卡住推流與轉推。搭配 `RECORD_CLOUD_ENABLED=true` 與外部 [rclone](https://rclone.org/) CLI，可把每一段錄影自動上傳到 Google Drive／S3／OneDrive／WebDAV 等任何 rclone 支援的遠端，上傳成功後刪除本地檔（適合磁碟空間有限的機器）；WebUI 的「錄影」頁可查看上傳狀態並重試失敗項目。
 
 **加密與架構**
 
@@ -29,7 +29,7 @@
 
 **WebUI 與管理**
 
-- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、轉推目標、帳號安全、存取日誌（管理員）、稽核紀錄（管理員）、告警通知（管理員）與帳號管理（管理員）。
+- **介面支援繁體中文／English 切換**：暗色控制台涵蓋總覽 Dashboard、活躍串流、錄影、轉推目標、帳號安全、存取日誌（管理員）、稽核紀錄（管理員）、告警通知（管理員）與帳號管理（管理員）。「錄影」頁列出雲端錄影上傳紀錄（狀態、大小、時間、遠端路徑〔管理員〕、錯誤訊息），失敗項目可一鍵重試；一般使用者只會看到自己推流金鑰的錄影。
 - **轉推目標可重複套用，也支援一次性串流**：同一個目標可以套用到多把推流金鑰，移除時不會刪掉目標本體；多把套用的金鑰同時開播時，同一個目標一次只會由一把金鑰推送（其餘顯示「候補待命」），可在 WebUI 指定「候選金鑰」並隨時熱切換；一次性串流則專為每次開播都要換串流碼的平台（例如 Facebook）設計。「建立本次直播」精靈把每把金鑰的永久預設與單場臨時覆蓋收在同一個流程裡，平常用這個即可。
 - **HTTP-FLV 即時預覽與即時統計**：透過 `mpegts.js` 直接在瀏覽器看直播畫面，並以 WebSocket 每秒更新頻寬、推流與各轉推目標狀態。
 - **Passkey 登入與權限區隔**：內建 JWT + HttpOnly Cookie、bcrypt 雜湊、Admin／User 角色管理，以及 Passkey（WebAuthn，用指紋、Face ID 或硬體金鑰免密碼登入）。推流金鑰可隨時重新生成（格式為 `sk_` 加 24 位小寫十六進位字元）。
@@ -223,10 +223,20 @@ docker compose up -d --build
 | 變數 | 預設值 | 說明 |
 |---|---|---|
 | `RECORD_ENABLED` | `false` | 是否啟用本地 FLV 備份錄影（全域總開關）；關閉時不論金鑰設定都不錄影 |
-| `RECORD_DIR` | `./data/recordings` | 錄影檔輸出目錄（`deploy/rtmp-relay.service` 部署時請用 `/var/lib/rtmp-relay/recordings`，見 `deploy/env.example`）；檔名只含金鑰資料列 ID、UTC 開播時間與執行期 stream id，不含推流金鑰明文 |
-| `RECORD_MAX_SIZE_MB` | `0` | 單一錄影檔大小上限（MiB）；`0` 代表不限。達到上限時該場錄影收尾停止，串流的 `recording.state` 顯示 `limit_reached`（`stream.state` 仍是直播／重連狀態） |
-| `RECORD_MAX_TOTAL_GB` | `10` | 錄影目錄總容量上限（GiB）；`0` 代表不限。達到上限時停止錄影（`recording.state=limit_reached`） |
-| `RECORD_RETENTION_DAYS` | `0` | 自動刪除超過天數的 `.flv` 錄影檔（啟動時與每小時清理）；`0` 代表永久保留 |
+| `RECORD_DIR` | `./data/recordings` | 錄影檔輸出目錄（`deploy/rtmp-relay.service` 部署時請用 `/var/lib/rtmp-relay/recordings`，見 `deploy/env.example`）；檔名只含金鑰資料列 ID、UTC 片段開始時間、執行期 stream id 與隨機後綴，不含推流金鑰明文 |
+| `RECORD_MAX_SIZE_MB` | `0` | 單一錄影檔（或分段）大小上限（MiB）；`0` 代表不限。未啟用分段時達到上限會收尾停止，串流的 `recording.state` 顯示 `limit_reached`（`stream.state` 仍是直播／重連狀態）；啟用分段時則在達到上限前輪替下一段，錄影持續 |
+| `RECORD_MAX_TOTAL_GB` | `10` | 錄影目錄總容量上限（GiB）；`0` 代表不限。達到上限時停止錄影（`recording.state=limit_reached`）。上傳成功刪除本地檔後會釋放額度 |
+| `RECORD_RETENTION_DAYS` | `0` | 自動刪除超過天數的 `.flv` 錄影檔（啟動時與每小時清理；待上傳／上傳中的檔案不會被清）；`0` 代表永久保留 |
+| `RECORD_SEGMENT_MINUTES` | `0`（兩個分段變數都未設定且啟用雲端上傳時為 `10`） | 連續錄影每幾分鐘切換成新的 FLV 片段；`0` 為不依時間分段。每段獨立可播放，上傳佇列以段為單位 |
+| `RECORD_SEGMENT_SIZE_MB` | `0`（兩個分段變數都未設定且啟用雲端上傳時為 `512`） | 單一片段達到此大小（MiB）時切換下一段；`0` 為不依大小分段。與時間條件先到者為準 |
+| `RECORD_CLOUD_ENABLED` | `false` | 是否把收尾的錄影（或每一段）以外部 rclone CLI 上傳到雲端；需同時 `RECORD_ENABLED=true` 並設定 `RECORD_CLOUD_REMOTE` |
+| `RECORD_CLOUD_REMOTE` | （空） | rclone 目的地基底，例如 `gdrive:rtmp-recordings`、`s3:bucket/prefix`；每個檔案上傳到 `<remote>/<檔名>`。只接受具名 remote 或本機路徑，拒絕內嵌參數（`,key=...`）與 `..` 路徑 |
+| `RECORD_CLOUD_RCLONE_BIN` | `rclone` | rclone 執行檔路徑（服務依照 rclone 設定檔讀取 remote；需可由服務使用者執行） |
+| `RECORD_CLOUD_RCLONE_CONFIG` | （空） | 選用，傳給 rclone 的 `--config=<路徑>`；未設定時沿用 rclone 預設或 `RCLONE_CONFIG`／`RCLONE_CONFIG_<REMOTE>_*` 環境變數。建議放在 `/var/lib/rtmp-relay/rclone/rclone.conf`（OAuth 續期需要可寫） |
+| `RECORD_CLOUD_KEEP_LOCAL` | `false` | `false`（預設）：上傳成功並寫入狀態後刪除本地檔；`true`：保留本地檔，僅上傳副本。以上傳當下的設定為準，之後改回 `false` 不會刪除先前保留的檔案（仍受 `RECORD_RETENTION_DAYS` 清理） |
+| `RECORD_CLOUD_CONCURRENCY` | `1` | 同時進行的 rclone 上傳數（1–8） |
+| `RECORD_CLOUD_MAX_ATTEMPTS` | `5` | 每個檔案最多自動嘗試次數（1–100）；用完後狀態為 `failed`，可在 WebUI「錄影」頁手動重試。rclone 永久性錯誤（exit code 2/3/4/6/7/8/10/11）不重試 |
+| `RECORD_CLOUD_BWLIMIT` | （空） | 選用，rclone `--bwlimit` 值（例如 `10M`），限制上傳頻寬 |
 
 ### 稽核紀錄
 
@@ -327,20 +337,25 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 </details>
 
 <details>
-<summary>本地 FLV 備份錄影（DVR）</summary>
+<summary>本地 FLV 備份錄影（DVR）與雲端歸檔（rclone）</summary>
 
 - 全域總開關是 `RECORD_ENABLED`（預設 `false`）；開啟後每把推流金鑰預設錄影，可在推流金鑰的編輯視窗逐把開關（`record_enabled`），直播中切換會立即開始／收尾當場錄影。
 - 錄影直接寫入 FLV 容器（Header、onMetaData、Sequence Headers、連續 Tag），開錄時若已錯過關鍵影格會先等下一顆關鍵影格才寫入影像；推流端在斷線緩衝期間重連接回時，同一場錄影會持續、時間戳保持單調遞增，不會切成兩個檔。
 - 寫檔由每場錄影獨立的 goroutine 與有界佇列（512 個封包）負責；佇列滿載時只會丟棄錄影封包並在收尾 log 記錄，RTMP 入站、預覽與轉推完全不受影響。
 - 推流正常結束、管理員踢流、斷線緩衝逾時或伺服器優雅關閉時都會 flush 並關閉檔案；大小上限（`RECORD_MAX_SIZE_MB`／`RECORD_MAX_TOTAL_GB`）達到時收尾目前檔案並將 `recording.state` 標為 `limit_reached`（不影響串流本身），WebUI 的活躍串流頁會標示錄影狀態與容量上限警告。
 - 超過 `RECORD_RETENTION_DAYS` 的錄影檔會在啟動與每小時自動清除；`RECORD_DIR` 內的檔案請視為備份資料，自行搭配磁碟監控。
+- **雲端歸檔**：`RECORD_CLOUD_ENABLED=true` 時，每個收尾的 FLV（或每一段）會以 `rclone copyto` 上傳到 `RECORD_CLOUD_REMOTE`。系統用外部 rclone 執行檔（需自行安裝並設定 remote），因此支援 rclone 的所有後端（Google Drive、S3、Cloudflare R2、OneDrive、WebDAV…），本專案維持純 Go、零 CGo。
+- **磁碟空間有限時**：啟用雲端上傳但未設定分段時，預設每 10 分鐘或 512 MiB 切一段（先到者為準），一段收尾後立即上傳，成功並寫入 `uploaded` 狀態後刪除本地檔（`RECORD_CLOUD_KEEP_LOCAL=false`）。本機同時只會保留正在錄的片段與尚未上傳完成的片段；上傳失敗的片段會留著並自動退避重試（`RECORD_CLOUD_MAX_ATTEMPTS`），用完後在「錄影」頁可手動重試。
+- 上傳佇列與歷史存在 SQLite（`recording_uploads` 表，行程重啟後接續）；`RECORD_DIR` 裡沒有紀錄的既有 `.flv` 檔會在啟動時自動加入佇列。空片段（只有檔頭／Sequence Headers、沒有任何影音封包）會被刪除且不上傳；寫檔錯誤收尾的片段只留本地、不自動上傳（雲端上傳啟用時會記為 `failed` 紀錄，之後啟動也不會被接手）。待上傳／上傳中的檔案不會被保留期限清理，寫入錯誤或永久失敗的檔案才會在期滿後被清。尚未上傳的紀錄（pending／failed）重試時會使用當下設定的 `RECORD_CLOUD_REMOTE`；已上傳的歷史保留當時的路徑。
+- **正式機（systemd，服務使用者 `caddy`）設定**：rclone 設定檔請放在 `/var/lib/rtmp-relay/rclone/rclone.conf`（`ProtectHome=true` 下無法讀 `~/.config/rclone`；OAuth remote 續期需要可寫，該目錄已在 `ReadWritePaths` 內），`chown -R caddy:caddy`、權限 `0600`；並設定 `RECORD_CLOUD_RCLONE_CONFIG=/var/lib/rtmp-relay/rclone/rclone.conf`（或改用 `RCLONE_CONFIG_<REMOTE>_*` 環境變數）。rclone 子行程只會繼承必要環境變數與 `RCLONE_*`，不會看到 `JWT_SECRET`／`ADMIN_PASSWORD` 等伺服器秘密。
+- 雲端設定範例（Google Drive）：在伺服器以 `sudo -u caddy rclone --config /var/lib/rtmp-relay/rclone/rclone.conf config` 授權後，於 env 加 `RECORD_CLOUD_ENABLED=true`、`RECORD_CLOUD_REMOTE=gdrive:rtmp-recordings`；重新啟動服務即生效。小磁碟建議同時調低 `RECORD_MAX_TOTAL_GB`（例如 4）並設 `RECORD_RETENTION_DAYS=7`。
 
 </details>
 
 <details>
 <summary>稽核紀錄與設定匯出／匯入</summary>
 
-- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`／`stream_key.broadcast_plan`／`stream_key.broadcast_plan_cancel`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.binding_toggle`／`relay.live_toggle`／`relay.toggle`／`relay.restart`／`relay.select_key`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test` 與 `config.import`。
+- 稽核紀錄涵蓋：`user.create`／`user.update`（含停用）／`user.password_reset`／`user.delete`、`passkey.create`／`passkey.delete`、`stream_key.create`／`stream_key.update`／`stream_key.regenerate`／`stream_key.delete`／`stream_key.broadcast_plan`／`stream_key.broadcast_plan_cancel`、`relay.create`／`relay.update`／`relay.delete`／`relay.bind`／`relay.unbind`／`relay.bindings_update`／`relay.binding_toggle`／`relay.live_toggle`／`relay.toggle`／`relay.restart`／`relay.select_key`、`webhook.create`／`webhook.update`／`webhook.delete`／`webhook.test`、`recording.upload_retry`（雲端錄影手動重試）與 `config.import`。
 - 只有管理員可查詢 `GET /api/v1/audit-logs`；篩選條件（`q`、`actor`、`action`、`target_type`、`result`）與 `limit`（1–200）／`offset` 分頁見 [`docs/API.md`](docs/API.md)。留存量由 `AUDIT_LOG_RETENTION_DAYS` 與 `AUDIT_LOG_MAX_ENTRIES` 控制，兩者皆為 `0` 時不自動清理。
 - Detail 只記錄白名單欄位（例如 `fields`、`kind`、`enabled`、`added`／`updated`／`skipped` 統計），`password`、`secret`、`token`、`stream_key`、`url`、`hash` 等敏感鍵與其值會被剝除；推流金鑰、轉推串流碼、Webhook URL／密鑰／Bot Token 與密碼雜湊不會出現在稽核紀錄、匯出檔或錯誤訊息中。
 - 匯出（`GET /api/v1/config/export`）固定省略 `users.password_hash`、`stream_keys.stream_key`、`relays.stream_secret`、`relays.rtmp_url_userinfo`、`relays.rtmp_url_query`、`webhooks.url`、`webhooks.secret`、`webhooks.bot_token`，並在 `omitted_fields` 明確標示；`rtmp_url` 只輸出不含帳密的基準網址（若原本網址夾帶 userinfo／query token 會被剝除）。設定過候選金鑰的轉推目標會以 `candidate_stream_key`（擁有者＋app 名稱＋金鑰標題）一併匯出；每筆套用（binding）也會帶上自己的持久開關 `is_enabled`（舊備份沒有此欄位時：新綁定預設開啟、既有綁定維持原開關；匯入明確的 `is_enabled` 可更新既有套用的開關並即時套用，失敗會回滾）。
@@ -381,7 +396,8 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 | `internal/rtmp/` | 純 Go RTMP／RTMPS 引擎（握手、Chunk、AMF0、Hub、Client、轉推管理、錯誤分類、憑證熱載入） |
 | `internal/alert/` | 告警管理：有界佇列、冷卻、Generic／Discord／Telegram 格式化與 SSRF 安全 HTTP 客戶端 |
 | `internal/flv/` | HTTP-FLV 即時封裝，提供 FLV Header／Tag 編碼給錄影使用 |
-| `internal/record/` | 本地 FLV 備份錄影（DVR）：非阻塞佇列、單場 goroutine、容量上限與過期清理 |
+| `internal/record/` | 本地 FLV 備份錄影（DVR）：非阻塞佇列、單場 goroutine、分段、容量上限與過期清理 |
+| `internal/recordupload/` | 雲端錄影上傳：rclone CLI 佇列、重試退避、SQLite 狀態、本地刪除與路徑/錯誤清理 |
 | `internal/api/` | REST API、WebSocket、存取日誌與靜態檔服務（前端 `dist` 由 `go:embed` 嵌入） |
 | `web/` | Svelte 5 + Vite + Tailwind CSS v4 前端原始碼 |
 | `deploy/` | `Caddyfile.example`、`rtmp-relay.service`、`env.example` |
@@ -399,6 +415,7 @@ Vite 會把 `/api`、`/live` 與 WebSocket proxy 到 `127.0.0.1:8080`。
 - **斷線緩衝（Grace Period）**：Hub 狀態機（live／reconnecting／結束）、時限內重連接回同一工作階段且不重建轉推 worker、時間戳不倒退（轉推跨 epoch 單調遞增、HTTP-FLV 於 epoch 切換時正常結束讓播放器重連）、重連時更新推流來源位址與標題、超過時限關閉訂閱與轉推並清除一次性串流碼、緩衝期間踢流立即原子收尾（含伺服器關閉時一併收尾緩衝串流並拒絕晚到的推流）、重連與踢流競態不會留下殭屍推流、停滯監控不誤報。
 - **操作稽核與設定備份**：稽核紀錄寫入與篩選分頁、各類變更操作的 action／失敗狀態碼、敏感值遮罩、留存筆數與天數清理、設定匯出不含任何秘密與 `omitted_fields`、匯入 dry-run 與正式套用、冪等重匯、使用者／金鑰／轉推／Webhook 規則與警告、SSRF 與欄位驗證、1 MiB 上限、schema 版本與未知欄位拒絕。
 - **本地 FLV 備份錄影（DVR）**：預設關閉；輸出檔案含有效 FLV Header、metadata、Sequence Headers 與連續 Tag、檔名不含推流金鑰、跨斷線緩衝重連時間戳單調、mid-GOP 開錄等待關鍵影格、單檔與總容量上限停止錄影並標示 `limit_reached`、慢速磁碟佇列滿載時丟棄錄影封包而不阻塞 Hub 廣播、過期檔案清理、推流結束與優雅關閉時 flush 收尾、逐把金鑰開關與直播中熱切換、API `recording` 狀態與 `record_enabled` 欄位。
+- **雲端錄影歸檔（rclone）**：分段輪替（時間／大小）與獨立可播放片段、片段檔名唯一（刪除本地後仍不重複）、空片段丟棄、完成回呼與保護清單；rclone 參數（旗標在 `--` 前）、成功上傳後刪本地、保留本地、暫時性失敗指數退避後成功、永久性錯誤立即失敗、錯誤訊息遮罩（remote／路徑／憑證）、重試 API 原子狀態轉換與權限、啟動復原（pending／uploading／本地遺失／已上傳本地清理／未追蹤檔案接手）、關閉取消中斷上傳並重啟續傳、rclone 子行程環境變數白名單、真實 rclone 本機複製整合測試，以及錄影列表 API 權限／篩選／分頁／統計與稽核紀錄。
 
 ## CI 與 Release
 

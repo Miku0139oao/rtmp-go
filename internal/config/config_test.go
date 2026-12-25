@@ -12,6 +12,9 @@ func clearEnv(t *testing.T) {
 		"RTMPS_PUBLIC_HOST", "RTMPS_PUBLIC_PORT",
 		"ADMIN_USERNAME", "ADMIN_PASSWORD", "RELAY_ALLOW_PRIVATE_NETWORKS",
 		"RECORD_ENABLED", "RECORD_DIR", "RECORD_MAX_SIZE_MB", "RECORD_MAX_TOTAL_GB", "RECORD_RETENTION_DAYS",
+		"RECORD_SEGMENT_MINUTES", "RECORD_SEGMENT_SIZE_MB",
+		"RECORD_CLOUD_ENABLED", "RECORD_CLOUD_REMOTE", "RECORD_CLOUD_RCLONE_BIN", "RECORD_CLOUD_RCLONE_CONFIG",
+		"RECORD_CLOUD_KEEP_LOCAL", "RECORD_CLOUD_CONCURRENCY", "RECORD_CLOUD_MAX_ATTEMPTS", "RECORD_CLOUD_BWLIMIT",
 		"AUDIT_LOG_RETENTION_DAYS", "AUDIT_LOG_MAX_ENTRIES",
 	} {
 		t.Setenv(k, "")
@@ -197,6 +200,63 @@ func TestLoadRecording(t *testing.T) {
 	cfg = Load()
 	if cfg.RecordMaxSizeMB != 0 || cfg.RecordMaxTotalGB != 10 || cfg.RecordRetentionDays != 0 {
 		t.Fatalf("invalid recording values not defaulted: %+v", cfg)
+	}
+}
+
+func TestLoadRecordingCloud(t *testing.T) {
+	clearEnv(t)
+	cfg := Load()
+	if cfg.RecordCloudEnabled || cfg.RecordCloudRemote != "" || cfg.RecordCloudRcloneBin != "rclone" ||
+		cfg.RecordCloudRcloneConfig != "" || cfg.RecordCloudKeepLocal || cfg.RecordCloudConcurrency != 1 ||
+		cfg.RecordCloudMaxAttempts != 5 || cfg.RecordCloudBWLimit != "" ||
+		cfg.RecordSegmentMinutes != 0 || cfg.RecordSegmentSizeMB != 0 {
+		t.Fatalf("cloud recording defaults = %+v", cfg)
+	}
+	t.Setenv("RECORD_CLOUD_ENABLED", "true")
+	t.Setenv("RECORD_CLOUD_REMOTE", "gdrive:rtmp-recordings")
+	t.Setenv("RECORD_CLOUD_RCLONE_BIN", "/usr/local/bin/rclone")
+	t.Setenv("RECORD_CLOUD_RCLONE_CONFIG", "/etc/rtmp-relay/rclone.conf")
+	t.Setenv("RECORD_CLOUD_KEEP_LOCAL", "true")
+	t.Setenv("RECORD_CLOUD_CONCURRENCY", "3")
+	t.Setenv("RECORD_CLOUD_MAX_ATTEMPTS", "7")
+	t.Setenv("RECORD_CLOUD_BWLIMIT", "10M")
+	cfg = Load()
+	if !cfg.RecordCloudEnabled || cfg.RecordCloudRemote != "gdrive:rtmp-recordings" ||
+		cfg.RecordCloudRcloneBin != "/usr/local/bin/rclone" || cfg.RecordCloudRcloneConfig != "/etc/rtmp-relay/rclone.conf" ||
+		!cfg.RecordCloudKeepLocal || cfg.RecordCloudConcurrency != 3 || cfg.RecordCloudMaxAttempts != 7 ||
+		cfg.RecordCloudBWLimit != "10M" {
+		t.Fatalf("cloud recording overrides not applied: %+v", cfg)
+	}
+	// Cloud upload without an explicit segment setting defaults to 10-minute
+	// segments so local disk usage stays bounded.
+	if cfg.RecordSegmentMinutes != 10 || cfg.RecordSegmentSizeMB != 512 {
+		t.Fatalf("default segment limits with cloud = %dm/%dMiB, want 10m/512MiB", cfg.RecordSegmentMinutes, cfg.RecordSegmentSizeMB)
+	}
+	// An explicit segment value (including 0) is honoured.
+	t.Setenv("RECORD_SEGMENT_MINUTES", "0")
+	if got := Load().RecordSegmentMinutes; got != 0 {
+		t.Fatalf("explicit RECORD_SEGMENT_MINUTES=0 = %d, want 0", got)
+	}
+	t.Setenv("RECORD_SEGMENT_MINUTES", "")
+	t.Setenv("RECORD_SEGMENT_SIZE_MB", "256")
+	if got := Load(); got.RecordSegmentMinutes != 0 || got.RecordSegmentSizeMB != 256 {
+		t.Fatalf("explicit RECORD_SEGMENT_SIZE_MB = %dm/%dMiB, want 0m/256MiB", got.RecordSegmentMinutes, got.RecordSegmentSizeMB)
+	}
+	// Invalid values fall back to defaults.
+	t.Setenv("RECORD_CLOUD_CONCURRENCY", "99")
+	t.Setenv("RECORD_CLOUD_MAX_ATTEMPTS", "0")
+	t.Setenv("RECORD_CLOUD_ENABLED", "maybe")
+	t.Setenv("RECORD_SEGMENT_MINUTES", "2000")
+	t.Setenv("RECORD_SEGMENT_SIZE_MB", "-1")
+	cfg = Load()
+	if cfg.RecordCloudConcurrency != 1 || cfg.RecordCloudMaxAttempts != 5 || cfg.RecordCloudEnabled ||
+		cfg.RecordSegmentMinutes != 0 || cfg.RecordSegmentSizeMB != 0 {
+		t.Fatalf("invalid cloud recording values not defaulted: %+v", cfg)
+	}
+	// A local-only deployment keeps the original single-file default.
+	clearEnv(t)
+	if got := Load().RecordSegmentMinutes; got != 0 {
+		t.Fatalf("local-only default segment minutes = %d, want 0", got)
 	}
 }
 

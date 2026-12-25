@@ -246,6 +246,41 @@ CREATE TABLE stream_key_relay_plan_undo (
     FOREIGN KEY (stream_key_id, relay_target_id) REFERENCES stream_key_relays(stream_key_id, relay_target_id) ON DELETE CASCADE
 );
 `,
+	// v13: cloud recording upload queue and history. One row exists per
+	// finalized local FLV recording (or recording segment) handed to the
+	// rclone uploader. Stream key identity (stream_key_id, user_id, username,
+	// title, app_name) is snapshotted at finalization so history and in-flight
+	// uploads survive stream key or user deletion (no FK cascade) and a key
+	// deleted while its final segment is still flushing cannot break the insert.
+	// remote_path holds the full rclone destination spec including the generated
+	// filename (never credentials); error is a bounded, sanitized tail of rclone
+	// stderr/stdout.
+	`
+CREATE TABLE IF NOT EXISTS recording_uploads (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    stream_key_id    INTEGER NOT NULL DEFAULT 0,
+    user_id          INTEGER NOT NULL DEFAULT 0,
+    username         TEXT NOT NULL DEFAULT '',
+    stream_key_title TEXT NOT NULL DEFAULT '',
+    app_name         TEXT NOT NULL DEFAULT '',
+    stream_id        INTEGER NOT NULL DEFAULT 0,
+    filename         TEXT NOT NULL UNIQUE,
+    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    started_at       DATETIME NOT NULL,
+    ended_at         DATETIME NOT NULL,
+    state            TEXT NOT NULL DEFAULT 'pending',
+    remote_path      TEXT NOT NULL DEFAULT '',
+    error            TEXT NOT NULL DEFAULT '',
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    uploaded_at      DATETIME,
+    local_deleted    BOOLEAN NOT NULL DEFAULT 0,
+    keep_local       BOOLEAN NOT NULL DEFAULT 0,
+    created_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_recording_uploads_user_id ON recording_uploads(user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_recording_uploads_state ON recording_uploads(state);
+`,
 }
 
 // Open opens (creating if needed) the SQLite database and applies migrations.

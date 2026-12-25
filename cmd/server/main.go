@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 	"rtmp-relay/internal/config"
 	"rtmp-relay/internal/db"
 	"rtmp-relay/internal/record"
+	"rtmp-relay/internal/recordupload"
 	"rtmp-relay/internal/rtmp"
 )
 
@@ -135,19 +137,72 @@ func main() {
 	lifecycle.alertNotify = alerts.Notify
 	// Local FLV backup recording (DVR): off unless RECORD_ENABLED=true. The
 	// recorder runs on its own goroutines with bounded buffers and never blocks
-	// ingest fan-out or relays.
+	// ingest fan-out or relays. With RECORD_CLOUD_ENABLED=true each finalized
+	// recording (or segment) is uploaded to an rclone remote in the background
+	// and the local file is removed after a successful upload unless
+	// RECORD_CLOUD_KEEP_LOCAL=true.
 	var recorder *record.Manager
+	// recorderPtr lets the upload manager's callback (which can fire from
+	// startup recovery workers before recorder is constructed) read the
+	// recorder pointer without a data race.
+	var recorderPtr atomic.Pointer[record.Manager]
+	var uploads *recordupload.Manager
+	cloudEnabled := false
 	if cfg.RecordEnabled {
+		var uerr error
+		uploads, uerr = recordupload.NewManager(database, recordupload.Options{
+			Enabled:      cfg.RecordCloudEnabled,
+			Dir:          cfg.RecordDir,
+			Remote:       cfg.RecordCloudRemote,
+			RcloneBin:    cfg.RecordCloudRcloneBin,
+			RcloneConfig: cfg.RecordCloudRcloneConfig,
+			KeepLocal:    cfg.RecordCloudKeepLocal,
+			Concurrency:  cfg.RecordCloudConcurrency,
+			MaxAttempts:  cfg.RecordCloudMaxAttempts,
+			BWLimit:      cfg.RecordCloudBWLimit,
+			Logf:         log.Printf,
+			OnLocalRemoved: func(_ string, size int64) {
+				if r := recorderPtr.Load(); r != nil {
+					r.ForgetLocalFile(size)
+				}
+			},
+		})
+		if uerr != nil {
+			log.Printf("WARNING: cloud recording disabled: %v", uerr)
+			// Keep a disabled manager so pending upload rows still protect
+			// their local files from the retention sweeper.
+			uploads, _ = recordupload.NewManager(database, recordupload.Options{Dir: cfg.RecordDir, Logf: log.Printf})
+		}
+		cloudEnabled = uploads != nil && uploads.Enabled()
 		recorder = record.NewManager(hub, record.Options{
-			Enabled:       true,
-			Dir:           cfg.RecordDir,
-			MaxFileBytes:  int64(cfg.RecordMaxSizeMB) << 20,
-			MaxTotalBytes: int64(cfg.RecordMaxTotalGB) << 30,
-			Retention:     time.Duration(cfg.RecordRetentionDays) * 24 * time.Hour,
-			Logf:          log.Printf,
+			Enabled:         true,
+			Dir:             cfg.RecordDir,
+			MaxFileBytes:    int64(cfg.RecordMaxSizeMB) << 20,
+			MaxTotalBytes:   int64(cfg.RecordMaxTotalGB) << 30,
+			Retention:       time.Duration(cfg.RecordRetentionDays) * 24 * time.Hour,
+			SegmentDuration: time.Duration(cfg.RecordSegmentMinutes) * time.Minute,
+			SegmentBytes:    int64(cfg.RecordSegmentSizeMB) << 20,
+			OnFinalized:     uploads.Enqueue,
+			IsProtected:     uploads.IsProtected,
+			Logf:            log.Printf,
 		})
 		lifecycle.recorder = recorder
-		log.Printf("DVR recording enabled: dir=%s max_file=%dMiB max_total=%dGiB retention=%dd", cfg.RecordDir, cfg.RecordMaxSizeMB, cfg.RecordMaxTotalGB, cfg.RecordRetentionDays)
+		recorderPtr.Store(recorder)
+		log.Printf("DVR recording enabled: dir=%s max_file=%dMiB max_total=%dGiB retention=%dd segment=%dm/%dMiB", cfg.RecordDir, cfg.RecordMaxSizeMB, cfg.RecordMaxTotalGB, cfg.RecordRetentionDays, cfg.RecordSegmentMinutes, cfg.RecordSegmentSizeMB)
+		if cloudEnabled {
+			log.Printf("cloud recording enabled: remote=%s concurrency=%d keep_local=%v max_attempts=%d rclone=%s", cfg.RecordCloudRemote, cfg.RecordCloudConcurrency, cfg.RecordCloudKeepLocal, cfg.RecordCloudMaxAttempts, cfg.RecordCloudRcloneBin)
+			if _, err := exec.LookPath(cfg.RecordCloudRcloneBin); err != nil {
+				log.Printf("WARNING: cloud recording enabled but rclone binary %q was not found: uploads will fail until it is installed at that path", cfg.RecordCloudRcloneBin)
+			}
+		}
+	} else {
+		if cfg.RecordCloudEnabled {
+			log.Printf("WARNING: RECORD_CLOUD_ENABLED=true ignored because RECORD_ENABLED=false")
+		}
+		// A disabled manager still resets rows left in "uploading" by a crash
+		// to "pending" so the recordings history never shows phantom uploads;
+		// it starts no workers and runs no rclone.
+		uploads, _ = recordupload.NewManager(database, recordupload.Options{Dir: cfg.RecordDir, Logf: log.Printf})
 	}
 	ingest := rtmp.NewServer(hub)
 	// Grace streams expired without a reconnect are finalized through the same
@@ -328,6 +383,7 @@ func main() {
 		Alerts:                    alerts,
 		AlertAllowPrivateNetworks: cfg.AlertAllowPrivateNetworks,
 		Recorder:                  recorder,
+		RecordingUploads:          uploads,
 		AuditRetentionDays:        cfg.AuditRetentionDays,
 		AuditMaxEntries:           cfg.AuditMaxEntries,
 		Version:                   version,
@@ -371,6 +427,11 @@ func main() {
 		// Streams finalize their recordings through the lifecycle on KickAll;
 		// Close flushes anything left and stops the retention sweeper.
 		recorder.Close()
+	}
+	if uploads != nil {
+		// Close after the recorder so files finalized during shutdown are
+		// persisted; interrupted uploads stay pending for the next start.
+		uploads.Close()
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

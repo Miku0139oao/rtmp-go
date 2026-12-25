@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -562,5 +563,396 @@ func TestRecordRetentionSweepKeepsActiveFile(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("expired finished recording still present: %v", err)
+	}
+}
+
+func waitForRecord(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for recording condition")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRecordRotatesSegmentsOnDuration(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	var evMu sync.Mutex
+	var events []Finalized
+	m := NewManager(hub, Options{
+		Enabled:         true,
+		Dir:             dir,
+		SegmentDuration: 10 * time.Minute,
+		OnFinalized: func(ev Finalized) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+		now: nowFn,
+	})
+	defer m.Close()
+	stream, _ := hub.Register(rtmp.PublishInfo{
+		App: "live", StreamKey: "sk_secret_segment_key", StreamKeyID: 7, UserID: 3, Username: "alice", Title: "Show",
+	}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+
+	meta, _ := rtmp.EncodeAMF0("onMetaData", rtmp.ECMAArray{"width": float64(1280), "height": float64(720)})
+	vseq := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}
+	aseq := []byte{0xAF, 0x00, 0x12, 0x10}
+	key1 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x11, 0x22}
+	audio1 := []byte{0xAF, 0x01, 0x00, 0x00, 0x55}
+	key2 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x77, 0x88}
+	delta2 := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0x99, 0xAA}
+	audio2 := []byte{0xAF, 0x01, 0x00, 0x00, 0x66}
+
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgDataAMF0, Payload: meta})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: vseq, IsSeqHeader: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Payload: aseq, IsSeqHeader: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 1000, Payload: key1, IsKeyFrame: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: 1040, Payload: audio1})
+	waitForRecord(t, 2*time.Second, func() bool {
+		st, ok := m.Status(stream.ID)
+		return ok && st.Filename != "" && st.Bytes > 40
+	})
+
+	advance(11 * time.Minute)
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 2000, Payload: key2, IsKeyFrame: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 2040, Payload: delta2})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: 2040, Payload: audio2})
+	waitForRecord(t, 2*time.Second, func() bool {
+		evMu.Lock()
+		n := len(events)
+		var first string
+		if n > 0 {
+			first = events[0].Filename
+		}
+		evMu.Unlock()
+		st, ok := m.Status(stream.ID)
+		return n == 1 && ok && st.Filename != "" && st.Filename != first
+	})
+
+	m.Stop(stream)
+	m.CloseAll()
+	evMu.Lock()
+	evs := append([]Finalized(nil), events...)
+	evMu.Unlock()
+	if len(evs) != 2 {
+		t.Fatalf("finalized events = %d, want 2: %+v", len(evs), evs)
+	}
+	if evs[0].Filename == evs[1].Filename {
+		t.Fatalf("rotated segments share filename %q", evs[0].Filename)
+	}
+	for i, ev := range evs {
+		if ev.StreamKeyID != 7 || ev.UserID != 3 || ev.Username != "alice" || ev.StreamKeyTitle != "Show" || ev.AppName != "live" {
+			t.Fatalf("event %d identity = %+v", i, ev)
+		}
+		if strings.Contains(ev.Filename, "secret") || strings.ContainsAny(ev.Filename, `/\`) || !strings.HasSuffix(ev.Filename, ".flv") {
+			t.Fatalf("event %d unsafe filename %q", i, ev.Filename)
+		}
+		info, err := os.Stat(filepath.Join(dir, ev.Filename))
+		if err != nil {
+			t.Fatalf("stat segment %d: %v", i, err)
+		}
+		if ev.Size != info.Size() || ev.State != StateRecording {
+			t.Fatalf("event %d size/state = %d/%s, file size %d", i, ev.Size, ev.State, info.Size())
+		}
+	}
+	if !evs[1].StartedAt.Equal(evs[0].EndedAt) || !evs[0].EndedAt.After(evs[0].StartedAt) {
+		t.Fatalf("segment timing: seg0 %+v seg1 %+v", evs[0], evs[1])
+	}
+
+	// Each segment is a standalone FLV: metadata, sequence headers, then media
+	// rebased to start at 0.
+	flags0, tags0 := parseFLVFile(t, filepath.Join(dir, evs[0].Filename))
+	if flags0 != 0x05 || len(tags0) != 5 {
+		t.Fatalf("segment 0 flags=%#x tags=%d, want 0x05/5", flags0, len(tags0))
+	}
+	if tags0[0].Type != 18 || !bytes.Equal(tags0[0].Data, meta) || tags0[1].Type != 9 || !bytes.Equal(tags0[1].Data, vseq) ||
+		tags0[2].Type != 8 || !bytes.Equal(tags0[2].Data, aseq) {
+		t.Fatalf("segment 0 priming tags wrong: %+v", tags0[:3])
+	}
+	if tags0[3].Type != 9 || tags0[3].TS != 0 || !bytes.Equal(tags0[3].Data, key1) ||
+		tags0[4].Type != 8 || tags0[4].TS != 40 || !bytes.Equal(tags0[4].Data, audio1) {
+		t.Fatalf("segment 0 media tags wrong: %+v", tags0[3:])
+	}
+	flags1, tags1 := parseFLVFile(t, filepath.Join(dir, evs[1].Filename))
+	if flags1 != 0x05 || len(tags1) != 6 {
+		t.Fatalf("segment 1 flags=%#x tags=%d, want 0x05/6", flags1, len(tags1))
+	}
+	if tags1[0].Type != 18 || !bytes.Equal(tags1[0].Data, meta) || tags1[1].Type != 9 || !bytes.Equal(tags1[1].Data, vseq) ||
+		tags1[2].Type != 8 || !bytes.Equal(tags1[2].Data, aseq) {
+		t.Fatalf("segment 1 priming tags wrong: %+v", tags1[:3])
+	}
+	if tags1[3].Type != 9 || tags1[3].TS != 0 || !bytes.Equal(tags1[3].Data, key2) {
+		t.Fatalf("segment 1 keyframe = %+v, want ts 0", tags1[3])
+	}
+	if tags1[4].Type != 9 || tags1[4].TS != 40 || !bytes.Equal(tags1[4].Data, delta2) {
+		t.Fatalf("segment 1 delta = %+v, want ts 40", tags1[4])
+	}
+	if tags1[5].Type != 8 || tags1[5].TS != 40 || !bytes.Equal(tags1[5].Data, audio2) {
+		t.Fatalf("segment 1 audio = %+v, want ts 40", tags1[5])
+	}
+}
+
+func TestRecordDiscardsEmptyRotatedSegment(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 26, 2, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	var evMu sync.Mutex
+	var events []Finalized
+	m := NewManager(hub, Options{
+		Enabled:         true,
+		Dir:             dir,
+		SegmentDuration: time.Minute,
+		OnFinalized: func(ev Finalized) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
+		now: nowFn,
+	})
+	defer m.Close()
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "sk_empty", StreamKeyID: 2, UserID: 1, Username: "bob"}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+
+	meta, _ := rtmp.EncodeAMF0("onMetaData", rtmp.ECMAArray{"width": float64(640)})
+	vseq := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}
+	key1 := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x11, 0x22}
+	delta := []byte{0x27, 0x01, 0x00, 0x00, 0x00, 0x33, 0x44}
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgDataAMF0, Payload: meta})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: vseq, IsSeqHeader: true})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 100, Payload: key1, IsKeyFrame: true})
+	waitForRecord(t, 2*time.Second, func() bool {
+		st, ok := m.Status(stream.ID)
+		return ok && st.Bytes > 40
+	})
+	clockMu.Lock()
+	now = now.Add(2 * time.Minute)
+	clockMu.Unlock()
+	// The next packet triggers the rotation; as a video delta it is skipped
+	// while the new segment waits for a keyframe, so the rotated segment has
+	// no media at all.
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: 140, Payload: delta})
+	waitForRecord(t, 2*time.Second, func() bool {
+		evMu.Lock()
+		n := len(events)
+		evMu.Unlock()
+		return n == 1
+	})
+	m.Stop(stream)
+	m.CloseAll()
+	evMu.Lock()
+	evs := append([]Finalized(nil), events...)
+	evMu.Unlock()
+	if len(evs) != 1 {
+		t.Fatalf("finalized events = %d, want 1 (empty rotated segment must be discarded): %+v", len(evs), evs)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != evs[0].Filename {
+		t.Fatalf("remaining files = %v, want only %s", entries, evs[0].Filename)
+	}
+}
+
+func TestRecordSizeRotationPreemptsFileSizeLimit(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var events []Finalized
+	m := NewManager(hub, Options{
+		Enabled:      true,
+		Dir:          dir,
+		SegmentBytes: 120,
+		MaxFileBytes: 120, // equal to the segment size: must rotate, not stop
+		OnFinalized: func(ev Finalized) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	defer m.Close()
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "sk_rotate_limit", StreamKeyID: 9, UserID: 2, Username: "bob"}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+
+	key := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	audio := []byte{0xAF, 0x01, 0x00, 0x00, 0x00, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04}
+	base := uint32(1000)
+	for seg := 0; seg < 4; seg++ {
+		hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: base, Payload: key, IsKeyFrame: true})
+		for j := 0; j < 5; j++ {
+			base += 40
+			hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: base, Payload: audio})
+		}
+		base += 40
+	}
+	waitForRecord(t, 2*time.Second, func() bool {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		return n >= 2
+	})
+	st, ok := m.Status(stream.ID)
+	if !ok {
+		t.Fatalf("status missing for stream %d", stream.ID)
+	}
+	if st.State != StateRecording {
+		t.Fatalf("state = %q, want %q (size rotation must not stop the recording)", st.State, StateRecording)
+	}
+	m.Stop(stream)
+	m.CloseAll()
+	mu.Lock()
+	evs := append([]Finalized(nil), events...)
+	mu.Unlock()
+	if len(evs) < 3 {
+		t.Fatalf("finalized events = %d, want at least 3 rotated segments", len(evs))
+	}
+	seen := map[string]bool{}
+	for _, ev := range evs {
+		if ev.Size > 120 {
+			t.Fatalf("segment %s size = %d, exceeds MaxFileBytes 120", ev.Filename, ev.Size)
+		}
+		if seen[ev.Filename] {
+			t.Fatalf("duplicate segment filename %q", ev.Filename)
+		}
+		seen[ev.Filename] = true
+		if _, err := os.Stat(filepath.Join(dir, ev.Filename)); err != nil {
+			t.Fatalf("segment file missing: %v", err)
+		}
+	}
+}
+
+func TestRecordSegmentNamesStayUniqueAfterLocalDelete(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	fixed := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var events []Finalized
+	var m *Manager
+	m = NewManager(hub, Options{
+		Enabled:      true,
+		Dir:          dir,
+		SegmentBytes: 1, // rotate before every packet after the first media tag
+		OnFinalized: func(ev Finalized) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+			// Simulate the cloud uploader deleting the local file right after
+			// finalization; the next segment must still get a distinct name
+			// even though the clock has not advanced.
+			if err := os.Remove(ev.FullPath); err == nil {
+				m.ForgetLocalFile(ev.Size)
+			}
+		},
+		now: func() time.Time { return fixed },
+	})
+	defer m.Close()
+	stream, _ := hub.Register(rtmp.PublishInfo{App: "live", StreamKey: "sk_uniq", StreamKeyID: 5, UserID: 1, Username: "alice"}, func() {})
+	defer hub.Unregister(stream)
+	m.Start(stream)
+
+	meta, _ := rtmp.EncodeAMF0("onMetaData", rtmp.ECMAArray{"width": float64(640)})
+	vseq := []byte{0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f}
+	key := []byte{0x17, 0x01, 0x00, 0x00, 0x00, 0x11, 0x22}
+	audio := []byte{0xAF, 0x01, 0x00, 0x00, 0x33}
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgDataAMF0, Payload: meta})
+	hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Payload: vseq, IsSeqHeader: true})
+	for i := 0; i < 3; i++ {
+		// Keyframe first (accepted by the new segment), then audio (starts a
+		// new segment because SegmentBytes=1 is already exceeded).
+		hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgVideo, Timestamp: uint32(1000 + i*1000), Payload: key, IsKeyFrame: true})
+		hub.Publish(stream, rtmp.Packet{TypeID: rtmp.MsgAudio, Timestamp: uint32(1020 + i*1000), Payload: audio})
+	}
+	waitForRecord(t, 2*time.Second, func() bool {
+		mu.Lock()
+		n := len(events)
+		mu.Unlock()
+		return n >= 5
+	})
+	m.Stop(stream)
+	m.CloseAll()
+	mu.Lock()
+	evs := append([]Finalized(nil), events...)
+	mu.Unlock()
+	if len(evs) < 5 {
+		t.Fatalf("finalized events = %d, want at least 5", len(evs))
+	}
+	seen := map[string]bool{}
+	for i, ev := range evs {
+		if seen[ev.Filename] {
+			t.Fatalf("event %d reused segment filename %q (events=%v)", i, ev.Filename, evs)
+		}
+		seen[ev.Filename] = true
+		if strings.Contains(ev.Filename, "sk_uniq") {
+			t.Fatalf("filename leaks stream key: %q", ev.Filename)
+		}
+	}
+}
+
+func TestRecordSweepSkipsProtectedAndForgetsBytes(t *testing.T) {
+	hub := rtmp.NewHub()
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+	writeOld := func(name string, age time.Duration, size int) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, bytes.Repeat([]byte{0xAB}, size), 0o640); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		ts := base.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatalf("chtimes %s: %v", name, err)
+		}
+	}
+	writeOld("key1_protected.flv", 48*time.Hour, 120)
+	writeOld("key1_expired.flv", 48*time.Hour, 80)
+	m := NewManager(hub, Options{
+		Enabled:     true,
+		Dir:         dir,
+		Retention:   24 * time.Hour,
+		IsProtected: func(name string) bool { return name == "key1_protected.flv" },
+		now:         func() time.Time { return base },
+	})
+	defer m.Close()
+	if _, err := os.Stat(filepath.Join(dir, "key1_expired.flv")); !os.IsNotExist(err) {
+		t.Fatalf("expired unprotected file still present: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "key1_protected.flv")); err != nil {
+		t.Fatalf("protected file was removed: %v", err)
+	}
+	if got := m.totalBytes.Load(); got != 120 {
+		t.Fatalf("totalBytes after sweep = %d, want 120", got)
+	}
+	m.ForgetLocalFile(120)
+	if got := m.totalBytes.Load(); got != 0 {
+		t.Fatalf("totalBytes after ForgetLocalFile = %d, want 0", got)
+	}
+	m.ForgetLocalFile(9999)
+	if got := m.totalBytes.Load(); got != 0 {
+		t.Fatalf("totalBytes went negative or changed: %d", got)
 	}
 }

@@ -64,6 +64,41 @@ type Config struct {
 	// RecordRetentionDays deletes recordings older than this many days
 	// (0 = keep forever).
 	RecordRetentionDays int
+	// RecordSegmentMinutes rotates a continuous recording into a new local FLV
+	// file after this many minutes (0 = no time rotation). When cloud upload is
+	// enabled and neither segment limit is set, Load defaults this to 10 so
+	// local disk usage stays bounded while finished segments upload.
+	RecordSegmentMinutes int
+	// RecordSegmentSizeMB rotates a continuous recording into a new local FLV
+	// file once the current segment reaches this size in MiB (0 = no size
+	// rotation). Rotation never stops the broadcast recording; the per-file
+	// cap RECORD_MAX_SIZE_MB still hard-stops a recording. When cloud upload is
+	// enabled and neither segment limit is set, Load defaults this to 512.
+	RecordSegmentSizeMB int
+
+	// RecordCloudEnabled uploads finalized recordings to an rclone remote.
+	// Requires RECORD_ENABLED and RecordCloudRemote.
+	RecordCloudEnabled bool
+	// RecordCloudRemote is the rclone destination base (for example
+	// "gdrive:rtmp-recordings" or "s3:bucket/prefix"); each local recording
+	// file is uploaded to <remote>/<filename>.
+	RecordCloudRemote string
+	// RecordCloudRcloneBin is the rclone executable to run (default "rclone").
+	RecordCloudRcloneBin string
+	// RecordCloudRcloneConfig, when set, is passed to rclone as --config=<path>;
+	// otherwise rclone's own default/RCLONE_CONFIG resolution applies.
+	RecordCloudRcloneConfig string
+	// RecordCloudKeepLocal keeps the local FLV after a successful upload
+	// (default false: the local file is deleted once the upload succeeded).
+	RecordCloudKeepLocal bool
+	// RecordCloudConcurrency is the number of concurrent rclone uploads (1-8).
+	RecordCloudConcurrency int
+	// RecordCloudMaxAttempts is how many upload attempts are made before an
+	// upload is marked failed and can be retried from the API/WebUI (1-100).
+	RecordCloudMaxAttempts int
+	// RecordCloudBWLimit optionally limits rclone upload bandwidth (rclone
+	// --bwlimit syntax, for example "10M").
+	RecordCloudBWLimit string
 
 	// AuditRetentionDays deletes audit log entries older than this many days
 	// (0 = keep forever).
@@ -104,11 +139,22 @@ func Load() *Config {
 		AlertStallSec:             envIntInRange("ALERT_STALL_SEC", 15, 0, 86400),
 		AlertAllowPrivateNetworks: envBool("ALERT_ALLOW_PRIVATE_NETWORKS", false),
 
-		RecordEnabled:       envBool("RECORD_ENABLED", false),
-		RecordDir:           env("RECORD_DIR", "./data/recordings"),
-		RecordMaxSizeMB:     envIntInRange("RECORD_MAX_SIZE_MB", 0, 0, 1<<20),
-		RecordMaxTotalGB:    envIntInRange("RECORD_MAX_TOTAL_GB", 10, 0, 1024),
-		RecordRetentionDays: envIntInRange("RECORD_RETENTION_DAYS", 0, 0, 3650),
+		RecordEnabled:        envBool("RECORD_ENABLED", false),
+		RecordDir:            env("RECORD_DIR", "./data/recordings"),
+		RecordMaxSizeMB:      envIntInRange("RECORD_MAX_SIZE_MB", 0, 0, 1<<20),
+		RecordMaxTotalGB:     envIntInRange("RECORD_MAX_TOTAL_GB", 10, 0, 1024),
+		RecordRetentionDays:  envIntInRange("RECORD_RETENTION_DAYS", 0, 0, 3650),
+		RecordSegmentMinutes: envIntInRange("RECORD_SEGMENT_MINUTES", 0, 0, 1440),
+		RecordSegmentSizeMB:  envIntInRange("RECORD_SEGMENT_SIZE_MB", 0, 0, 1<<20),
+
+		RecordCloudEnabled:      envBool("RECORD_CLOUD_ENABLED", false),
+		RecordCloudRemote:       strings.TrimSpace(os.Getenv("RECORD_CLOUD_REMOTE")),
+		RecordCloudRcloneBin:    env("RECORD_CLOUD_RCLONE_BIN", "rclone"),
+		RecordCloudRcloneConfig: strings.TrimSpace(os.Getenv("RECORD_CLOUD_RCLONE_CONFIG")),
+		RecordCloudKeepLocal:    envBool("RECORD_CLOUD_KEEP_LOCAL", false),
+		RecordCloudConcurrency:  envIntInRange("RECORD_CLOUD_CONCURRENCY", 1, 1, 8),
+		RecordCloudMaxAttempts:  envIntInRange("RECORD_CLOUD_MAX_ATTEMPTS", 5, 1, 100),
+		RecordCloudBWLimit:      strings.TrimSpace(os.Getenv("RECORD_CLOUD_BWLIMIT")),
 
 		AuditRetentionDays: envIntInRange("AUDIT_LOG_RETENTION_DAYS", 90, 0, 3650),
 		AuditMaxEntries:    envIntInRange("AUDIT_LOG_MAX_ENTRIES", 10000, 0, 1000000),
@@ -116,6 +162,15 @@ func Load() *Config {
 		JWTSecret:     strings.TrimSpace(os.Getenv("JWT_SECRET")),
 		AdminUsername: env("ADMIN_USERNAME", "admin"),
 		AdminPassword: strings.TrimSpace(os.Getenv("ADMIN_PASSWORD")),
+	}
+	// Cloud upload alone is not enough to bound local disk usage: when a server
+	// enables it without choosing a segment limit, default to 10-minute /
+	// 512 MiB segments so each finished FLV can upload and be removed while the
+	// next segment records. Explicitly setting either segment variable
+	// (including 0) keeps the configured value.
+	if cfg.RecordCloudEnabled && strings.TrimSpace(os.Getenv("RECORD_SEGMENT_MINUTES")) == "" && strings.TrimSpace(os.Getenv("RECORD_SEGMENT_SIZE_MB")) == "" {
+		cfg.RecordSegmentMinutes = 10
+		cfg.RecordSegmentSizeMB = 512
 	}
 	if isPlaceholderSecret(cfg.JWTSecret) {
 		log.Printf("config: JWT_SECRET still has the example placeholder value; ignoring it and generating a random secret")
