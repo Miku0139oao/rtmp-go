@@ -826,7 +826,11 @@ Request body (both endpoints):
   - `gdrive`: `token` (required; JSON object printed by
     `rclone authorize "drive"`, pretty-printed JSON is compacted),
     `client_id` + `client_secret` (optional, must be provided together).
-    Section: `type = drive`, `scope = drive`. `path` = optional folder.
+    Section: `type = drive`, `scope = drive.file` (non-sensitive scope: the app
+    can only create/manage its own files and the folders it creates, such as
+    the recording folder; this avoids restricted-scope OAuth verification and
+    allows publishing the OAuth app to production with long-lived refresh
+    tokens). `path` = optional folder.
   - `onedrive`: `token` (required), `client_id` + `client_secret` (optional
     pair), `drive_type` (`personal` | `business`, optional). `path` = optional
     folder.
