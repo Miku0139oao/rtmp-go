@@ -357,6 +357,12 @@ func validateOptionText(name, value string, maxLen int) error {
 	return nil
 }
 
+// ValidateRemoteName checks an rclone remote (section) name: non-empty and
+// limited to the characters rclone config section names accept here.
+func ValidateRemoteName(name string) error {
+	return validateRemoteName(strings.TrimSpace(name))
+}
+
 // ValidateRemote checks a cloud destination base: a non-empty rclone
 // destination ("name:path" or a local path) that cannot be mistaken for a
 // flag, contain inline remote credentials/parameters, or escape with "..".

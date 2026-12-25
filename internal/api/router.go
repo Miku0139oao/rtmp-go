@@ -320,6 +320,8 @@ func (rt *Router) routes() {
 	m.Handle("PUT /api/v1/recordings/settings", rt.admin(rt.audited("recording.settings_update", rt.handleUpdateRecordingSettings)))
 	m.Handle("POST /api/v1/recordings/settings/test", rt.admin(rt.audited("recording.settings_test", rt.handleTestRecordingDestination)))
 	m.Handle("POST /api/v1/recordings/settings/rclone-config", rt.admin(rt.audited("recording.rclone_config_update", rt.handleWriteRcloneConfig)))
+	m.Handle("POST /api/v1/recordings/settings/rclone-remote/test", rt.admin(rt.audited("recording.rclone_remote_test", rt.handleTestRcloneRemote)))
+	m.Handle("POST /api/v1/recordings/settings/rclone-remote", rt.admin(rt.audited("recording.rclone_remote_configure", rt.handleConfigureRcloneRemote)))
 
 	m.Handle("GET /api/v1/stream-keys", rt.protect(rt.handleListStreamKeys))
 	m.Handle("POST /api/v1/stream-keys", rt.protect(rt.audited("stream_key.create", rt.handleCreateStreamKey)))

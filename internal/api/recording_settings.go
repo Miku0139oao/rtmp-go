@@ -297,10 +297,13 @@ func (rt *Router) handleWriteRcloneConfig(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rt.recordingMu.RLock()
+	// Hold the recording settings write lock across the read and the write so
+	// this overwrite cannot race the setup wizard's read-modify-write of the
+	// same config file.
+	rt.recordingMu.Lock()
+	defer rt.recordingMu.Unlock()
 	defaults := rt.recordingRuntime.Defaults()
 	ov, _, _, err := rt.db.GetRecordingSettingsOverride(r.Context())
-	rt.recordingMu.RUnlock()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to load recording settings")
 		return
