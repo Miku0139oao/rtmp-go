@@ -34,6 +34,11 @@ type Options struct {
 	RTMPPort     int
 	RTMPSEnabled bool
 	RTMPSPort    int
+	// RTMPSPublicHost and RTMPSPublicPort optionally advertise a different
+	// public RTMPS endpoint (e.g. an SNI-routed proxy on :443) in server-info;
+	// empty/0 means the WebUI falls back to PublicDomain and RTMPSPort.
+	RTMPSPublicHost string
+	RTMPSPublicPort int
 	// RTMPSActive, when set, overrides RTMPSEnabled with the live listener
 	// state (RTMPS may come up after startup once certificates appear).
 	RTMPSActive func() bool

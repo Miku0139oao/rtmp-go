@@ -11,15 +11,20 @@ import (
 
 // ServerInfo is returned by GET /api/v1/server-info.
 type ServerInfo struct {
-	PublicDomain  string `json:"public_domain"`
-	RTMPEnabled   bool   `json:"rtmp_enabled"`
-	RTMPPort      int    `json:"rtmp_port"`
-	RTMPSEnabled  bool   `json:"rtmps_enabled"`
-	RTMPSPort     int    `json:"rtmps_port"`
-	RecordEnabled bool   `json:"record_enabled"`
-	Version       string `json:"version,omitempty"`
-	Commit        string `json:"commit,omitempty"`
-	BuiltAt       string `json:"built_at,omitempty"`
+	PublicDomain string `json:"public_domain"`
+	RTMPEnabled  bool   `json:"rtmp_enabled"`
+	RTMPPort     int    `json:"rtmp_port"`
+	RTMPSEnabled bool   `json:"rtmps_enabled"`
+	RTMPSPort    int    `json:"rtmps_port"`
+	// RTMPSPublicHost/RTMPSPublicPort, when configured, are the host and port
+	// the WebUI should show in OBS RTMPS URLs (omitted when unset; fall back to
+	// public_domain and rtmps_port).
+	RTMPSPublicHost string `json:"rtmps_public_host,omitempty"`
+	RTMPSPublicPort int    `json:"rtmps_public_port,omitempty"`
+	RecordEnabled   bool   `json:"record_enabled"`
+	Version         string `json:"version,omitempty"`
+	Commit          string `json:"commit,omitempty"`
+	BuiltAt         string `json:"built_at,omitempty"`
 }
 
 // RecordingView describes the local FLV backup recording of a live stream.

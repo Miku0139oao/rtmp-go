@@ -102,6 +102,8 @@ export interface ServerInfo {
   rtmp_port: number;
   rtmps_enabled: boolean;
   rtmps_port: number;
+  rtmps_public_host?: string;
+  rtmps_public_port?: number;
   record_enabled: boolean;
   version?: string;
   commit?: string;

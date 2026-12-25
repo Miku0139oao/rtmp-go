@@ -319,6 +319,8 @@ func main() {
 		RTMPPort:                  cfg.RTMPPort,
 		RTMPSEnabled:              rtmpsActive.Load(),
 		RTMPSPort:                 cfg.RTMPSPort,
+		RTMPSPublicHost:           cfg.RTMPSPublicHost,
+		RTMPSPublicPort:           cfg.RTMPSPublicPort,
 		RTMPSActive:               rtmpsActive.Load,
 		RelayAllowPrivateNetworks: cfg.RelayAllowPrivateNetworks,
 		StreamKeyLocker:           keyLocker,

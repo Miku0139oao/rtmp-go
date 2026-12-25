@@ -20,10 +20,16 @@ type Config struct {
 	RTMPPort           int
 	RTMPSEnabled       bool
 	RTMPSPort          int
-	TLSCertFile        string
-	TLSKeyFile         string
-	PublicDomain       string
-	DBPath             string
+	// RTMPSPublicHost and RTMPSPublicPort override the host and port the WebUI
+	// advertises for OBS RTMPS URLs (for example an SNI-routed reverse proxy on
+	// port 443 in front of the local RTMPS listener). Empty/0 means use
+	// PublicDomain and RTMPSPort.
+	RTMPSPublicHost string
+	RTMPSPublicPort int
+	TLSCertFile     string
+	TLSKeyFile      string
+	PublicDomain    string
+	DBPath          string
 	// IngestGracePeriodSec keeps an unexpectedly disconnected publisher's
 	// stream, subscribers and relay workers alive for this many seconds waiting
 	// for a reconnect (0 disables the grace period).
@@ -83,6 +89,8 @@ func Load() *Config {
 		RTMPPort:           envInt("RTMP_PORT", 1935),
 		RTMPSEnabled:       envBool("RTMPS_ENABLED", false),
 		RTMPSPort:          envInt("RTMPS_PORT", 1936),
+		RTMPSPublicHost:    strings.TrimSpace(os.Getenv("RTMPS_PUBLIC_HOST")),
+		RTMPSPublicPort:    envIntInRange("RTMPS_PUBLIC_PORT", 0, 0, 65535),
 		TLSCertFile:        strings.TrimSpace(os.Getenv("TLS_CERT_FILE")),
 		TLSKeyFile:         strings.TrimSpace(os.Getenv("TLS_KEY_FILE")),
 		PublicDomain:       strings.TrimSpace(os.Getenv("PUBLIC_DOMAIN")),
